@@ -1,0 +1,11 @@
+<Project>
+  <!-- Package consumers must only see their explicit NuGet dependencies. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'LinuxPackageValidation' or '$(MSBuildProjectName)' == 'CodecPackagesValidation' or '$(MSBuildProjectName)' == 'StreamingPackagesValidation' or '$(MSBuildProjectName)' == 'VisualSourcesPackagesValidation'">
+    <HaishinKitPackageConsumer>true</HaishinKitPackageConsumer>
+  </PropertyGroup>
+  <Import Project="../Streaming/HaishinKit.Streaming.props" Condition="'$(HaishinKitPackageConsumer)' != 'true'" />
+  <Import Project="../Codecs/HaishinKit.Codecs.props" Condition="'$(HaishinKitPackageConsumer)' != 'true'" />
+  <ItemGroup Condition="'$(HaishinKitPackageConsumer)' != 'true'">
+    <Compile Include="$(MSBuildThisFileDirectory)RegisterDesktopCodecs.cs" />
+  </ItemGroup>
+</Project>

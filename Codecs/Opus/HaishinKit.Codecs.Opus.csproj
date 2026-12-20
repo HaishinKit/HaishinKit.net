@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../Codec.props" />
+  <PropertyGroup>
+    <Description>Opus audio encoding and decoding with libopus.</Description>
+    <PackageTags>HaishinKit;streaming;codecs;Opus;libopus;audio</PackageTags>
+  </PropertyGroup>
+</Project>

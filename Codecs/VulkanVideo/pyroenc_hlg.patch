@@ -1,0 +1,10 @@
+--- a/pyroenc.cpp
++++ b/pyroenc.cpp
+@@ -2591 +2591,6 @@
+-		if (impl.info.direct_ycbcr_info->color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT)
++		if (impl.info.direct_ycbcr_info->color_space == VK_COLOR_SPACE_HDR10_HLG_EXT)
++		{
++			vui.colour_primaries = 9; // BT.2020
++			vui.transfer_characteristics = 18; // HLG
++		}
++		else if (impl.info.direct_ycbcr_info->color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT)

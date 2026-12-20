@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../Codec.props" />
+  <PropertyGroup>
+    <Description>H.264 software video support on Linux with OpenH264.</Description>
+    <PackageTags>HaishinKit;streaming;codecs;H264;AVC;OpenH264;video;Linux</PackageTags>
+  </PropertyGroup>
+</Project>

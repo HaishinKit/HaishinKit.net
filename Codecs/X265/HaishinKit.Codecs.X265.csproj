@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../Codec.props" />
+  <PropertyGroup>
+    <Description>HEVC software video support with x265 and libde265, including optional HLG encoding.</Description>
+    <PackageTags>HaishinKit;streaming;codecs;HEVC;H265;x265;libde265;video</PackageTags>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <Compile Include="../Portable/LinuxVideo.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <Compile Remove="Linux*.cs" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,9 @@
+bin/
+obj/
+/docs/api/
+/docs/_site/
+/exsamples/Linux/build/
+
+.DS_Store
+
+/exsample/build/

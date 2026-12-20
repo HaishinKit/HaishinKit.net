@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>All six HaishinKit software codec providers for audio and video.</Description>
+    <PackageTags>HaishinKit;streaming;codecs;H264;HEVC;AV1;VP8;VP9;Opus;AAC</PackageTags>
+    <TargetFrameworks>net10.0;net10.0-windows</TargetFrameworks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../OpenH264/HaishinKit.Codecs.OpenH264.csproj" />
+    <ProjectReference Include="../Aom/HaishinKit.Codecs.Aom.csproj" />
+    <ProjectReference Include="../X265/HaishinKit.Codecs.X265.csproj" />
+    <ProjectReference Include="../Vpx/HaishinKit.Codecs.Vpx.csproj" />
+    <ProjectReference Include="../Opus/HaishinKit.Codecs.Opus.csproj" />
+    <ProjectReference Include="../FdkAac/HaishinKit.Codecs.FdkAac.csproj" />
+  </ItemGroup>
+</Project>

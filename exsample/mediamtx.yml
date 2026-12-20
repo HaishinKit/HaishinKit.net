@@ -1,0 +1,12 @@
+rtsp: no
+hls: no
+webrtc: yes
+webrtcAddress: 127.0.0.1:21889
+webrtcLocalUDPAddress: 127.0.0.1:21891
+webrtcIPsFromInterfaces: no
+webrtcAdditionalHosts: [127.0.0.1]
+srt: yes
+srtAddress: 127.0.0.1:21890
+rtmpAddress: 127.0.0.1:21935
+paths:
+  all_others:

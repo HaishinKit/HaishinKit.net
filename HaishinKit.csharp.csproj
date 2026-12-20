@@ -1,0 +1,96 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks Condition="'$(HaishinKitLocalNativeDirectory)' == ''">net10.0;net10.0-windows</TargetFrameworks>
+    <TargetFramework Condition="'$(HaishinKitLocalNativeDirectory)' != ''">net10.0-windows</TargetFramework>
+    <EnableDefaultCompileItems Condition="'$(TargetFramework)' == 'net10.0'">false</EnableDefaultCompileItems>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>HaishinKit</RootNamespace>
+    <PackageId>HaishinKit</PackageId>
+    <PackageTags>HaishinKit;streaming;audio;video;MediaMixer;recording;MPEG-TS</PackageTags>
+    <Description>Live audio and video mixing, streaming, playback and recording for desktop .NET.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="Mixer/Graphics/Vulkan/Shaders/HaishinKit.kt.LICENSE" Pack="true" PackagePath="licenses/" />
+    <Compile Remove="**/obj/**/*.cs;**/bin/**/*.cs;validation/**/*.cs;samples/**/*.cs;exsample/**/*.cs;exsamples/**/*.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <Compile Remove="Mixer/Devices/Desktop/**/*.cs;Codecs/Linux/**/*.cs;Codecs/Portable/**/*.cs;Codecs/VideoToolbox/**/*.cs;Mixer/Devices/V4L2/**/*.cs;Mixer/Devices/PipeWire/**/*.cs;Mixer/Devices/PulseAudio/**/*.cs;Codecs/OpenH264/**/*.cs;Codecs/Aac/**/*.cs" />
+    <Compile Include="Codecs/Aac/AacLc.cs;Codecs/Aac/AacEncoderOptions.cs" />
+    <Compile Include="Codecs/Portable/HevcHlgSps.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0' and '$(HaishinKitEnableVulkan)' == 'true'">
+    <Compile Include="Codecs/VulkanVideo/VulkanVideoEncodeCapabilities.cs;Codecs/VulkanVideo/VulkanVideoEncodeProfile.cs" />
+    <Compile Include="Mixer/Graphics/Vulkan/VulkanBuffer.cs;Mixer/Graphics/Vulkan/VulkanVideoCompositor*.cs" />
+  </ItemGroup>
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net10.0-windows' or ('$(TargetFramework)' == 'net10.0' and '$(HaishinKitEnableVulkan)' == 'true')">
+    <DefineConstants>$(DefineConstants);HAISHINKIT_VULKAN</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows' or ('$(TargetFramework)' == 'net10.0' and '$(HaishinKitEnableVulkan)' == 'true')">
+    <PackageReference Include="Silk.NET.Vulkan" Version="2.22.0" />
+    <EmbeddedResource Include="Mixer/Graphics/Vulkan/Shaders/nv12-compose.spv" LogicalName="HaishinKit.Mixer.Shaders.nv12-compose.spv" />
+    <EmbeddedResource Include="Mixer/Graphics/Vulkan/Shaders/nv12-encode.spv" LogicalName="HaishinKit.Mixer.Shaders.nv12-encode.spv" />
+    <EmbeddedResource Include="Mixer/Graphics/Vulkan/Shaders/nv12-half.spv" LogicalName="HaishinKit.Mixer.Shaders.nv12-half.spv" />
+    <EmbeddedResource Include="Mixer/Graphics/Vulkan/Shaders/p010-encode.spv" LogicalName="HaishinKit.Mixer.Shaders.p010-encode.spv" />
+    <EmbeddedResource Include="Mixer/Graphics/Vulkan/Shaders/hlg-compose.spv" LogicalName="HaishinKit.Mixer.Shaders.hlg-compose.spv" />
+    <EmbeddedResource Include="Mixer/Graphics/Vulkan/Shaders/hlg-sdr.spv" LogicalName="HaishinKit.Mixer.Shaders.hlg-sdr.spv" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <Compile Include="NativeLibraryNames.cs;Codecs/*.cs;Mcp/**/*.cs;Codecs/Aac/*.cs" />
+    <Compile Include="Codecs/VulkanVideo/VulkanAv1*.cs;Codecs/VulkanVideo/VulkanVideoEncoder*.cs" />
+    <Compile Include="Codecs/Linux/**/*.cs;Codecs/Portable/HevcHlgSps.cs;Codecs/VideoToolbox/**/*.cs" />
+    <Compile Include="Mixer/**/*.cs;Playback/**/*.cs" Exclude="Mixer/Graphics/Vulkan/**/*.cs;Mixer/Graphics/Dxgi/**/*.cs;Mixer/Devices/MediaFoundation/**/*.cs;Mixer/Devices/Wasapi/**/*.cs;Mixer/Devices/WindowsGraphicsCapture/**/*.cs;Mixer/Recording/MediaFoundation/**/*.cs" />
+    <Compile Include="Containers/**/*.cs" />
+    <Compile Include="Streaming/*.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Remove="Streaming/Rtmp/**/*.cs;Streaming/Srt/**/*.cs;Streaming/WebRtc/**/*.cs;Streaming/All/**/*.cs" />
+    <InternalsVisibleTo Include="HaishinKit.Streaming.Rtmp" />
+    <InternalsVisibleTo Include="HaishinKit.Streaming.Srt" />
+    <InternalsVisibleTo Include="HaishinKit.Streaming.WebRtc" />
+    <InternalsVisibleTo Include="HaishinKit.Streaming" />
+    <Compile Remove="Codecs/All/**/*.cs;Codecs/Opus/**/*.cs;Codecs/FdkAac/**/*.cs;Codecs/Aom/**/*.cs;Codecs/Vpx/**/*.cs;Codecs/OpenH264/**/*.cs;Codecs/X265/**/*.cs;Codecs/Portable/LinuxVideo.cs" />
+    <InternalsVisibleTo Include="HaishinKit.Codecs.OpenH264" />
+    <InternalsVisibleTo Include="HaishinKit.Codecs.Aom" />
+    <InternalsVisibleTo Include="HaishinKit.Codecs.X265" />
+    <InternalsVisibleTo Include="HaishinKit.Codecs.Vpx" />
+    <InternalsVisibleTo Include="HaishinKit.Codecs.Opus" />
+    <InternalsVisibleTo Include="HaishinKit.Codecs.FdkAac" />
+  </ItemGroup>
+  <!-- VisualSources builds the backends that require Playwright, WebView2 or SkiaSharp. -->
+  <ItemGroup>
+    <Compile Remove="Mixer/Screens/VisualSources/**/*.cs" />
+    <Compile Remove="Mixer/Screens/Image/ImageDecoder.cs;Mixer/Screens/Text/TextRenderer.cs" />
+    <Compile Remove="Mixer/Screens/Lottie/LottieRenderer.cs;Mixer/Screens/Lottie/SkottieSource.cs" />
+    <Compile Remove="Mixer/Screens/WebView/WebViewRenderer.cs;Mixer/Screens/WebView/Linux/**/*.cs;Mixer/Screens/WebView/Windows/**/*.cs" />
+  </ItemGroup>
+  <PropertyGroup Condition="'$(HaishinKitLocalNativeDirectory)' != ''">
+    <PackageId>HaishinKit.csharp.Local</PackageId>
+    <PackageVersion>0.1.0-local.1</PackageVersion>
+    <Description>Windows x64 HaishinKit build for a private local NuGet feed.</Description>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(HaishinKitLocalNativeDirectory)' != ''">
+    <_LocalNativeDll Include="$(HaishinKitLocalNativeDirectory)/libopus.dll;$(HaishinKitLocalNativeDirectory)/hkaom.dll;$(HaishinKitLocalNativeDirectory)/datachannel.dll;$(HaishinKitLocalNativeDirectory)/hkvpx.dll;$(HaishinKitLocalNativeDirectory)/libvpx.dll;$(HaishinKitLocalNativeDirectory)/hkrnnoise.dll" />
+    <_LocalNativeNotice Include="$(HaishinKitLocalNativeDirectory)/libopus.LICENSE;$(HaishinKitLocalNativeDirectory)/libaom.LICENSE;$(HaishinKitLocalNativeDirectory)/libdatachannel.LICENSE;$(HaishinKitLocalNativeDirectory)/libvpx.license.txt;$(HaishinKitLocalNativeDirectory)/libsrt.LICENSE;$(HaishinKitLocalNativeDirectory)/mbedtls.LICENSE;$(HaishinKitLocalNativeDirectory)/LICENSE-RNNoise;$(HaishinKitLocalNativeDirectory)/NOTICE-RNNoise" />
+    <_LocalNativeDll Condition="Exists('$(HaishinKitLocalNativeDirectory)/hkvideo_hw.dll')" Include="$(HaishinKitLocalNativeDirectory)/hkvideo_hw.dll" />
+    <_LocalNativeNotice Condition="Exists('$(HaishinKitLocalNativeDirectory)/hkvideo_hw.dll')" Include="$(HaishinKitLocalNativeDirectory)/nv-codec-headers.LICENSE" />
+    <None Include="@(_LocalNativeDll)" Pack="true" PackagePath="runtimes/win-x64/native/" />
+    <!-- Keep the native import name used by SrtSocket. Studio's source build keeps libsrt.dll. -->
+    <None Include="$(HaishinKitLocalNativeDirectory)/libsrt.dll" Pack="true" PackagePath="runtimes/win-x64/native/srt.dll" />
+    <None Include="@(_LocalNativeNotice)" Pack="true" PackagePath="licenses/" />
+  </ItemGroup>
+  <Target Name="ValidateLocalNativePackInputs" BeforeTargets="GenerateNuspec"
+          Condition="'$(HaishinKitLocalNativeDirectory)' != ''">
+    <ItemGroup>
+      <_LocalPackInput Include="@(_LocalNativeDll);@(_LocalNativeNotice);$(HaishinKitLocalNativeDirectory)/libsrt.dll" />
+    </ItemGroup>
+    <Error Condition="!Exists('%(_LocalPackInput.Identity)')" Text="Missing local NuGet input: %(_LocalPackInput.Identity)" />
+    <Exec Command="pwsh -NoProfile -NonInteractive -File &quot;$(MSBuildProjectDirectory)/scripts/Pack-LocalWindows.ps1&quot; -NativeDirectory &quot;$(HaishinKitLocalNativeDirectory)&quot; -ValidateOnly" />
+  </Target>
+
+  <Import Project="scripts/Pack-LocalCodecs.targets" Condition="'$(HaishinKitLocalNativeDirectory)' != '' or '$(LinuxNativeRoot)' != ''" />
+  <ItemGroup Condition="'$(HaishinKitLocalNativeDirectory)' == '' and '$(LinuxNativeRoot)' == ''">
+    <None Include="docs/packages/HaishinKit.md" Pack="true" PackagePath="README.md" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,118 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mi="using:Material.Icons.Avalonia"
+             xmlns:local="using:RtmpMonitor" x:Class="RtmpMonitor.SceneView" x:DataType="local:SceneViewModel">
+  <UserControl.Styles>
+    <Style Selector="Button">
+      <Setter Property="HorizontalAlignment" Value="Stretch"/>
+      <Setter Property="HorizontalContentAlignment" Value="Center"/>
+      <Setter Property="Padding" Value="6,4"/>
+      <Setter Property="MinWidth" Value="0"/>
+    </Style>
+    <Style Selector="ComboBox"><Setter Property="HorizontalAlignment" Value="Stretch"/></Style>
+    <Style Selector="TextBlock.metrics">
+      <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <Style Selector="TextBox">
+      <Setter Property="MinWidth" Value="0"/>
+      <Setter Property="Padding" Value="6,4"/>
+    </Style>
+    <Style Selector="mi|MaterialIcon.layer">
+      <Setter Property="Kind" Value="TelevisionPlay"/>
+      <Setter Property="Width" Value="16"/>
+      <Setter Property="Height" Value="16"/>
+    </Style>
+    <Style Selector="mi|MaterialIcon.layer[Tag=text]"><Setter Property="Kind" Value="FormatText"/></Style>
+    <Style Selector="mi|MaterialIcon.layer[Tag=image]"><Setter Property="Kind" Value="ImageOutline"/></Style>
+    <Style Selector="mi|MaterialIcon.layer[Tag=video]"><Setter Property="Kind" Value="VideoOutline"/></Style>
+  </UserControl.Styles>
+  <StackPanel Spacing="8">
+    <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,0,0,4">
+      <mi:MaterialIcon Classes="section" Kind="LayersOutline"/>
+      <TextBlock Text="シーンとソース" Classes="heading"/>
+    </StackPanel>
+    <ComboBox ItemsSource="{Binding Scenes}" SelectedItem="{Binding SelectedScene, Mode=TwoWay}" AutomationProperties.Name="シーン"/>
+    <Grid ColumnDefinitions="*,*,*,*" ColumnSpacing="4">
+      <Button Command="{Binding NewSceneCommand}" Content="新規"/>
+      <Button Grid.Column="1" Classes="danger" Content="削除" Click="DeleteScene" AutomationProperties.Name="シーンを削除"/>
+      <Button Grid.Column="2" Content="開く" Click="OpenScene"/>
+      <Button Grid.Column="3" Content="保存" Click="SaveScene"/>
+    </Grid>
+    <TextBlock Classes="metrics" Text="{Binding Notice}" IsVisible="{Binding Notice, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+    <Border Height="1" Margin="0,4" Background="{DynamicResource StudioDividerBrush}"/>
+    <Grid ColumnDefinitions="*,Auto">
+      <StackPanel Orientation="Horizontal" Spacing="8">
+        <mi:MaterialIcon Classes="section" Kind="VideoInputComponent"/>
+        <TextBlock Text="入力デバイス" Classes="heading"/>
+      </StackPanel>
+      <Button Grid.Column="1" Classes="quiet" Command="{Binding RefreshCommand}" AutomationProperties.Name="再検出">
+        <StackPanel Orientation="Horizontal" Spacing="4">
+          <mi:MaterialIcon Kind="Refresh" Width="16" Height="16"/>
+          <TextBlock Text="再検出" VerticalAlignment="Center"/>
+        </StackPanel>
+      </Button>
+    </Grid>
+    <TextBlock Text="映像入力" Classes="metrics"/>
+    <ComboBox ItemsSource="{Binding Cameras}" SelectedItem="{Binding Camera, Mode=TwoWay}" AutomationProperties.Name="映像入力"/>
+    <TextBlock Text="音声入力" Classes="metrics"/>
+    <ComboBox ItemsSource="{Binding Microphones}" SelectedItem="{Binding Audio, Mode=TwoWay}" AutomationProperties.Name="音声入力"/>
+    <TextBlock Classes="metrics" Text="{Binding DeviceNotice}" IsVisible="{Binding DeviceNotice, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+    <Border Height="1" Margin="0,4" Background="{DynamicResource StudioDividerBrush}"/>
+    <StackPanel Orientation="Horizontal" Spacing="8">
+      <mi:MaterialIcon Classes="section" Kind="ViewListOutline"/>
+      <TextBlock Text="レイヤー" Classes="heading"/>
+    </StackPanel>
+    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+      <ComboBox x:Name="Kind" AutomationProperties.Name="追加する種類" SelectedIndex="0">
+        <ComboBoxItem Content="テキスト" Tag="text"/>
+        <ComboBoxItem Content="画像…" Tag="image"/>
+        <ComboBoxItem Content="カメラ" Tag="video"/>
+        <ComboBoxItem Content="テスト信号" Tag="testSignal"/>
+      </ComboBox>
+      <Button Grid.Column="1" Classes="secondary" Click="AddLayer" Padding="12,4" AutomationProperties.Name="追加">
+        <StackPanel Orientation="Horizontal" Spacing="4">
+          <mi:MaterialIcon Kind="Plus" Width="16" Height="16"/>
+          <TextBlock Text="追加" VerticalAlignment="Center"/>
+        </StackPanel>
+      </Button>
+    </Grid>
+    <ListBox Classes="layers" ItemsSource="{Binding Layers}" SelectedItem="{Binding SelectedLayer, Mode=TwoWay}"
+             AutomationProperties.Name="レイヤー（手前から奥）" MinHeight="46" MaxHeight="132"
+             ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+      <ListBox.ItemTemplate>
+        <DataTemplate x:DataType="local:SceneLayer">
+          <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8">
+            <mi:MaterialIcon Classes="layer" Tag="{Binding Node.Type}"/>
+            <TextBlock Grid.Column="1" Text="{Binding}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding}"/>
+          </Grid>
+        </DataTemplate>
+      </ListBox.ItemTemplate>
+    </ListBox>
+    <StackPanel IsEnabled="{Binding HasLayer}" Spacing="8">
+      <Grid ColumnDefinitions="*,*,*,*" ColumnSpacing="4">
+        <Button Command="{Binding FrontCommand}" IsEnabled="{Binding CanMoveFront}" Content="前へ"/>
+        <Button Grid.Column="1" Command="{Binding BackCommand}" IsEnabled="{Binding CanMoveBack}" Content="後へ"/>
+        <Button Grid.Column="2" Command="{Binding DuplicateCommand}" Content="複製"/>
+        <Button Grid.Column="3" Classes="danger" Command="{Binding DeleteLayerCommand}" Content="削除" AutomationProperties.Name="レイヤーを削除"/>
+      </Grid>
+      <CheckBox Content="表示" IsChecked="{Binding LayerVisible, Mode=TwoWay}"/>
+      <TextBox Text="{Binding Caption, Mode=TwoWay}" IsVisible="{Binding IsText}" MaxLength="512" AutomationProperties.Name="テキスト"/>
+      <Grid ColumnDefinitions="*,*,*,*" RowDefinitions="Auto,Auto" ColumnSpacing="4" RowSpacing="4">
+        <TextBlock Classes="metrics" Text="X"/>
+        <TextBlock Grid.Column="1" Classes="metrics" Text="Y"/>
+        <TextBlock Grid.Column="2" Classes="metrics" Text="幅"/>
+        <TextBlock Grid.Column="3" Classes="metrics" Text="高さ"/>
+        <TextBox Grid.Row="1" Text="{Binding LeftValue, Mode=TwoWay}" AutomationProperties.Name="X"/>
+        <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding TopValue, Mode=TwoWay}" AutomationProperties.Name="Y"/>
+        <TextBox Grid.Row="1" Grid.Column="2" Text="{Binding LayerWidth, Mode=TwoWay}" AutomationProperties.Name="幅"/>
+        <TextBox Grid.Row="1" Grid.Column="3" Text="{Binding LayerHeight, Mode=TwoWay}" AutomationProperties.Name="高さ"/>
+      </Grid>
+      <Button Classes="secondary" Command="{Binding ApplyCommand}" AutomationProperties.Name="変更を適用">
+        <StackPanel Orientation="Horizontal" Spacing="4">
+          <mi:MaterialIcon Kind="Check" Width="16" Height="16"/>
+          <TextBlock Text="変更を適用" VerticalAlignment="Center"/>
+        </StackPanel>
+      </Button>
+    </StackPanel>
+    <TextBlock Text="{Binding LayoutNote}" IsVisible="{Binding LayoutNote, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" Classes="metrics"/>
+  </StackPanel>
+</UserControl>

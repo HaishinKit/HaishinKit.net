@@ -1,0 +1,30 @@
+#version 450
+// One packed output word, including words spanning a row boundary.
+// Average 2x2 samples within the same channel and discard any odd edge.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Source { uint src[]; };
+layout(std430, binding = 2) writeonly buffer Destination { uint dst[]; };
+layout(push_constant) uniform Dimensions { uint width, height, outWidth, outHeight; };
+
+uint readByte(uint i) {
+    return (src[i >> 2] >> ((i & 3u) * 8u)) & 255u;
+}
+
+uint average(uint i) {
+    uint area = outWidth * outHeight;
+    if (i >= area + area / 2u) return 0u;
+    bool uv = i >= area;
+    uint pos = uv ? i - area : i;
+    uint stepX = uv ? 2u : 1u;
+    uint x = pos % outWidth;
+    uint offset = (uv ? width * height : 0u) + 2u * (pos / outWidth * width + x) - (x & (stepX - 1u));
+    return (readByte(offset) + readByte(offset + stepX) +
+            readByte(offset + width) + readByte(offset + width + stepX) + 2u) >> 2;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x * 4u;
+    if (i >= outWidth * outHeight * 3u / 2u) return;
+    dst[i >> 2] = average(i) | (average(i + 1u) << 8) |
+        (average(i + 2u) << 16) | (average(i + 3u) << 24);
+}

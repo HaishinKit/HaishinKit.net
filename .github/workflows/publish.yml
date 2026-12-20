@@ -1,0 +1,114 @@
+name: Publish NuGet packages
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+concurrency:
+  group: nuget-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  pack:
+    if: >-
+      github.repository == 'HaishinKit/HaishinKit.net' &&
+      github.event.repository.visibility == 'public' &&
+      !github.event.release.draft
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      manifest: ${{ steps.check.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify tag, version and release channel
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          python3 scripts/release.py check-tag
+          python3 -B validation/nuget/test_release.py
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install fonts for rendering checks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1 fonts-noto-cjk
+      - name: Pack and test all consumers
+        run: bash scripts/pack.sh "$RUNNER_TEMP/feed"
+      - name: Bind the manifest to this release
+        id: check
+        run: |
+          python3 scripts/release.py verify "$RUNNER_TEMP/feed"
+          echo "manifest=$(sha256sum "$RUNNER_TEMP/feed/release.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: nuget-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/feed/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: pack
+    runs-on: ubuntu-24.04
+    environment: nuget
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.pack.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/feed
+      - name: Recheck the artifacts and live GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ needs.pack.outputs.manifest }}
+        run: |
+          echo "$MANIFEST  $RUNNER_TEMP/feed/release.json" | sha256sum -c -
+          python3 scripts/release.py verify "$RUNNER_TEMP/feed"
+          python3 scripts/release.py check-live
+      - uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        id: login
+        with:
+          user: ${{ secrets.NUGET_USER }}
+      - name: Push in dependency order
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: python3 scripts/release.py push "$RUNNER_TEMP/feed"
+
+  attach:
+    needs: [pack, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.pack.outputs.artifact }}
+          merge-multiple: true
+          path: feed
+      - name: Attach verified packages and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ needs.pack.outputs.manifest }}
+        working-directory: feed
+        run: |
+          echo "$MANIFEST  release.json" | sha256sum -c -
+          jq -r '.packages[] | "\(.sha256)  \(.file)"' release.json | sha256sum -c -
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" release.json ./*.nupkg

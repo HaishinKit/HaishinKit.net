@@ -1,0 +1,269 @@
+<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:mi="using:Material.Icons.Avalonia"
+        xmlns:local="using:RtmpMonitor" x:Class="RtmpMonitor.StudioWindow" x:DataType="local:StudioViewModel"
+        Title="HaishinKit" Width="1220" Height="820" MinWidth="980" MinHeight="620"
+        WindowStartupLocation="CenterScreen">
+  <Grid ColumnDefinitions="96,*" RowDefinitions="*,Auto" Background="{DynamicResource StudioBackgroundBrush}">
+    <Border Grid.RowSpan="2" Background="{DynamicResource StudioRailBrush}" Padding="8,16,8,8">
+      <Grid RowDefinitions="Auto,*" RowSpacing="12">
+        <StackPanel Spacing="8">
+          <Border CornerRadius="10" ClipToBounds="True" HorizontalAlignment="Center">
+            <Image Source="/Assets/HaishinKit.png" Width="40" Height="40"/>
+          </Border>
+          <TextBlock Text="HaishinKit" Foreground="{DynamicResource StudioOnPrimaryBrush}"
+                     FontWeight="Bold" FontSize="13" HorizontalAlignment="Center"/>
+        </StackPanel>
+        <ListBox Grid.Row="1" Classes="nav" AutomationProperties.Name="ナビゲーション" SelectedIndex="{Binding Page, Mode=TwoWay}">
+          <ListBoxItem AutomationProperties.Name="配信">
+            <StackPanel Spacing="4">
+              <mi:MaterialIcon Kind="Broadcast" Width="22" Height="22" HorizontalAlignment="Center"/>
+              <TextBlock Text="配信" HorizontalAlignment="Center"/>
+            </StackPanel>
+          </ListBoxItem>
+          <ListBoxItem AutomationProperties.Name="視聴">
+            <StackPanel Spacing="4">
+              <mi:MaterialIcon Kind="PlayCircleOutline" Width="22" Height="22" HorizontalAlignment="Center"/>
+              <TextBlock Text="視聴" HorizontalAlignment="Center"/>
+            </StackPanel>
+          </ListBoxItem>
+          <ListBoxItem AutomationProperties.Name="設定">
+            <StackPanel Spacing="4">
+              <mi:MaterialIcon Kind="CogOutline" Width="22" Height="22" HorizontalAlignment="Center"/>
+              <TextBlock Text="設定" HorizontalAlignment="Center"/>
+            </StackPanel>
+          </ListBoxItem>
+          <ListBoxItem AutomationProperties.Name="ログ">
+            <StackPanel Spacing="4">
+              <mi:MaterialIcon Kind="TextBoxOutline" Width="22" Height="22" HorizontalAlignment="Center"/>
+              <TextBlock Text="ログ" HorizontalAlignment="Center"/>
+            </StackPanel>
+          </ListBoxItem>
+          <ListBoxItem AutomationProperties.Name="コーデック">
+            <StackPanel Spacing="4">
+              <mi:MaterialIcon Kind="Filmstrip" Width="22" Height="22" HorizontalAlignment="Center"/>
+              <TextBlock Text="コーデック" HorizontalAlignment="Center"/>
+            </StackPanel>
+          </ListBoxItem>
+          <ListBoxItem AutomationProperties.Name="ライセンス">
+            <StackPanel Spacing="4">
+              <mi:MaterialIcon Kind="License" Width="22" Height="22" HorizontalAlignment="Center"/>
+              <TextBlock Text="ライセンス" HorizontalAlignment="Center"/>
+            </StackPanel>
+          </ListBoxItem>
+        </ListBox>
+      </Grid>
+    </Border>
+    <Grid Grid.Column="1">
+      <Grid x:Name="Studio" IsVisible="{Binding OnAir}">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="300" MinWidth="268" MaxWidth="340"/>
+          <ColumnDefinition Width="8"/>
+          <ColumnDefinition Width="*" MinWidth="492"/>
+        </Grid.ColumnDefinitions>
+        <Border Background="{DynamicResource StudioSurfaceBrush}" BorderBrush="{DynamicResource StudioDividerBrush}" BorderThickness="0,0,1,0">
+          <ScrollViewer HorizontalScrollBarVisibility="Disabled" IsEnabled="{Binding Running}">
+            <local:SceneView x:Name="Editor" DataContext="{Binding Scene}" Padding="12,16"/>
+          </ScrollViewer>
+        </Border>
+        <GridSplitter Grid.Column="1" AutomationProperties.Name="シーンとプレビューの幅"/>
+        <Grid Grid.Column="2" Margin="8,12,16,12" RowSpacing="8">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="5*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <!-- Keep a complete destination visible when the list scrolls to a new output. -->
+            <RowDefinition Height="2*" MinHeight="148"/>
+          </Grid.RowDefinitions>
+          <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="8">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <mi:MaterialIcon Kind="Broadcast" Classes="section"/>
+              <TextBlock Classes="title" Text="配信"/>
+            </StackPanel>
+            <TextBlock Grid.Column="1" Text="{Binding FormatLabel}" Classes="metrics" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding FormatLabel}"/>
+            <Button x:Name="FloatButton" Classes="quiet" Grid.Column="2" Click="FloatProgram" IsEnabled="{Binding Running}" AutomationProperties.Name="別ウィンドウ">
+              <StackPanel Orientation="Horizontal" Spacing="4">
+                <mi:MaterialIcon Kind="OpenInNew" Width="16" Height="16"/>
+                <TextBlock Text="別ウィンドウ" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Button>
+            <Button Grid.Column="3" Command="{Binding PreviewCommand}" IsEnabled="{Binding CanToggle}" AutomationProperties.Name="{Binding PreviewLabel}">
+              <StackPanel Orientation="Horizontal" Spacing="4">
+                <mi:MaterialIcon Kind="Play" Width="16" Height="16" IsVisible="{Binding !Running}"/>
+                <mi:MaterialIcon Kind="Stop" Width="16" Height="16" IsVisible="{Binding Running}"/>
+                <TextBlock Text="{Binding PreviewLabel}" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Button>
+          </Grid>
+          <Border Grid.Row="1" Classes="video">
+            <Grid>
+              <StackPanel Spacing="8" HorizontalAlignment="Center" VerticalAlignment="Center" IsVisible="{Binding !Running}">
+                <mi:MaterialIcon Kind="TelevisionPlay" Width="36" Height="36" HorizontalAlignment="Center" Foreground="{DynamicResource StudioVideoMutedBrush}"/>
+                <TextBlock Text="プレビュー停止中" Foreground="{DynamicResource StudioVideoTextBrush}"/>
+              </StackPanel>
+              <Image x:Name="ProgramVideo" Stretch="Uniform" AutomationProperties.Name="配信プレビュー"/>
+              <Canvas x:Name="Overlay" Background="Transparent" ClipToBounds="True"/>
+              <Border Background="{DynamicResource StudioVideoBadgeBrush}" Margin="12" CornerRadius="6" Padding="8,4"
+                      HorizontalAlignment="Right" VerticalAlignment="Bottom" IsHitTestVisible="False" IsVisible="{Binding Running}">
+                <TextBlock Foreground="{DynamicResource StudioVideoTextBrush}" FontSize="12" FontWeight="SemiBold" Text="{Binding ProgramState}"/>
+              </Border>
+            </Grid>
+          </Border>
+          <Grid Grid.Row="2" ColumnDefinitions="Auto,Auto,*,64" ColumnSpacing="12" IsEnabled="{Binding Running}">
+            <CheckBox Content="モノクロ" IsChecked="{Binding Mono, Mode=TwoWay}"/>
+            <Button Grid.Column="1" Classes="quiet" Command="{Binding MonitorCommand}" AutomationProperties.Name="{Binding MonitorLabel}">
+              <StackPanel Orientation="Horizontal" Spacing="4">
+                <mi:MaterialIcon Kind="Headphones" Width="16" Height="16"/>
+                <TextBlock Text="{Binding MonitorLabel}" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Button>
+            <ProgressBar Classes="meter" Grid.Column="2" Value="{Binding Level}" Maximum="60" AutomationProperties.Name="音声レベル"/>
+            <TextBlock Grid.Column="3" Classes="metrics" Text="{Binding Db}"/>
+          </Grid>
+          <Border Grid.Row="3" Classes="panel" Padding="8">
+            <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto" ColumnSpacing="8">
+              <Button Command="{Binding RecordCommand}" IsEnabled="{Binding CanRecord}" AutomationProperties.Name="{Binding RecordLabel}">
+                <StackPanel Orientation="Horizontal" Spacing="4">
+                  <mi:MaterialIcon Kind="Record" Width="16" Height="16" Foreground="{DynamicResource StudioDangerBrush}" IsVisible="{Binding !IsRecording}"/>
+                  <mi:MaterialIcon Kind="Stop" Width="16" Height="16" IsVisible="{Binding IsRecording}"/>
+                  <TextBlock Text="{Binding RecordLabel}" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
+              <CheckBox Grid.Column="1" Content="音声を含める" IsChecked="{Binding RecordAudio, Mode=TwoWay}" IsEnabled="{Binding CanIncludeAudio}"/>
+              <TextBlock Grid.Column="2" Classes="metrics" Text="{Binding RecordStatus}" TextWrapping="Wrap"/>
+              <Button Grid.Column="3" Classes="quiet" Command="{Binding FolderCommand}" AutomationProperties.Name="保存先">
+                <StackPanel Orientation="Horizontal" Spacing="4">
+                  <mi:MaterialIcon Kind="FolderOpenOutline" Width="16" Height="16"/>
+                  <TextBlock Text="保存先" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
+              <Button Grid.Column="4" Content="別名で保存" Click="SaveCopy" IsEnabled="{Binding CanExport}"/>
+            </Grid>
+          </Border>
+          <Grid Grid.Row="4" ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="8">
+            <mi:MaterialIcon Classes="section" Kind="LanConnect"/>
+            <TextBlock Grid.Column="1" Classes="heading" Text="配信先"/>
+            <Button x:Name="LocalTest" Grid.Column="2" Command="{Binding LocalTestCommand}" IsEnabled="{Binding CanTestLocal}"
+                    Classes.danger="{Binding TestingLocal}" AutomationProperties.Name="{Binding LocalTestLabel}"
+                    ToolTip.Tip="先頭の配信先の設定で、この端末にのみ RTMP を送信して視聴します。">
+              <StackPanel Orientation="Horizontal" Spacing="4">
+                <mi:MaterialIcon Kind="SwapHorizontal" Width="16" Height="16" IsVisible="{Binding !TestingLocal}"/>
+                <mi:MaterialIcon Kind="Stop" Width="16" Height="16" IsVisible="{Binding TestingLocal}"/>
+                <TextBlock Text="{Binding LocalTestLabel}" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Button>
+            <Button Grid.Column="3" Classes="secondary" Command="{Binding AddCommand}" AutomationProperties.Name="配信先を追加">
+              <StackPanel Orientation="Horizontal" Spacing="4">
+                <mi:MaterialIcon Kind="Plus" Width="16" Height="16"/>
+                <TextBlock Text="追加" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Button>
+            <Button Grid.Column="4" Classes="danger" Command="{Binding StopCommand}" IsEnabled="{Binding Publishing}" AutomationProperties.Name="すべて停止">
+              <StackPanel Orientation="Horizontal" Spacing="4">
+                <mi:MaterialIcon Kind="Stop" Width="16" Height="16"/>
+                <TextBlock Text="すべて停止" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Button>
+          </Grid>
+          <ScrollViewer Grid.Row="5" x:Name="OutputList" IsEnabled="{Binding !BindingLocalPort}" HorizontalScrollBarVisibility="Disabled">
+            <ItemsControl ItemsSource="{Binding Outputs}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="local:OutputViewModel">
+                  <local:OutputView/>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </ScrollViewer>
+        </Grid>
+      </Grid>
+      <Grid Margin="16" IsVisible="{Binding Watching}">
+        <local:PlaybackView DataContext="{Binding Viewer}"/>
+      </Grid>
+      <ScrollViewer IsVisible="{Binding Preferences}" Margin="20,16">
+        <StackPanel MaxWidth="740" Spacing="16" HorizontalAlignment="Stretch">
+          <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Left">
+            <mi:MaterialIcon Classes="section" Kind="CogOutline"/>
+            <TextBlock Classes="title" Text="設定"/>
+          </StackPanel>
+          <Border Classes="panel" Padding="20">
+            <Grid ColumnDefinitions="1.2*,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="16" RowSpacing="12">
+              <TextBlock Grid.Row="0" Text="映像サイズ" VerticalAlignment="Center"/>
+              <ComboBox Grid.Row="0" Grid.Column="1" AutomationProperties.Name="映像サイズ" ItemsSource="{Binding Settings.Resolutions}" SelectedIndex="{Binding Settings.Resolution, Mode=TwoWay}" HorizontalAlignment="Stretch"/>
+              <TextBlock Grid.Row="1" Text="フレームレート (fps)" VerticalAlignment="Center"/>
+              <ComboBox Grid.Row="1" Grid.Column="1" AutomationProperties.Name="フレームレート (fps)" ItemsSource="{Binding Settings.Rates}" SelectedItem="{Binding Settings.FrameRate, Mode=TwoWay}" HorizontalAlignment="Stretch"/>
+              <TextBlock Grid.Row="2" Text="映像 (kbps)" VerticalAlignment="Center"/>
+              <ComboBox Grid.Row="2" Grid.Column="1" AutomationProperties.Name="映像 (kbps)" ItemsSource="{Binding Settings.VideoRates}" SelectedItem="{Binding Settings.VideoRate, Mode=TwoWay}" HorizontalAlignment="Stretch"/>
+              <TextBlock Grid.Row="3" Text="音声 (kbps)" VerticalAlignment="Center"/>
+              <ComboBox Grid.Row="3" Grid.Column="1" AutomationProperties.Name="音声 (kbps)" ItemsSource="{Binding Settings.AudioRates}" SelectedItem="{Binding Settings.AudioRate, Mode=TwoWay}" HorizontalAlignment="Stretch"/>
+              <TextBlock Grid.Row="4" Text="テーマ" VerticalAlignment="Center"/>
+              <ComboBox Grid.Row="4" Grid.Column="1" AutomationProperties.Name="テーマ" ItemsSource="{Binding Settings.Themes}" SelectedIndex="{Binding Settings.Theme, Mode=TwoWay}" HorizontalAlignment="Stretch"/>
+              <TextBlock Grid.Row="5" Text="映像と音声の変更はプレビューの再開時に反映します。" TextWrapping="Wrap" Classes="detail"/>
+              <Button Grid.Column="1" Grid.Row="5" Classes="secondary" Command="{Binding Settings.ResetCommand}" AutomationProperties.Name="初期値に戻す">
+                <StackPanel Orientation="Horizontal" Spacing="4">
+                  <mi:MaterialIcon Kind="Restore" Width="16" Height="16"/>
+                  <TextBlock Text="初期値に戻す" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
+            </Grid>
+          </Border>
+          <Border Classes="panel" Padding="20">
+            <StackPanel Spacing="12">
+              <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Left">
+                <mi:MaterialIcon Classes="section" Kind="ServerNetwork"/>
+                <TextBlock Classes="heading" Text="ローカル MediaMTX"/>
+              </StackPanel>
+              <Grid ColumnDefinitions="Auto,96,*,Auto" RowDefinitions="Auto,Auto" RowSpacing="4" ColumnSpacing="8">
+                <TextBlock Classes="metrics" Text="プロトコル"/>
+                <TextBlock Classes="metrics" Grid.Column="1" Text="ポート"/>
+                <TextBlock Classes="metrics" Grid.Column="2" Text="パス"/>
+                <ComboBox Grid.Row="1" AutomationProperties.Name="プロトコル" ItemsSource="{Binding Settings.Protocols}" SelectedIndex="{Binding Settings.Protocol, Mode=TwoWay}" MinWidth="152"/>
+                <TextBox Grid.Row="1" Grid.Column="1" AutomationProperties.Name="ポート" Text="{Binding Settings.Port, Mode=TwoWay}" PlaceholderText="ポート"/>
+                <TextBox Grid.Row="1" Grid.Column="2" AutomationProperties.Name="パス" Text="{Binding Settings.Path, Mode=TwoWay}" PlaceholderText="パス"/>
+                <Button Grid.Row="1" Grid.Column="3" Classes="primary" Command="{Binding Settings.ApplyCommand}" AutomationProperties.Name="配信と視聴に適用">
+                  <StackPanel Orientation="Horizontal" Spacing="4">
+                    <mi:MaterialIcon Kind="Check" Width="16" Height="16"/>
+                    <TextBlock Text="配信と視聴に適用" VerticalAlignment="Center"/>
+                  </StackPanel>
+                </Button>
+              </Grid>
+              <TextBlock Text="{Binding Settings.PresetStatus}" TextWrapping="Wrap"
+                         IsVisible="{Binding Settings.PresetStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+            </StackPanel>
+          </Border>
+          <TextBlock Text="{Binding Settings.RuntimeInfo}" Classes="detail" TextWrapping="Wrap"/>
+        </StackPanel>
+      </ScrollViewer>
+      <Grid Margin="20,16" IsVisible="{Binding Diagnostics}" RowDefinitions="Auto,*" RowSpacing="14">
+        <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Left">
+          <mi:MaterialIcon Classes="section" Kind="TextBoxOutline"/>
+          <TextBlock Classes="title" Text="ログ"/>
+        </StackPanel>
+        <Button Classes="danger" Content="消去" HorizontalAlignment="Right" Command="{Binding Settings.ClearCommand}"/>
+        <Border Grid.Row="1" Classes="panel" Padding="16">
+          <ScrollViewer><SelectableTextBlock Text="{Binding Settings.LogText}" TextWrapping="Wrap"/></ScrollViewer>
+        </Border>
+      </Grid>
+      <ScrollViewer IsVisible="{Binding Codecs}">
+        <local:EncoderTools DataContext="{Binding Settings}" Margin="20,16"/>
+      </ScrollViewer>
+      <Grid Margin="20,16" IsVisible="{Binding Licenses}" RowDefinitions="Auto,Auto,*" RowSpacing="16">
+        <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Left">
+          <mi:MaterialIcon Classes="section" Kind="License"/>
+          <TextBlock Classes="title" Text="ライセンス"/>
+        </StackPanel>
+        <TextBox Grid.Row="1" Text="{Binding Settings.Search, Mode=TwoWay}" PlaceholderText="ライセンスを検索" AutomationProperties.Name="ライセンスを検索"/>
+        <Border Grid.Row="2" Classes="panel" Padding="16">
+          <ScrollViewer><SelectableTextBlock Text="{Binding Settings.Notices}" TextWrapping="Wrap"/></ScrollViewer>
+        </Border>
+      </Grid>
+    </Grid>
+    <Border Grid.Row="1" Grid.Column="1" Padding="16,8" Background="{DynamicResource StudioSurfaceBrush}"
+            BorderBrush="{DynamicResource StudioDividerBrush}" BorderThickness="0,1,0,0">
+      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+        <TextBlock Classes="metrics" Text="{Binding Notice}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Notice}"/>
+        <TextBlock Classes="metrics" Grid.Column="1" Text="{Binding Status}" FontWeight="SemiBold"/>
+      </Grid>
+    </Border>
+  </Grid>
+</Window>

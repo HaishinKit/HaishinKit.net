@@ -1,0 +1,1 @@
+static constexpr char source[] = R"HKCL(@HK_COMPOSE_SOURCE@)HKCL";

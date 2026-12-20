@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework Condition="'$(OS)' == 'Windows_NT'">net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Provider Condition="'$(Provider)' == ''">Base</Provider>
+    <StreamingVersion Condition="'$(StreamingVersion)' == ''">$(HaishinKitPackageVersion)</StreamingVersion>
+    <DefineConstants>$(DefineConstants);TEST_$(Provider)</DefineConstants>
+    <PackageName>HaishinKit.Streaming.$(Provider)</PackageName>
+    <PackageName Condition="'$(Provider)' == 'All'">HaishinKit.Streaming</PackageName>
+    <PackageName Condition="'$(Provider)' == 'Base'">HaishinKit</PackageName>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="$(PackageName)" Version="[$(StreamingVersion)]" />
+  </ItemGroup>
+</Project>

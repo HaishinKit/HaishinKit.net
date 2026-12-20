@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../Protocol.props" />
+  <PropertyGroup>
+    <Description>RTMP, RTMPS and Enhanced RTMP publishing and playback.</Description>
+    <PackageTags>HaishinKit;streaming;RTMP;RTMPS;EnhancedRTMP</PackageTags>
+  </PropertyGroup>
+</Project>

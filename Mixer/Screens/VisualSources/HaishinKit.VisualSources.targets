@@ -1,0 +1,12 @@
+<Project>
+  <!-- The WebView2 package supplies the native loader but its default targets
+       also reference WPF and WinForms. Reuse only its managed Core reference
+       for Windows consumers and preserve the corresponding notices. -->
+  <ItemGroup Condition="'$(PkgMicrosoft_Web_WebView2)' != ''">
+    <Reference Include="$(PkgMicrosoft_Web_WebView2)/lib_manual/netcoreapp3.0/Microsoft.Web.WebView2.Core.dll" />
+    <None Include="$(PkgMicrosoft_Web_WebView2)/LICENSE.txt" Link="Microsoft.Web.WebView2.LICENSE"
+          CopyToOutputDirectory="PreserveNewest" Pack="false" />
+    <None Include="$(PkgMicrosoft_Web_WebView2)/NOTICE.txt" Link="Microsoft.Web.WebView2.ThirdPartyNotices.txt"
+          CopyToOutputDirectory="PreserveNewest" Pack="false" />
+  </ItemGroup>
+</Project>

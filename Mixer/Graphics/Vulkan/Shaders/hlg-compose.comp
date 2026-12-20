@@ -1,0 +1,145 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rounded-corners.glsl"
+layout(local_size_x = 128) in;
+
+struct Layer {
+    ivec4 source;      // byte offset, width, height, opacity
+    ivec4 destination; // x, y, width, height
+    ivec4 alpha;       // alpha byte offset, format, radius (float bits), packed viewport
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer InputPixels { uint inputs[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Scene { Layer layers[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer OutputPixels { uint outputWords[]; };
+
+layout(push_constant) uniform Canvas {
+    uint width;
+    uint height;
+    uint byteCount;
+    uint layerCount;
+} canvas;
+
+const vec3 bt2020 = vec3(0.2627, 0.6780, 0.0593);
+const float a = 0.17883277;
+const float b = 0.28466892;
+const float c = 0.55991073;
+
+uint readByte(uint offset)
+{
+    return (inputs[offset / 4] >> ((offset % 4) * 8)) & 255;
+}
+
+float readP010(uint offset)
+{
+    return float((readByte(offset) | (readByte(offset + 1) << 8)) >> 6);
+}
+
+vec3 rgbFromYuv(float y, float cb, float cr, vec3 coefficients)
+{
+    float r = y + (2.0 - 2.0 * coefficients.r) * cr;
+    float blue = y + (2.0 - 2.0 * coefficients.b) * cb;
+    float g = (y - coefficients.r * r - coefficients.b * blue) / coefficients.g;
+    return clamp(vec3(r, g, blue), 0.0, 1.0);
+}
+
+vec3 inverseHlg(vec3 signal)
+{
+    return mix(signal * signal / 3.0, (exp((signal - c) / a) + b) / 12.0,
+        greaterThan(signal, vec3(0.5)));
+}
+
+vec3 forwardHlg(vec3 linear)
+{
+    return mix(sqrt(3.0 * linear), a * log(max(12.0 * linear - b, 1e-6)) + c,
+        greaterThan(linear, vec3(1.0 / 12.0)));
+}
+
+vec3 toDisplayLight(vec3 sceneLight)
+{
+    return sceneLight * pow(dot(sceneLight, bt2020), 0.2);
+}
+
+vec3 toSceneLight(vec3 displayLight)
+{
+    float luma = dot(displayLight, bt2020);
+    return luma > 0.0 ? displayLight / pow(luma, 0.2 / 1.2) : vec3(0.0);
+}
+
+vec3 readLinear(Layer layer, uint pixel, uint chroma)
+{
+    uint offset = uint(layer.source.x);
+    if (layer.alpha.y == 2) {
+        float y = (readP010(offset + 2 * pixel) - 64.0) / 876.0;
+        float cb = (readP010(offset + 2 * chroma) - 512.0) / 896.0;
+        float cr = (readP010(offset + 2 * chroma + 2) - 512.0) / 896.0;
+        return toDisplayLight(inverseHlg(rgbFromYuv(y, cb, cr, bt2020)));
+    }
+
+    float y = (float(readByte(offset + pixel)) - 16.0) / 219.0;
+    float cb = (float(readByte(offset + chroma)) - 128.0) / 224.0;
+    float cr = (float(readByte(offset + chroma + 1)) - 128.0) / 224.0;
+    vec3 coefficients = layer.alpha.y == 1 ? vec3(0.2126, 0.7152, 0.0722) : vec3(0.299, 0.587, 0.114);
+    vec3 signal = rgbFromYuv(y, cb, cr, coefficients);
+
+    // BT.601 inputs use the existing Windows matrix convention with BT.709 primaries.
+    vec3 linear = layer.alpha.y == 3
+        ? mix(signal / 12.92, pow((signal + 0.055) / 1.055, vec3(2.4)), greaterThan(signal, vec3(0.04045)))
+        : mix(signal / 4.5, pow((signal + 0.099) / 1.099, vec3(1.0 / 0.45)),
+            greaterThanEqual(signal, vec3(0.081)));
+    mat3 bt709ToBt2020 = mat3(
+        0.627404, 0.069097, 0.016391,
+        0.329283, 0.919540, 0.088013,
+        0.043313, 0.011363, 0.895595);
+    // SDR reference white is 203 cd/m² on a nominal 1000 cd/m² display.
+    return (bt709ToBt2020 * linear) * 0.203;
+}
+
+vec3 composeSignal(ivec2 position)
+{
+    vec3 linear = vec3(0.0);
+    for (uint index = 0; index < canvas.layerCount; ++index) {
+        Layer layer = layers[index];
+        ivec2 relative = position - layer.destination.xy;
+        if (any(lessThan(relative, ivec2(0))) || any(greaterThanEqual(relative, layer.destination.zw)))
+            continue;
+        ivec2 p = relative * layer.source.yz / layer.destination.zw;
+        uint pixel = uint(p.y * layer.source.y + p.x);
+        uint chroma = uint(layer.source.y * (layer.source.z + p.y / 2) + (p.x & ~1));
+        float alpha = layer.alpha.x < 0 ? 255.0 : float(readByte(uint(layer.alpha.x) + pixel));
+        float radius = intBitsToFloat(layer.alpha.z);
+        if (radius > 0.0)
+            alpha = floor(alpha * cornerCoverage(relative, layer.destination.zw, radius, layer.alpha.w) + 0.5);
+        float opacity = alpha * float(layer.source.w) / 65025.0;
+        linear = mix(linear, readLinear(layer, pixel, chroma), opacity);
+    }
+    return forwardHlg(clamp(toSceneLight(linear), 0.0, 1.0));
+}
+
+uint packP010(vec2 codes, float minimum, float maximum)
+{
+    uvec2 samples = uvec2(round(clamp(codes, minimum, maximum)));
+    return (samples.x << 6) | (samples.y << 22);
+}
+
+void main()
+{
+    uint word = gl_GlobalInvocationID.x;
+    uint lumaWords = canvas.width * canvas.height / 2;
+    if (word >= lumaWords)
+        return;
+
+    ivec2 p = ivec2(int(word * 2 % canvas.width), int(word * 2 / canvas.width));
+    vec3 left = composeSignal(p);
+    vec3 right = composeSignal(p + ivec2(1, 0));
+    vec2 y = vec2(dot(left, bt2020), dot(right, bt2020));
+    outputWords[word] = packP010(64.0 + 876.0 * y, 64.0, 940.0);
+    if ((p.y & 1) != 0)
+        return;
+
+    vec3 average = 0.25 * (left + right + composeSignal(p + ivec2(0, 1)) + composeSignal(p + ivec2(1, 1)));
+    float averageY = dot(average, bt2020);
+    vec2 uv = (average.br - averageY) / (2.0 - 2.0 * bt2020.br);
+    uint chromaWord = lumaWords + uint(p.y / 2) * (canvas.width / 2) + uint(p.x / 2);
+    outputWords[chromaWord] = packP010(512.0 + 896.0 * uv, 64.0, 960.0);
+}

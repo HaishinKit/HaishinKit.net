@@ -1,0 +1,20 @@
+EXPORTS
+    hk_cuda_select_adapter
+    hk_hw_create
+    hk_hw_encode
+    hk_hw_bitrate
+    hk_hw_destroy
+    hk_nvenc_create_avc
+    hk_nvenc_create_hevc
+    hk_nvenc_create_hevc_hlg
+    hk_nvenc_create_av1_hlg
+    hk_nvenc_encode_avc
+    hk_nvenc_create_dxgi
+    hk_nvenc_encode_dxgi
+    hk_nvdec_create
+    hk_nvdec_create_hlg
+    hk_nvdec_push
+    hk_nvdec_push_gpu
+    hk_nvdec_copy_dxgi
+    hk_nvdec_next
+    hk_nvdec_destroy

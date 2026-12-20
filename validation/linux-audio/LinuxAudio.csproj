@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../HaishinKit.csharp.csproj" />
+    <Compile Include="../../Mixer/Devices/PipeWire/LinuxAudioDevices.cs" Link="LinuxAudioDevices.cs" />
+    <Compile Include="../../exsample/Scenes/SceneDevice.cs" Link="SceneDevice.cs" />
+  </ItemGroup>
+</Project>

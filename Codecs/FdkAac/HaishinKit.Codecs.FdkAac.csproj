@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../Codec.props" />
+  <PropertyGroup>
+    <Description>AAC audio support with the Fraunhofer FDK AAC library.</Description>
+    <PackageTags>HaishinKit;streaming;codecs;AAC;FDK-AAC;audio</PackageTags>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.21)
+project(hkx11 LANGUAGES CXX)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(XCB REQUIRED IMPORTED_TARGET xcb xcb-composite)
+add_library(hkx11 SHARED window.cpp)
+target_compile_features(hkx11 PRIVATE cxx_std_17)
+target_link_libraries(hkx11 PRIVATE PkgConfig::XCB)

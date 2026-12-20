@@ -1,0 +1,108 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mi="using:Material.Icons.Avalonia"
+             xmlns:local="using:RtmpMonitor" x:Class="RtmpMonitor.PlaybackView" x:DataType="local:PlaybackViewModel">
+  <Grid>
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="*" MinWidth="320"/>
+      <ColumnDefinition Width="12"/>
+      <ColumnDefinition Width="300" MinWidth="268" MaxWidth="420"/>
+    </Grid.ColumnDefinitions>
+    <Grid RowDefinitions="*,Auto" RowSpacing="12">
+      <Border Classes="video">
+        <Grid>
+          <StackPanel IsVisible="{Binding !HasVideo}" Spacing="12" Margin="16" VerticalAlignment="Center">
+            <mi:MaterialIcon Kind="TelevisionPlay" Width="40" Height="40" HorizontalAlignment="Center" Foreground="{DynamicResource StudioVideoMutedBrush}"/>
+            <TextBlock Text="{Binding Hint}" TextWrapping="Wrap" TextAlignment="Center" Foreground="{DynamicResource StudioVideoTextBrush}"
+                       FontWeight="SemiBold" FontSize="19"/>
+            <Panel IsVisible="{Binding !IsActive}">
+              <TextBlock Text="視聴先の URL を入力して、視聴を開始してください。" TextAlignment="Center"
+                         TextWrapping="Wrap" Foreground="{DynamicResource StudioVideoMutedBrush}" IsVisible="{Binding !Listen}"/>
+              <TextBlock Text="受信ポートを指定して、待ち受けを開始してください。" TextAlignment="Center"
+                         TextWrapping="Wrap" Foreground="{DynamicResource StudioVideoMutedBrush}" IsVisible="{Binding Listen}"/>
+            </Panel>
+            <ProgressBar Width="140" Height="3" IsVisible="{Binding IsActive}" IsIndeterminate="{Binding !HasMedia}"/>
+          </StackPanel>
+          <Image x:Name="Video" Stretch="Uniform" AutomationProperties.Name="視聴プレビュー"/>
+        </Grid>
+      </Border>
+      <Grid Grid.Row="1" ColumnDefinitions="Auto,Auto,*" ColumnSpacing="12">
+        <Button x:Name="FloatPreview" Content="別ウィンドウ" IsEnabled="{Binding HasVideo}" Click="ToggleFloating"/>
+        <CheckBox Grid.Column="1" Content="ミュート" IsChecked="{Binding Muted, Mode=TwoWay}"/>
+        <TextBlock Grid.Column="2" HorizontalAlignment="Right" Text="{Binding VideoInfo}" Classes="metrics" ToolTip.Tip="{Binding VideoInfo}"
+                   TextTrimming="CharacterEllipsis"/>
+      </Grid>
+    </Grid>
+    <GridSplitter Grid.Column="1" AutomationProperties.Name="プレビューと視聴ソースの幅"/>
+    <Border Grid.Column="2" Classes="panel" Padding="16">
+      <Grid RowDefinitions="*,Auto" RowSpacing="12">
+        <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+          <StackPanel Spacing="16" Margin="0,0,4,0">
+            <StackPanel Spacing="8" IsEnabled="{Binding !IsActive}">
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <mi:MaterialIcon Classes="section" Kind="PlayCircleOutline"/>
+                <TextBlock Text="視聴ソース" Classes="heading"/>
+              </StackPanel>
+              <ComboBox AutomationProperties.Name="視聴モード" ItemsSource="{Binding Modes}" SelectedIndex="{Binding Mode, Mode=TwoWay}" HorizontalAlignment="Stretch"/>
+              <TextBlock Text="視聴 URL" IsVisible="{Binding !Listen}"/>
+              <TextBox Text="{Binding Url, Mode=TwoWay}" IsVisible="{Binding !Listen}" KeyDown="EndpointKeyDown"
+                       AutomationProperties.Name="視聴 URL"/>
+              <TextBlock Text="RTMP / RTMPS / SRT / WHEP (HTTP・HTTPS)" IsVisible="{Binding !Listen}" TextWrapping="Wrap" Classes="metrics"/>
+              <StackPanel Spacing="8" IsVisible="{Binding Whep}">
+                <TextBlock Text="WHEP 映像コーデック"/>
+                <ComboBox ItemsSource="{Binding Codecs}" SelectedIndex="{Binding CodecIndex, Mode=TwoWay}"
+                          HorizontalAlignment="Stretch" AutomationProperties.Name="WHEP 映像コーデック"/>
+                <TextBlock Text="Bearer トークン（任意）"/>
+                <TextBox Text="{Binding Bearer, Mode=TwoWay}" PasswordChar="●" AutomationProperties.Name="WHEP Bearer トークン"/>
+              </StackPanel>
+              <StackPanel IsVisible="{Binding Listen}" Spacing="8">
+                <TextBlock Text="受信ポート"/>
+                <TextBox Text="{Binding ListenPort, Mode=TwoWay}" MaxLength="5" AutomationProperties.Name="受信ポート"/>
+                <TextBlock Text="{Binding ListenerHint}" Classes="metrics" TextWrapping="Wrap"/>
+              </StackPanel>
+              <CheckBox Content="NVDEC を優先" IsVisible="{Binding CanUseNvdec}" IsChecked="{Binding Nvdec, Mode=TwoWay}"/>
+            </StackPanel>
+            <StackPanel Spacing="8" IsVisible="{Binding HasSpeakerPicker}">
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <mi:MaterialIcon Classes="section" Kind="Headphones"/>
+                <TextBlock Text="音声出力" Classes="heading"/>
+              </StackPanel>
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" IsEnabled="{Binding !Scanning}">
+                <ComboBox ItemsSource="{Binding Speakers}" SelectedItem="{Binding Speaker, Mode=TwoWay}"
+                          HorizontalAlignment="Stretch" PlaceholderText="出力なし" AutomationProperties.Name="音声出力"/>
+                <Button Grid.Column="1" Classes="quiet icon" Command="{Binding RefreshSpeakersCommand}"
+                        ToolTip.Tip="音声出力を再検出" AutomationProperties.Name="音声出力を再検出">
+                  <mi:MaterialIcon Kind="Refresh" Width="16" Height="16"/>
+                </Button>
+              </Grid>
+            </StackPanel>
+            <Separator/>
+            <StackPanel Spacing="8">
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <mi:MaterialIcon Classes="section" Kind="Speedometer"/>
+                <TextBlock Text="受信状況" Classes="heading"/>
+              </StackPanel>
+              <TextBlock Text="{Binding Metrics}" TextWrapping="Wrap"/>
+              <TextBlock Text="{Binding Transport}" TextWrapping="Wrap" Classes="detail"/>
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <ProgressBar Classes="meter" Value="{Binding Meter}" Maximum="60" AutomationProperties.Name="受信音声レベル"/>
+                <TextBlock Grid.Column="1" Classes="metrics" MinWidth="76" TextAlignment="Right" Text="{Binding Db}"/>
+              </Grid>
+              <TextBlock Text="{Binding AudioState}" TextWrapping="Wrap"/>
+            </StackPanel>
+          </StackPanel>
+        </ScrollViewer>
+        <StackPanel Grid.Row="1" Spacing="8">
+          <TextBlock Text="{Binding Status}" TextWrapping="Wrap"/>
+          <Button Classes.primary="{Binding !IsActive}" Classes.danger="{Binding IsActive}" Command="{Binding ToggleCommand}" IsEnabled="{Binding !Stopping}"
+                  HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" MinHeight="40" AutomationProperties.Name="{Binding ToggleLabel}">
+            <StackPanel Orientation="Horizontal" Spacing="4">
+              <mi:MaterialIcon Kind="Play" Width="16" Height="16" IsVisible="{Binding !IsActive}"/>
+              <mi:MaterialIcon Kind="Stop" Width="16" Height="16" IsVisible="{Binding IsActive}"/>
+              <TextBlock Text="{Binding ToggleLabel}" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+        </StackPanel>
+      </Grid>
+    </Border>
+  </Grid>
+</UserControl>

@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework Condition="'$(OS)' == 'Windows_NT'">net10.0-windows</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../HaishinKit.csharp.csproj" />
+    <Compile Include="../../Streaming/Rtmp/RtmpChunks.cs" Link="RtmpChunks.cs" />
+    <Compile Include="../../Streaming/Rtmp/RtmpAmf0.cs" Link="RtmpAmf0.cs" />
+  </ItemGroup>
+</Project>

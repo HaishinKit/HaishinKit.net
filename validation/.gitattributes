@@ -1,0 +1,4 @@
+codec-packages/run.sh text eol=lf
+streaming-packages/run.sh text eol=lf
+visual-sources-packages/run.sh text eol=lf
+nuget/consumer.sh text eol=lf

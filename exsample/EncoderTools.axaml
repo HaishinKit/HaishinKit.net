@@ -1,0 +1,51 @@
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:mi="using:Material.Icons.Avalonia" xmlns:local="using:RtmpMonitor"
+    x:Class="RtmpMonitor.EncoderTools" x:DataType="local:SettingsViewModel" x:CompileBindings="True">
+  <UserControl.Resources>
+    <DataTemplate x:Key="CodecRowTemplate" x:DataType="local:CodecAvailabilityRow">
+      <Border BorderBrush="{DynamicResource StudioDividerBrush}" BorderThickness="0,1,0,0" Padding="14,7">
+        <Grid ColumnDefinitions="1.5*,0.75*,1.05*,1.25*,1.25*" ColumnSpacing="12">
+          <SelectableTextBlock Text="{Binding Provider}" FontWeight="SemiBold" TextWrapping="Wrap" VerticalAlignment="Center"/>
+          <SelectableTextBlock Grid.Column="1" Text="{Binding Name}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+          <SelectableTextBlock Grid.Column="2" Text="{Binding Mode}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+          <SelectableTextBlock Grid.Column="3" Text="{Binding Encoder}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+          <SelectableTextBlock Grid.Column="4" Text="{Binding Decoder}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+        </Grid>
+      </Border>
+    </DataTemplate>
+    <ControlTemplate x:Key="CodecTable" TargetType="ItemsControl">
+      <Border Classes="panel">
+        <StackPanel>
+          <Grid ColumnDefinitions="1.5*,0.75*,1.05*,1.25*,1.25*" ColumnSpacing="12" Margin="14,9">
+            <TextBlock Text="プロバイダー"/>
+            <TextBlock Grid.Column="1" Text="形式"/>
+            <TextBlock Grid.Column="2" Text="区分"/>
+            <TextBlock Grid.Column="3" Text="エンコード"/>
+            <TextBlock Grid.Column="4" Text="デコード"/>
+          </Grid>
+          <ItemsPresenter Name="PART_ItemsPresenter" ItemsPanel="{TemplateBinding ItemsPanel}"/>
+        </StackPanel>
+      </Border>
+    </ControlTemplate>
+  </UserControl.Resources>
+  <StackPanel Spacing="16">
+    <TextBlock Text="{Binding ProbeStatus}" TextWrapping="Wrap"
+               IsVisible="{Binding ProbeStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+    <StackPanel Spacing="8">
+      <StackPanel Orientation="Horizontal" Spacing="8">
+        <mi:MaterialIcon Kind="VideoOutline" Width="20" Height="20" VerticalAlignment="Center" Foreground="{DynamicResource StudioAccentTextBrush}"/>
+        <TextBlock Text="映像" FontSize="17" FontWeight="SemiBold" VerticalAlignment="Center"/>
+      </StackPanel>
+      <ItemsControl ItemsSource="{Binding VideoCodecRows}" ItemTemplate="{StaticResource CodecRowTemplate}"
+                    Template="{StaticResource CodecTable}"/>
+    </StackPanel>
+    <StackPanel Spacing="8">
+      <StackPanel Orientation="Horizontal" Spacing="8">
+        <mi:MaterialIcon Kind="VolumeHigh" Width="20" Height="20" VerticalAlignment="Center" Foreground="{DynamicResource StudioAccentTextBrush}"/>
+        <TextBlock Text="音声" FontSize="17" FontWeight="SemiBold" VerticalAlignment="Center"/>
+      </StackPanel>
+      <ItemsControl ItemsSource="{Binding AudioCodecRows}" ItemTemplate="{StaticResource CodecRowTemplate}"
+                    Template="{StaticResource CodecTable}"/>
+    </StackPanel>
+  </StackPanel>
+</UserControl>

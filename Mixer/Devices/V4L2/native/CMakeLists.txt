@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.21)
+project(hkv4l2 LANGUAGES CXX)
+
+add_library(hkv4l2 SHARED v4l2.cpp output.cpp)
+target_compile_features(hkv4l2 PRIVATE cxx_std_11)
+
+find_package(JPEG QUIET)
+if(JPEG_FOUND)
+    target_include_directories(hkv4l2 PRIVATE ${JPEG_INCLUDE_DIRS})
+    target_compile_definitions(hkv4l2 PRIVATE HK_V4L2_JPEG)
+    target_link_libraries(hkv4l2 PRIVATE ${CMAKE_DL_LIBS})
+    message(STATUS "V4L2 MJPEG enabled (runtime-loaded libjpeg)")
+else()
+    message(STATUS "V4L2 MJPEG disabled (JPEG development files unavailable)")
+endif()

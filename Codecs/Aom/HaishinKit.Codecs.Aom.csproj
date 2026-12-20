@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../Codec.props" />
+  <PropertyGroup>
+    <Description>AV1 software video encoding and decoding with libaom.</Description>
+    <PackageTags>HaishinKit;streaming;codecs;AV1;libaom;video</PackageTags>
+    <DefineConstants>$(DefineConstants);HK_AOM</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <Compile Include="../Portable/LinuxVideo.cs" />
+  </ItemGroup>
+</Project>

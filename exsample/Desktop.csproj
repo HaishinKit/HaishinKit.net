@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework Condition="'$(OS)' == 'Windows_NT' and '$(PortableMonitor)' != 'true'">net10.0-windows</TargetFramework>
+    <TargetFramework Condition="'$(TargetFramework)' == ''">net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <OutputType Condition="'$(TargetFramework)' == 'net10.0-windows'">WinExe</OutputType>
+    <AssemblyName>HaishinKit.Desktop</AssemblyName>
+    <AssemblyTitle>HaishinKit</AssemblyTitle>
+    <Product>HaishinKit</Product>
+    <ApplicationIcon>Assets/HaishinKit.ico</ApplicationIcon>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <DefaultItemExcludes>$(DefaultItemExcludes);build/**</DefaultItemExcludes>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia.Desktop" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
+    <PackageReference Include="Material.Icons.Avalonia" Version="3.0.2" />
+    <PackageReference Include="NAudio.Core" Version="2.2.1" />
+    <ProjectReference Include="../HaishinKit.csharp.csproj" />
+    <AvaloniaResource Include="Assets/HaishinKit.png" />
+    <None Update="Assets/*.LICENSE.txt" TargetPath="licenses/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <PackageReference Include="NAudio.WinMM" Version="2.2.1" />
+    <Compile Remove="LinuxAudio.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <Compile Remove="WindowsAudio.cs" />
+    <None Include="build/codecs/openh264/libhkopenh264.so" Condition="Exists('build/codecs/openh264/libhkopenh264.so')" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="build/mixer-devices/v4l2/libhkv4l2.so" Condition="Exists('build/mixer-devices/v4l2/libhkv4l2.so')" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Import Project="../Codecs/HaishinKit.Codecs.props" />
+  <Import Project="../Streaming/HaishinKit.Streaming.props" />
+</Project>

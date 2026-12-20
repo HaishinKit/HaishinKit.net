@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LinuxPackageVersion Condition="'$(LinuxPackageVersion)' == ''">0.1.0-local.1</LinuxPackageVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="HaishinKit.csharp.Linux.Local" Version="[$(LinuxPackageVersion)]" />
+  </ItemGroup>
+</Project>

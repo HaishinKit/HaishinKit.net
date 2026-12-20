@@ -1,0 +1,17 @@
+--- a/src/vulkan.rs
++++ b/src/vulkan.rs
+@@ -1640,5 +1640,14 @@
+                 extension_names.push(name);
+             }
+         };
++        // Optional shared storage for the Vulkan Video encoder. No codec
++        // extensions or encode queue are required on the playback device.
++        #[cfg(target_os = "windows")]
++        let sharing = c"VK_KHR_external_memory_win32";
++        #[cfg(not(target_os = "windows"))]
++        let sharing = c"VK_KHR_external_memory_fd";
++        if selected_device_exts.as_ref().is_some_and(|exts| has_extension(exts, sharing)) {
++            push_ext(sharing.as_ptr());
++        }
+         if video_encode_queue_family.is_some() {
+             push_ext(ash::khr::video_encode_queue::NAME.as_ptr());

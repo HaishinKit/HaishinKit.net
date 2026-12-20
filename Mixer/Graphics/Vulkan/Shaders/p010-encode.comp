@@ -1,0 +1,20 @@
+#version 450
+// P010 already contains limited-range BT.2020 HLG. Copy two Y samples or
+// one interleaved UV pair per word, extending the visible edges into padding.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Source { uint src[]; };
+layout(std430, binding = 2) writeonly buffer Destination { uint dst[]; };
+layout(push_constant) uniform Dimensions { uint width, height, stride, rows; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint words = stride / 2u;
+    if (i >= words * (rows + rows / 2u)) return;
+    uint x = i % words, y = i / words;
+    bool chroma = y >= rows;
+    uint sourceY = chroma ? height + min(y - rows, height / 2u - 1u) : min(y, height - 1u);
+    uint sourceWords = width / 2u;
+    uint pair = src[sourceY * sourceWords + min(x, sourceWords - 1u)];
+    if (!chroma && x >= sourceWords) pair = (pair & 0xffff0000u) | (pair >> 16);
+    dst[i] = pair;
+}

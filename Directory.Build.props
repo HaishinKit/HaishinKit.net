@@ -1,0 +1,31 @@
+<Project>
+  <PropertyGroup>
+    <!-- Shared by the SDK and isolated local-feed consumers. -->
+    <HaishinKitPackageVersion>0.1.0-preview.1</HaishinKitPackageVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="$(MSBuildProjectName.StartsWith('HaishinKit.'))">
+    <Version Condition="'$(Version)' == ''">$(HaishinKitPackageVersion)</Version>
+    <Authors>HaishinKit</Authors>
+    <Copyright>Copyright (c) 2026, shogo4405</Copyright>
+    <PackageLicenseExpression>BSD-3-Clause</PackageLicenseExpression>
+    <PackageProjectUrl>https://haishinkit.com/</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/HaishinKit/HaishinKit.net</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageIcon>icon.png</PackageIcon>
+  </PropertyGroup>
+  <!-- Keep the legacy all-in-one feeds' lib/ layout unchanged. -->
+  <PropertyGroup Condition="$(MSBuildProjectName.StartsWith('HaishinKit.')) and '$(HaishinKitLocalNativeDirectory)' == '' and '$(LinuxNativeRoot)' == ''">
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup Condition="$(MSBuildProjectName.StartsWith('HaishinKit.'))">
+    <None Include="$(MSBuildThisFileDirectory)LICENSE" Pack="true" PackagePath="" />
+    <None Include="$(MSBuildThisFileDirectory)exsample/Assets/HaishinKit.png" Pack="true" PackagePath="icon.png" />
+    <!-- The icon and the RTMP port both derive from HaishinKit.swift. -->
+    <None Include="$(MSBuildThisFileDirectory)exsample/Assets/HaishinKit.swift.LICENSE.txt" Pack="true" PackagePath="licenses/" />
+    <None Include="$(MSBuildThisFileDirectory)docs/packages/$(MSBuildProjectName).md"
+          Condition="$(MSBuildProjectName.StartsWith('HaishinKit.Codecs')) or $(MSBuildProjectName.StartsWith('HaishinKit.Streaming'))"
+          Pack="true" PackagePath="README.md" />
+  </ItemGroup>
+</Project>

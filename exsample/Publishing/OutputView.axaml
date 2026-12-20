@@ -1,0 +1,58 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mi="using:Material.Icons.Avalonia"
+             xmlns:local="using:RtmpMonitor"
+             x:Class="RtmpMonitor.OutputView" x:DataType="local:OutputViewModel">
+  <Border Classes="panel" Padding="12" Margin="0,0,0,8">
+    <StackPanel Spacing="8">
+      <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+        <TextBox Text="{Binding Url, Mode=TwoWay}" PlaceholderText="RTMP(S) / SRT / WHIP URL"
+                 IsEnabled="{Binding !Active}" AutomationProperties.Name="配信先 URL"/>
+        <Button Grid.Column="1" Command="{Binding ToggleCommand}"
+                Classes.primary="{Binding !Active}" Classes.danger="{Binding Active}"
+                IsEnabled="{Binding !Stopping}" MinWidth="88" AutomationProperties.Name="{Binding ToggleLabel}">
+          <StackPanel Orientation="Horizontal" Spacing="4">
+            <mi:MaterialIcon Kind="Broadcast" Width="16" Height="16" IsVisible="{Binding !Active}"/>
+            <mi:MaterialIcon Kind="Stop" Width="16" Height="16" IsVisible="{Binding Active}"/>
+            <TextBlock Text="{Binding ToggleLabel}" VerticalAlignment="Center"/>
+          </StackPanel>
+        </Button>
+        <Button Grid.Column="2" Classes="icon quiet danger" Command="{Binding RemoveCommand}" IsEnabled="{Binding !Active}"
+                IsVisible="{Binding CanRemove}" ToolTip.Tip="この配信先を削除" AutomationProperties.Name="配信先を削除">
+          <mi:MaterialIcon Kind="DeleteOutline" Width="16" Height="16"/>
+        </Button>
+      </Grid>
+      <WrapPanel>
+        <ComboBox x:Name="VideoCodec" ItemsSource="{Binding Codecs}" SelectedIndex="{Binding CodecIndex, Mode=TwoWay}"
+                  MinWidth="98" Margin="0,0,8,0" IsEnabled="{Binding !Active}" AutomationProperties.Name="映像コーデック"/>
+        <ComboBox ItemsSource="{Binding VideoRates}" SelectedIndex="{Binding BitrateIndex, Mode=TwoWay}"
+                  MinWidth="128" Margin="0,0,8,0" IsEnabled="{Binding !Active}" AutomationProperties.Name="映像ビットレート"/>
+        <ToggleButton x:Name="Details" AutomationProperties.Name="配信の詳細設定">
+          <StackPanel Orientation="Horizontal" Spacing="4">
+            <mi:MaterialIcon Kind="TuneVariant" Width="16" Height="16"/>
+            <TextBlock Text="詳細" VerticalAlignment="Center"/>
+          </StackPanel>
+        </ToggleButton>
+      </WrapPanel>
+      <WrapPanel IsVisible="{Binding #Details.IsChecked}" IsEnabled="{Binding !Active}">
+        <StackPanel Spacing="4" Margin="0,0,8,8">
+          <TextBlock Classes="metrics" Text="出力サイズ"/>
+          <ComboBox AutomationProperties.Name="出力サイズ" ItemsSource="{Binding Sizes}" SelectedIndex="{Binding ResolutionIndex, Mode=TwoWay}" MinWidth="148"/>
+        </StackPanel>
+        <StackPanel Spacing="4" Margin="0,0,8,8">
+          <TextBlock Classes="metrics" Text="フレームレート"/>
+          <ComboBox AutomationProperties.Name="フレームレート" ItemsSource="{Binding FrameRates}" SelectedIndex="{Binding FpsIndex, Mode=TwoWay}" MinWidth="148"/>
+        </StackPanel>
+        <StackPanel Spacing="4" Margin="0,0,8,8" IsVisible="{Binding ChooseAudio}">
+          <TextBlock Classes="metrics" Text="音声コーデック"/>
+          <ComboBox x:Name="AudioCodec" AutomationProperties.Name="音声コーデック" ItemsSource="{Binding AudioCodecs}" SelectedIndex="{Binding AudioCodecIndex, Mode=TwoWay}" MinWidth="128"/>
+        </StackPanel>
+        <StackPanel Spacing="4" Margin="0,0,8,8">
+          <TextBlock Classes="metrics" Text="音声ビットレート"/>
+          <ComboBox AutomationProperties.Name="音声ビットレート" ItemsSource="{Binding AudioRates}" SelectedIndex="{Binding AudioRateIndex, Mode=TwoWay}" MinWidth="128"/>
+        </StackPanel>
+      </WrapPanel>
+      <TextBlock Text="{Binding Status}" Classes="metrics" TextWrapping="Wrap"/>
+    </StackPanel>
+  </Border>
+</UserControl>

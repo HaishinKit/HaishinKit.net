@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../Codec.props" />
+  <PropertyGroup>
+    <Description>VP8 and VP9 software video encoding and decoding with libvpx.</Description>
+    <PackageTags>HaishinKit;streaming;codecs;VP8;VP9;libvpx;video</PackageTags>
+  </PropertyGroup>
+</Project>

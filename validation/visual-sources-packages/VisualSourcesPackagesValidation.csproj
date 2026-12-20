@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFrameworks>net10.0;net10.0-windows</TargetFrameworks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <VisualSourcesVersion Condition="'$(VisualSourcesVersion)' == ''">$(HaishinKitPackageVersion)</VisualSourcesVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="HaishinKit.VisualSources" Version="[$(VisualSourcesVersion)]" />
+    <Compile Include="../visual-sources/Program.cs" Link="Program.cs" />
+  </ItemGroup>
+</Project>

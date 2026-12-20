@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFrameworks>net10.0;net10.0-windows</TargetFrameworks><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../HaishinKit.csharp.csproj" />
+    <Compile Include="../../exsample/SampleArguments.cs;../../exsample/CodecChoices.cs;../../exsample/Binding.cs;../../exsample/Publishing/OutputViewModel.cs" Link="Sample/%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

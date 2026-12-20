@@ -1,0 +1,18 @@
+# Dedicated localhost-only test listeners; stop only the instance you start.
+moq: no
+playback: no
+api: no
+metrics: no
+pprof: no
+rtsp: no
+hls: no
+rtmpAddress: 127.0.0.1:21970
+webrtcAddress: 127.0.0.1:21971
+webrtcLocalUDPAddress: 127.0.0.1:21972
+webrtcLocalTCPAddress: ''
+webrtcICEServers2: []
+webrtcIPsFromInterfaces: no
+webrtcAdditionalHosts: [127.0.0.1]
+srtAddress: 127.0.0.1:21973
+paths:
+  all_others:

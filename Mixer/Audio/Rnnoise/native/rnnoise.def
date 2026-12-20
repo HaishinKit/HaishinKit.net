@@ -1,0 +1,5 @@
+EXPORTS
+    rnnoise_get_frame_size
+    rnnoise_create
+    rnnoise_destroy
+    rnnoise_process_frame

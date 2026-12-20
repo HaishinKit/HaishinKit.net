@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../Protocol.props" />
+  <PropertyGroup>
+    <Description>WHIP publishing, WHEP playback, WebRTC duplex sessions and data channels with libdatachannel.</Description>
+    <PackageTags>HaishinKit;streaming;WHIP;WHEP;WebRTC;libdatachannel</PackageTags>
+  </PropertyGroup>
+</Project>

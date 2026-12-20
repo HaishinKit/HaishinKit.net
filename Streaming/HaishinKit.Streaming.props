@@ -1,0 +1,7 @@
+<Project>
+  <ItemGroup>
+    <ProjectReference Include="$(MSBuildThisFileDirectory)All/HaishinKit.Streaming.csproj">
+      <AdditionalProperties Condition="'$(HaishinKitCoreAssembly)' != ''">HaishinKitCoreAssembly=$(HaishinKitCoreAssembly)</AdditionalProperties>
+    </ProjectReference>
+  </ItemGroup>
+</Project>

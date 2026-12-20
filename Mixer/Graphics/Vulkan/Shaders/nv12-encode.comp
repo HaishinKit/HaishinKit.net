@@ -1,0 +1,33 @@
+#version 450
+// Same limited-range integer coefficients as Nv12Color.Bt601ToLimitedBt709.
+// Each invocation writes one word. Replicate the final pixel or UV pair in
+// the coded padding so odd macroblock boundaries cannot sample a black edge.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Source { uint src[]; };
+layout(std430, binding = 2) writeonly buffer Destination { uint dst[]; };
+layout(push_constant) uniform Dimensions { uint width, height, stride, rows; };
+int sampleByte(uint index) {
+    return int((src[index >> 2] >> ((index & 3u) * 8u)) & 255u);
+}
+uint convert(uint index) {
+    uint area = stride * rows;
+    bool chroma = index >= area;
+    uint pos = chroma ? index - area : index;
+    uint x = min(pos % stride, width - 1u);
+    uint y = min(pos / stride, (chroma ? height / 2u : height) - 1u);
+    uint uv = width * (height + (chroma ? y : y / 2u)) + (x & ~1u);
+    int cb = sampleByte(uv) - 128;
+    int cr = sampleByte(uv + 1u) - 128;
+    if (!chroma) {
+        int delta = (-1893 * cb - 3407 * cr + 8192) >> 14;
+        return uint(clamp(sampleByte(y * width + x) + delta, 16, 235));
+    }
+    int value = (index & 1u) == 0u ? 16689 * cb + 1878 * cr : 1230 * cb + 16799 * cr;
+    return uint(clamp(128 + ((value + 8192) >> 14), 16, 240));
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x * 4u;
+    if (i >= stride * rows * 3u / 2u) return;
+    dst[i >> 2] = convert(i) | (convert(i + 1u) << 8) |
+        (convert(i + 2u) << 16) | (convert(i + 3u) << 24);
+}

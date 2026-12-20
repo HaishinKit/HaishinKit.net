@@ -1,0 +1,15 @@
+<Project>
+  <!-- Private feeds only. Stage one provider's binaries and notices together. -->
+  <ItemGroup Condition="'$(HaishinKitProviderAssets)' != ''">
+    <_ProviderNative Include="$(HaishinKitProviderAssets)/$(MSBuildProjectName)/runtimes/**/native/*" />
+    <_ProviderNotice Include="$(HaishinKitProviderAssets)/$(MSBuildProjectName)/licenses/*" />
+    <None Include="@(_ProviderNative)" Pack="true" PackagePath="runtimes/" />
+    <None Include="@(_ProviderNotice)" Pack="true" PackagePath="licenses/" />
+  </ItemGroup>
+  <Target Name="CheckProviderPackInputs" BeforeTargets="GenerateNuspec">
+    <Error Condition="'$(HaishinKitCoreAssembly)' != ''"
+           Text="Pack $(MSBuildProjectName) with its SDK project reference, not a prebuilt assembly." />
+    <Error Condition="'@(_ProviderNative)' != '' and '@(_ProviderNotice)' == ''"
+           Text="Missing redistribution notices for $(MSBuildProjectName). Stage reviewed files under licenses/." />
+  </Target>
+</Project>

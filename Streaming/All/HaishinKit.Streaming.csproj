@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../Protocol.props" />
+  <PropertyGroup>
+    <Description>RTMP, SRT, WHIP, WHEP and WebRTC providers with an SRT to RTMP relay.</Description>
+    <PackageTags>HaishinKit;streaming;RTMP;SRT;WHIP;WHEP;WebRTC</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Rtmp/HaishinKit.Streaming.Rtmp.csproj" />
+    <ProjectReference Include="../Srt/HaishinKit.Streaming.Srt.csproj" />
+    <ProjectReference Include="../WebRtc/HaishinKit.Streaming.WebRtc.csproj" />
+  </ItemGroup>
+</Project>

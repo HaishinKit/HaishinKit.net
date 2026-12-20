@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+sdk=..
+mkdir -p build
+out="$PWD/build"
+cmake -S "$sdk/Codecs/OpenH264/native" -B "$out/codecs/openh264" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$out/codecs/openh264"
+cmake -S "$sdk/Mixer/Devices/V4L2/native" -B "$out/mixer-devices/v4l2" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$out/mixer-devices/v4l2"
+if pkg-config --exists 'libpipewire-0.3 >= 0.3.64'; then
+    cmake -S "$sdk/Mixer/Devices/PipeWire/native" -B "$out/mixer-devices/audio" -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$out/mixer-devices/audio" --parallel
+    export LD_LIBRARY_PATH="$out/mixer-devices/audio${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+if [[ -n "${NVDEC_INCLUDE_DIR:-}" ]] || pkg-config --exists 'ffnvcodec >= 12.1'; then
+    headers="${NVDEC_INCLUDE_DIR:-$(pkg-config --variable=includedir ffnvcodec)/ffnvcodec}"
+    # The sample only uses NVDEC. Ignore unrelated system NVENC headers.
+    cmake -S "$sdk/Codecs/Linux/native" -B "$out/codecs/hardware" -DCMAKE_BUILD_TYPE=Release \
+        -DNVDEC_INCLUDE_DIR="$headers" -DNVENC_INCLUDE_DIR:PATH=
+    cmake --build "$out/codecs/hardware" --parallel
+    export LD_LIBRARY_PATH="$out/codecs/hardware${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+if pkg-config --exists vpx; then
+    cmake -S "$sdk/Codecs/Vpx/native" -B "$out/codecs/vpx" -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$out/codecs/vpx" --parallel
+    export LD_LIBRARY_PATH="$out/codecs/vpx${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+if pkg-config --exists aom libde265 x265; then
+    cmake -S "$sdk/Codecs/Portable/native" -B "$out/codecs/portable" -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$out/codecs/portable" --parallel
+    export LD_LIBRARY_PATH="$out/codecs/portable${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+if pkg-config --exists 'libportal >= 0.7' libpipewire-0.3 xcb; then
+    cmake -S "$sdk/Mixer/Devices/Desktop/native" -B "$out/mixer-devices/screen" -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$out/mixer-devices/screen" --parallel
+    export LD_LIBRARY_PATH="$out/mixer-devices/screen${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+dotnet build ./Desktop.csproj -c Release --artifacts-path "$out/dotnet"
+exec dotnet "$out/dotnet/bin/Desktop/release/HaishinKit.Desktop.dll" "$@"

@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.18)
+project(hkscreen LANGUAGES CXX)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PORTAL REQUIRED IMPORTED_TARGET libportal>=0.7 libpipewire-0.3 xcb)
+add_library(hkscreen SHARED screen.cpp)
+target_compile_features(hkscreen PRIVATE cxx_std_17)
+set_target_properties(hkscreen PROPERTIES SKIP_BUILD_RPATH TRUE)
+target_link_libraries(hkscreen PRIVATE PkgConfig::PORTAL)
+
+# Preserve desktop and portal capture when the optional RandR headers are absent.
+pkg_check_modules(RANDR QUIET IMPORTED_TARGET xcb-randr>=1.12)
+if(RANDR_FOUND)
+    target_compile_definitions(hkscreen PRIVATE HK_X11_RANDR)
+    target_link_libraries(hkscreen PRIVATE PkgConfig::RANDR)
+endif()

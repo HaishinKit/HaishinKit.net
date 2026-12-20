@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../Protocol.props" />
+  <PropertyGroup>
+    <Description>SRT publishing and playback with MPEG-TS in caller, listener and rendezvous modes.</Description>
+    <PackageTags>HaishinKit;streaming;SRT;MPEG-TS;libsrt</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="HaishinKit.Streaming" />
+  </ItemGroup>
+</Project>

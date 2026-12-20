@@ -1,0 +1,85 @@
+#version 450
+
+// Own complete output words, including words spanning rows at widths such as 854.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Source { uint p010[]; };
+layout(std430, binding = 1) readonly buffer Curves { float lut[]; };
+layout(std430, binding = 2) writeonly buffer Target { uint nv12[]; };
+layout(push_constant) uniform Canvas { uint width, height; } canvas;
+const vec3 bt2020 = vec3(0.2627, 0.6780, 0.0593);
+const vec3 bt601 = vec3(0.299, 0.587, 0.114);
+
+// The three curves are generated once by HlgSdrConverter for both backends.
+float lookup(uint offset, float value)
+{
+    return lut[offset + uint(clamp(value, 0.0, 1.0) * 4095.0 + 0.5)];
+}
+
+vec3 toSdr(uint y10, vec2 uv)
+{
+    float y = (float(y10) - 64.0) / 876.0;
+    float r = y + 1.4746 * uv.y;
+    float b = y + 1.8814 * uv.x;
+    float g = (y - bt2020.x * r - bt2020.z * b) / bt2020.y;
+    vec3 light = vec3(lookup(0, r), lookup(0, g), lookup(0, b));
+    light *= lookup(4096, dot(light, bt2020));
+    vec3 sdr = vec3(dot(light, vec3(1.6605, -0.5876, -0.0728)),
+                    dot(light, vec3(-0.1246, 1.1329, -0.0083)),
+                    dot(light, vec3(-0.0182, -0.1006, 1.1187)));
+    return vec3(lookup(8192, sdr.x), lookup(8192, sdr.y), lookup(8192, sdr.z));
+}
+
+uint luma(vec3 color)
+{
+    return uint(clamp(16.5 + 219.0 * dot(color, bt601), 16.0, 235.0));
+}
+
+uvec3 tile(uint pair, uint row)
+{
+    uint stride = canvas.width / 2;
+    uint chroma = p010[(canvas.height + row) * stride + pair];
+    vec2 uv = (vec2((chroma >> 6) & 1023u, chroma >> 22) - 512.0) / 896.0;
+    uint top = p010[2 * row * stride + pair];
+    uint bottom = p010[(2 * row + 1) * stride + pair];
+    vec3 a = toSdr((top >> 6) & 1023u, uv);
+    vec3 b = toSdr(top >> 22, uv);
+    vec3 c = toSdr((bottom >> 6) & 1023u, uv);
+    vec3 d = toSdr(bottom >> 22, uv);
+    vec3 mean = (a + b + c + d) * 0.25;
+    vec2 diff = mean.br - dot(mean, bt601);
+    uvec2 cbcr = uvec2(clamp(128.5 + 224.0 * diff / vec2(1.772, 1.402), 16.0, 240.0));
+    return uvec3(luma(a) | (luma(b) << 8), luma(c) | (luma(d) << 8), cbcr.x | (cbcr.y << 8));
+}
+
+// On non-word-aligned rows a word can straddle two different chroma
+// blocks. Recompute those samples instead of using atomics or CPU repacking.
+uint halfWord(uint pair)
+{
+    uint pairs = canvas.width / 2;
+    uint row = pair / pairs;
+    bool uv = row >= canvas.height;
+    uvec3 codes = tile(pair % pairs, uv ? row - canvas.height : row / 2);
+    return uv ? codes.z : ((row & 1) == 0 ? codes.x : codes.y);
+}
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if ((canvas.width & 3) != 0) {
+        uint pairs = canvas.width * canvas.height * 3 / 4;
+        if (2 * index >= pairs) return;
+        uint word = halfWord(2 * index);
+        if (2 * index + 1 < pairs) word |= halfWord(2 * index + 1) << 16;
+        nv12[index] = word;
+        return;
+    }
+    // The common case writes both luma rows and chroma in one pass.
+    uint stride = canvas.width / 4;
+    uint row = index / stride;
+    if (row >= canvas.height / 2) return;
+    uint word = index % stride;
+    uvec3 packed = tile(2 * word, row) | (tile(2 * word + 1, row) << 16);
+    nv12[2 * row * stride + word] = packed.x;
+    nv12[(2 * row + 1) * stride + word] = packed.y;
+    nv12[canvas.height * stride + index] = packed.z;
+}

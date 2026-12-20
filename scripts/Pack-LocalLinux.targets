@@ -1,0 +1,15 @@
+<Project>
+  <!-- Only scripts/pack-local-linux.sh opts into these package assets. -->
+  <PropertyGroup>
+    <PackageId>HaishinKit.csharp.Linux.Local</PackageId>
+    <Description>Local Linux x64 build of HaishinKit with OpenH264 and V4L2 bridges.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(LinuxNativeRoot)/openh264/libhkopenh264.so;$(LinuxNativeRoot)/v4l2/libhkv4l2.so"
+          Pack="true" PackagePath="runtimes/linux-x64/native/" />
+    <None Include="$(LinuxNativeRoot)/extra/*.so" Pack="true" PackagePath="runtimes/linux-x64/native/" />
+    <None Include="$(MSBuildProjectDirectory)/docs/linux-media.md" Pack="true" PackagePath="linux-media.md" />
+    <None Include="$(MSBuildProjectDirectory)/docs/linux-package.md" Pack="true" PackagePath="README.md" />
+  </ItemGroup>
+</Project>
