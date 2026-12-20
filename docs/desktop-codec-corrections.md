@@ -52,7 +52,7 @@ Requesting Main, High or 31–59 fps with an older bridge fails explicitly.
 as an explicit registry factory (`media-foundation-nvenc`). SDR H.264 and HEVC
 without B-frames own their MF runtime. Registering this factory leaves AV1 selection unchanged.
 Request `CodecCapabilities.CreateHardwareRegistry("nvenc", VideoStreamCodec.Av1)`
-to use the [Windows x64 NVIDIA bridge](../README.md#nvidia-on-windows-x64)
+to use the [Windows x64 NVIDIA bridge](sdk-guide.md#nvidia-on-windows-x64)
 shared with `NvdecVideoDecoderFactory` for H.264, HEVC and AV1 playback. The encoder
 propagates its generation, forwards GOP size and dynamic controls, and
 fails if NVENC cannot open. With `MaxBFrames = 0`, H.264 passes profile and

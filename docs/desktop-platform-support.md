@@ -42,9 +42,9 @@ await session.CloseAsync();
 
 Here `sourceUrl`, `cancellation` and the render loop come from the host. For manual playback, use `CreatePlaybackSession` with `new MediaOutputScreenObject(session)` and advance the audio clock from the host. Use one delivery mode per consumer. The [session validation](../validation/platform-sessions/Program.cs) exercises both modes across reconnect.
 
-Use `MediaMixerOutput.StartPublishing(mixer, destination, encoding)` for RTMP(S), SRT or WHIP. The host drives the mixer. For [WHIP with explicit H.264 hardware encoding](../README.md#whip-and-whep), the SDK obtains SPS and PPS before connecting, opening a separate encoder when needed. The output connects one session, exposes it through `output.Session` and releases it on disposal. Preview, recording and other outputs can continue. See the [migration guide](../README.md#migrating-mixer-publishers).
+Use `MediaMixerOutput.StartPublishing(mixer, destination, encoding)` for RTMP(S), SRT or WHIP. The host drives the mixer. For [WHIP with explicit H.264 hardware encoding](sdk-guide.md#whip-and-whep), the SDK obtains SPS and PPS before connecting, opening a separate encoder when needed. The output connects one session, exposes it through `output.Session` and releases it on disposal. Preview, recording and other outputs can continue. See the [migration guide](sdk-guide.md#migrating-mixer-publishers).
 
-`KotlinCompatibilityProfile.AacEncoderSettings` provides 44.1 kHz mono AAC-LC settings on all targets. Use `KotlinCompatibilityProfile.AacEncoding` with `AacMixerFormat` for the same settings through `MediaMixerEncoding` on every target. The playback and history helpers in that profile work on all targets. The public mixer statistics records now live in `HaishinKit.Mixer`. See the [namespace migration table](../README.md#migrating-shared-media-foundation-types) and rebuild consumers of the moved types.
+`KotlinCompatibilityProfile.AacEncoderSettings` provides 44.1 kHz mono AAC-LC settings on all targets. Use `KotlinCompatibilityProfile.AacEncoding` with `AacMixerFormat` for the same settings through `MediaMixerEncoding` on every target. The playback and history helpers in that profile work on all targets. The public mixer statistics records now live in `HaishinKit.Mixer`. See the [namespace migration table](sdk-guide.md#migrating-shared-media-foundation-types) and rebuild consumers of the moved types.
 
 Native SRT counters require libsrt 1.5.6 or 1.5.7 with the 496-byte statistics layout. All targets support `GetStatisticsSnapshot(resetInterval: true, includeUnavailableSrt: true)` for SRT counter gaps and `StreamSessionArchive.StartKotlinSqliteRecording` for publisher logs with an immediate recording ID and automatic completion at the payload limit.
 
@@ -131,7 +131,7 @@ See [video inputs](video-inputs.md), [logical tracks](logical-video-tracks.md), 
 
 Linux VA-API decoding, HEVC/AV1 encoding and H.264 overrides require the [optional hkvaapi bridge](linux-media.md#va-api). Vulkan Video H.264 uses High profile with a driver-selected level.
 
-Windows x64 NVDEC and NVENC for AV1, HEVC HLG or reordered H.264/HEVC require the [optional NVIDIA bridge](../README.md#nvidia-on-windows-x64). Use `ProbeVideoProviders` and `ProbeAudioProviders` to display hardware, software and automatic routes with independent results for each direction.
+Windows x64 NVDEC and NVENC for AV1, HEVC HLG or reordered H.264/HEVC require the [optional NVIDIA bridge](sdk-guide.md#nvidia-on-windows-x64). Use `ProbeVideoProviders` and `ProbeAudioProviders` to display hardware, software and automatic routes with independent results for each direction.
 
 Use `CodecCapabilities.GetVideoEncoderOptions` to check which SDR controls the SDK accepts for a codec and backend. The provider table exposes these limits through `VideoOptions`. A driver can impose stricter limits. Test the actual settings before starting a stream.
 
@@ -139,11 +139,11 @@ Use `CodecCapabilities.AacEncoders` to list built-in AAC-LC rates and channels. 
 
 Automatic selection runs before the connection starts. Only candidates compatible with the chosen format and controls are tried. Use `MediaMixerEncoding.PreferHardware = false` for the standard route. Explicit selections are strict. On Windows use `media-foundation` for hardware H.264 and HEVC SDR or HEVC HLG. B-frame settings require a dedicated SDR factory. Recording keeps the registry selection.
 
-Use [CodecCapabilities](../README.md#checking-codecs-and-hardware) on a worker thread (MTA on Windows) to check audio, SDR video and explicit GPU encoders. Use `HlgVideoOutput.ProbeEncoder` for Main10 output and `RtmpInput.ProbeHlgHevcDecoder` or `ProbeHlgAv1Decoder` for HLG reception. Sample data can still fail due to profile, format or size. Per-input `VideoCodecRegistry` overrides participate in Enhanced RTMP capability advertisement and SDR decoding. For explicit RTMP HLG reception, pass `CodecCapabilities.CreateHlgDecoderRegistry(backend, codec)` with `rtmpHlgPlayback: true`. Probe the selected route with `ProbeHlgDecoder(codec, backend)`, or use `ProbeHlgDecoderProviders()` for every declared hardware decoder. The SDR registry and HLG selection are independent. See [HLG examples](../README.md#av1-and-hevc-main10-hlg).
+Use [CodecCapabilities](sdk-guide.md#checking-codecs-and-hardware) on a worker thread (MTA on Windows) to check audio, SDR video and explicit GPU encoders. Use `HlgVideoOutput.ProbeEncoder` for Main10 output and `RtmpInput.ProbeHlgHevcDecoder` or `ProbeHlgAv1Decoder` for HLG reception. Sample data can still fail due to profile, format or size. Per-input `VideoCodecRegistry` overrides participate in Enhanced RTMP capability advertisement and SDR decoding. For explicit RTMP HLG reception, pass `CodecCapabilities.CreateHlgDecoderRegistry(backend, codec)` with `rtmpHlgPlayback: true`. Probe the selected route with `ProbeHlgDecoder(codec, backend)`, or use `ProbeHlgDecoderProviders()` for every declared hardware decoder. The SDR registry and HLG selection are independent. See [HLG examples](sdk-guide.md#av1-and-hevc-main10-hlg).
 
 Build with `-p:HaishinKitEnableVulkan=true` on the portable target for the compositor, shaders and `VulkanVideoEncodeCapabilities.Query()`. Query reports driver profiles. Use `Query(includeMain10: true)` to include 10-bit HEVC and `HlgVideoOutput.ProbeEncoder` to test actual HLG output. A compute device can provide zero video profiles. A working video encoder also needs a supported OS and native bridge. The SDK does not install a Vulkan driver.
 
-See [Linux modules](linux-media.md), [macOS video codecs](macos-video-codecs.md), [macOS network validation](macos-network.md) and the [SDK README](../README.md) for dependencies.
+See [Linux modules](linux-media.md), [macOS video codecs](macos-video-codecs.md), [macOS network validation](macos-network.md) and the [native setup guide](nuget-native.md) for dependencies.
 
 ## Optional x265 encoder
 
@@ -204,7 +204,7 @@ for AV1 or `--hevc output.hevc` for HEVC on any of the three platforms.
 On macOS and Windows use `--x265 output.hevc` to test the optional software bridge.
 Supply fresh output paths.
 For HEVC/AV1 HLG encoding and reordered H.264/HEVC, see the
-[Windows NVIDIA commands](../README.md#nvidia-on-windows-x64) or the
+[Windows NVIDIA commands](sdk-guide.md#nvidia-on-windows-x64) or the
 [Linux NVENC and VA-API commands](linux-media.md#hevc-main10-hlg).
 
 Run `dotnet run --project validation/hlg-registry -c Release -- --loopback`

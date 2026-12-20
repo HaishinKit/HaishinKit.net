@@ -52,7 +52,7 @@ MACOSX_DEPLOYMENT_TARGET=15.5 ARCHS=arm64 bash Mixer/Screens/WebView/MacOS/build
 
 The host signs the library with the rest of its bundle. This migration keeps the
 macOS 15.5 build target; actual validation was on Apple Silicon/macOS 27.2.
-The API throws `PlatformNotSupportedException` on other OSes. See [WebView and Lottie layers](../README.md#webview-and-lottie-layers) for platform selection.
+The API throws `PlatformNotSupportedException` on other OSes. See [WebView and Lottie layers](sdk-guide.md#webview-and-lottie-layers) for platform selection.
 
 Validation:
 

@@ -7,7 +7,7 @@ For H.264/HEVC encoding and decoding, see [VideoToolbox](macos-videotoolbox.md).
 The portable C# library and existing Avalonia sample support software encoding and decoding
 of 8-bit SDR VP8/VP9 (BT.601/BT.709 or unspecified matrix) through libvpx and AV1 through libaom. Publishing and receiving use
 [Enhanced RTMP](https://veovera.org/docs/enhanced/enhanced-rtmp-v2); server support is required.
-The portable VP8/VP9 RTMP receive path is shared with [Linux](../README.md#linux-rtmp-playback).
+The portable VP8/VP9 RTMP receive path is shared with [Linux](sdk-guide.md#linux-rtmp-playback).
 This is development validation, not release interoperability verification.
 
 ## 🔧 Build and launch

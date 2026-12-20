@@ -1,6 +1,6 @@
 # Optional visual source extension
 
-`HaishinKit.VisualSources.csproj` builds the optional backends for [text and images](../../../README.md#text-image-and-asset-layers) and [WebView and Lottie layers](../../../README.md#webview-and-lottie-layers). This is an optional assembly, not a dependency of the core
+`HaishinKit.VisualSources.csproj` builds the optional backends for [text and images](../../../docs/sdk-guide.md#text-image-and-asset-layers) and [WebView and Lottie layers](../../../docs/sdk-guide.md#webview-and-lottie-layers). This is an optional assembly, not a dependency of the core
 `HaishinKit.csharp` project. It targets `net10.0` and `net10.0-windows`.
 
 | API | Purpose | Dependencies / host requirements |
@@ -122,7 +122,7 @@ The standalone validation launches no browser or GUI. It checks Lottie validatio
 original-aspect fitting, Skottie keyframe motion, alpha, immutable frames and teardown, browser URL
 policy, and optionally PAG rendering with SampleAlpha.pag.
 The same validation also exercises the [core SDK's PAG preview and mixer
-layers](../../../README.md#pag-animation-layers). Browser/WebView2 capture and scene integration require
+layers](../../../docs/sdk-guide.md#pag-animation-layers). Browser/WebView2 capture and scene integration require
 host-runtime tests. Windows/Linux browser runtime behavior is not established
 by a cross-build. Studio's existing synthetic preview/browser checks cover the
 integrated host paths.

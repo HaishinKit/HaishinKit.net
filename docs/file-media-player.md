@@ -1,6 +1,6 @@
 # MP4 / MPEG-TS mixer file playback
 
-For a scene placement, use [AssetScreenObject](../README.md#text-image-and-asset-layers).
+For a scene placement, use [AssetScreenObject](sdk-guide.md#text-image-and-asset-layers).
 It plays once by default. Studio explicitly requests looping.
 
 `HaishinKit.Playback.FileMediaPlayer` owns file parsing, decoding and the

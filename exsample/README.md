@@ -90,7 +90,7 @@ AV1・VP8・VP9 と Opus の RTMP 配信には Enhanced RTMP 対応の受信側�
 
 ## Windows の追加ライブラリ
 
-Windows x64 の RTMP（S）視聴と RTMP 待ち受けでは「NVDEC を優先」または `--nvdec` で H.264・HEVC・AV1 の 8 ビット SDR 4:2:0 映像に NVDEC を優先できます。[Windows 用 NVIDIA ブリッジ](../README.md#nvidia-on-windows-x64) の `hkvideo_hw.dll` を実行ファイルの隣に配置してください。初期化の事前確認で利用できない場合は標準デコーダーを使用します。`--smoke --nvdec --av1` は AV1 の配信と NVDEC による視聴を確認します。
+Windows x64 の RTMP（S）視聴と RTMP 待ち受けでは「NVDEC を優先」または `--nvdec` で H.264・HEVC・AV1 の 8 ビット SDR 4:2:0 映像に NVDEC を優先できます。[Windows 用 NVIDIA ブリッジ](../docs/sdk-guide.md#nvidia-on-windows-x64) の `hkvideo_hw.dll` を実行ファイルの隣に配置してください。初期化の事前確認で利用できない場合は標準デコーダーを使用します。`--smoke --nvdec --av1` は AV1 の配信と NVDEC による視聴を確認します。
 
 RTMP の H.264 / AAC と MP4 録画には Windows Media Foundation を使います。SRT には `srt.dll`、WHIP / WHEP には `datachannel.dll` と `libopus.dll` が必要です。対応するアーキテクチャの DLL とその依存ファイルを実行ファイルの隣に置きます。WHIP 配信は H.264 / Opus、SRT で Opus を使う場合にも `libopus.dll` が必要です。AV1 配信には Enhanced RTMP 対応サーバーと `hkaom.dll` が必要です。「コーデック」の確認はローカルの初期化結果であり、接続先での対応を保証しません。
 
