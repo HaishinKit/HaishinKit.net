@@ -25,7 +25,7 @@ For RTMP and RTMPS, install the following package in your project. NuGet
 also installs the base `HaishinKit` SDK.
 
 ```sh
-dotnet add package HaishinKit.Streaming.Rtmp --version 0.1.0-preview.1
+dotnet add package HaishinKit.Streaming.Rtmp --version 0.1.0-preview.2
 ```
 
 Register the transport once at startup, before creating sessions.

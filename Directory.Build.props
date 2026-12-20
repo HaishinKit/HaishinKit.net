@@ -1,7 +1,7 @@
 <Project>
   <PropertyGroup>
     <!-- Shared by the SDK and isolated local-feed consumers. -->
-    <HaishinKitPackageVersion>0.1.0-preview.1</HaishinKitPackageVersion>
+    <HaishinKitPackageVersion>0.1.0-preview.2</HaishinKitPackageVersion>
   </PropertyGroup>
   <PropertyGroup Condition="$(MSBuildProjectName.StartsWith('HaishinKit.'))">
     <Version Condition="'$(Version)' == ''">$(HaishinKitPackageVersion)</Version>
