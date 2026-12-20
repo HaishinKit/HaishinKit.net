@@ -33,7 +33,7 @@ public sealed partial class VideoCodecRegistry
 #if WINDOWS
         return new HlgP010Decoder(output);
 #else
-        return HostHevcHlg?.Create(codec, output) ?? throw new NotSupportedException("HEVC HLG playback requires HaishinKit.Codecs.X265 on Linux.");
+        return HostHevcHlg?.Create(codec, output) ?? throw new NotSupportedException("HEVC HLG playback requires HaishinKit.Codecs.De265 on Linux.");
 #endif
     }
 

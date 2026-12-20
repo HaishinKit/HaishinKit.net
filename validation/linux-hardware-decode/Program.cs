@@ -32,21 +32,26 @@ foreach (var codec in factory.Codecs)
     }
 
     var registry = CodecCapabilities.CreateHardwareDecoderRegistry(factory.Identifier, codec);
-    using var encoder = registry.CreateEncoder(codec, settings);
-    var pixels = new byte[settings.Width * settings.Height * 3 / 2];
     int luma = settings.Width * settings.Height;
-    for (int i = luma; i < pixels.Length; i += 2)
-    {
-        pixels[i] = 104;
-        pixels[i + 1] = 152;
-    }
+    var pixels = new byte[luma * 3 / 2];
     var packets = new List<byte[]>();
-    for (int i = 0; i < 16; i++)
+    if (codec == VideoStreamCodec.HevcAnnexB)
+        packets = HevcSdrFixture.Pictures();
+    else
     {
-        pixels.AsSpan(0, luma).Fill((byte)(64 + 6 * i));
-        packets.Add(encoder.Encode(pixels, i * interval, interval).Single().Data);
+        using var encoder = registry.CreateEncoder(codec, settings);
+        for (int i = luma; i < pixels.Length; i += 2)
+        {
+            pixels[i] = 104;
+            pixels[i + 1] = 152;
+        }
+        for (int i = 0; i < 16; i++)
+        {
+            pixels.AsSpan(0, luma).Fill((byte)(64 + 6 * i));
+            packets.Add(encoder.Encode(pixels, i * interval, interval).Single().Data);
+        }
+        Check(encoder.Drain().Count == 0, "Unexpected encoder delay");
     }
-    Check(encoder.Drain().Count == 0, "Unexpected encoder delay");
     long start = 123;
     int decoded = 0;
     ReadOnlyMemory<byte> first = default;

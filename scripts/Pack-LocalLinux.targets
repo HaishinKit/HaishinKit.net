@@ -9,6 +9,8 @@
     <None Include="$(LinuxNativeRoot)/openh264/libhkopenh264.so;$(LinuxNativeRoot)/v4l2/libhkv4l2.so"
           Pack="true" PackagePath="runtimes/linux-x64/native/" />
     <None Include="$(LinuxNativeRoot)/extra/*.so" Pack="true" PackagePath="runtimes/linux-x64/native/" />
+    <None Include="$(MSBuildProjectDirectory)/Codecs/Portable/native/libde265.LICENSE"
+          Condition="Exists('$(LinuxNativeRoot)/extra/libhkde265.so')" Pack="true" PackagePath="licenses/" />
     <None Include="$(MSBuildProjectDirectory)/docs/linux-media.md" Pack="true" PackagePath="linux-media.md" />
     <None Include="$(MSBuildProjectDirectory)/docs/linux-package.md" Pack="true" PackagePath="README.md" />
   </ItemGroup>

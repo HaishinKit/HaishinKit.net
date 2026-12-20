@@ -219,12 +219,8 @@ public sealed partial class MediaMixerOutput : IMediaTrackOutput, IGpuVideoOutpu
                 if (candidate.Mode != StreamSessionMode.Publish || candidate.ReadyState != StreamSessionReadyState.Closed)
                     throw new InvalidOperationException("Return a fresh, inactive publishing session.");
                 session = candidate;
-                // x265 already buffers several groups and supplies monotonic DTS.
-                // A second lookahead here could exhaust the transport's audio queue.
-                bool useX265Dts = settings.MaxBFrames > 0 && settings.VideoCodec == VideoStreamCodec.HevcAnnexB &&
-                    settings.VideoEncoderIdentifier == "linux-software";
                 var connection = session.ConnectPublisher(cancellation,
-                    publisher => ConfigurePublisher(publisher, publication.Video, useX265Dts, h264Probe));
+                    publisher => ConfigurePublisher(publisher, publication.Video, h264Probe));
                 TransportCompletion = connection.Completion;
                 attempt = connection.Number;
                 meters = connection.Meters;
@@ -234,8 +230,8 @@ public sealed partial class MediaMixerOutput : IMediaTrackOutput, IGpuVideoOutpu
                         if (layer.Encoder is VideoCodec { EncoderTargetBitrate: int applied })
                             meters[true, layer.Id].Target = applied;
                 transport = connection.Transport;
-                // Other encoders can emit negative composition offsets that RTMP readers discard.
-                inferVideoDecodeTime = settings.MaxBFrames > 0 && !useX265Dts &&
+                // Encoders can emit negative composition offsets that RTMP readers discard.
+                inferVideoDecodeTime = settings.MaxBFrames > 0 &&
                     transport is IMixerPublisher { ReordersVideo: true };
                 // Custom publication factories may also return an SDK recording sink.
                 stagedRecording = transport as IAbortableRecording;
@@ -277,12 +273,12 @@ public sealed partial class MediaMixerOutput : IMediaTrackOutput, IGpuVideoOutpu
         }
     }
 
-    private void ConfigurePublisher(IStreamSession publisher, VideoStreamFormat video, bool useX265Dts, Func<byte[]>? h264Probe)
+    private void ConfigurePublisher(IStreamSession publisher, VideoStreamFormat video, Func<byte[]>? h264Probe)
     {
         if (publisher is not IMixerPublisher output) return;
         if (output.ReordersVideo)
             EncodedMediaTimingBuffer.ValidateMixerTiming(video);
-        output.ConfigureMixer(useX265Dts, h264Probe, extra?.H264Probes);
+        output.ConfigureMixer(h264Probe, extra?.H264Probes);
     }
 
     public ConnectionStatistics? GetConnectionStatistics(bool resetInterval = false) =>

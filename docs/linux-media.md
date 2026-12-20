@@ -9,7 +9,7 @@ Start at the repository root. Each build places its shared library in one direct
 ```sh
 sudo apt install build-essential cmake pkg-config linux-libc-dev
 sudo apt install libportal-dev libpipewire-0.3-dev libxcb1-dev
-sudo apt install libx265-dev libde265-dev libaom-dev
+sudo apt install libde265-dev libaom-dev
 sudo apt install libva-dev
 export HK_LINUX_EXTRA_NATIVE="$PWD/obj/linux-extra"
 for src in Mixer/Devices/PipeWire Mixer/Devices/Desktop Codecs/Portable Codecs/Linux; do
@@ -22,7 +22,7 @@ export LD_LIBRARY_PATH="$HK_LINUX_EXTRA_NATIVE${LD_LIBRARY_PATH:+:$LD_LIBRARY_PA
 
 For NVENC supply `-DNVENC_INCLUDE_DIR=/path/to/Video_Codec_SDK/Interface` when configuring `Codecs/Linux/native`. Use the standalone NVIDIA SDK 12.1+ header. If only VA headers are available, the module supports only VA-API. The NVIDIA driver must provide CUDA and NVENC at runtime.
 
-The local package script `scripts/pack-local-linux.sh` picks up the four optional libraries from `HK_LINUX_EXTRA_NATIVE`. System libraries stay on the host. Check distribution and licensing requirements for the selected codecs before sharing binaries, especially x265.
+The local package script `scripts/pack-local-linux.sh` picks up the optional libraries from `HK_LINUX_EXTRA_NATIVE`. System libraries stay on the host. Check distribution and licensing requirements for the selected codecs before sharing binaries.
 
 ## Camera and audio input
 
@@ -89,7 +89,7 @@ module separately. The SDK never creates device nodes or installs a driver.
 
 ## HEVC and AV1
 
-`libhkvideo.so` uses x265 for HEVC encoding, libde265 for HEVC decoding and libaom for AV1. The default SDR path accepts even NV12 frames from 64 to 4096 pixels per side and handles 8-bit SDR 4:2:0 playback. HEVC uses Annex B and AV1 uses low-overhead OBUs. Sequence headers are in-band. Use HEVC over Enhanced RTMP or SRT and AV1 over Enhanced RTMP.
+`libhkvideo_av1.so` uses libaom for AV1 SDR encoding and decoding. `libhkde265.so` uses system libde265 for HEVC SDR and Main10 HLG playback only. Include `libde265.LICENSE` when distributing the bridge. HEVC publishing requires VA-API, NVENC or Vulkan Video. HEVC uses Annex B and AV1 uses low-overhead OBUs. Sequence headers are in-band. Use HEVC over Enhanced RTMP or SRT and AV1 over Enhanced RTMP.
 
 ```csharp
 var settings = new MediaMixerEncoding { VideoCodec = VideoStreamCodec.HevcAnnexB };
@@ -98,33 +98,13 @@ using var output = MediaMixerOutput.StartPublishing(mixer, destinationUrl, setti
 
 For AV1, use the URL overload to derive RTMP configuration from the first keyframe. Applications that provide a custom transport must handle in-band configuration. The Avalonia sample supports `--smoke --hevc` and `--smoke --av1`.
 
-For SDR HEVC with reordered pictures, rebuild `libhkvideo.so` and request
-`VideoEncoderSettings.MaxBFrames` from 1 to 16 with the explicit factory
-`linux-software`. The default remains zero. The x265 encoder buffers input
-and returns samples in decode order. Process all packets from `Drain()` and
-preserve their original PTS and DTS. The first DTS can precede zero.
-Run `dotnet run --project validation/desktop-codecs -f net10.0 -c Release -- --require-b-frames`
-with the native library on the loader path to check the reordered output.
-The mixer preserves x265 decode timestamps for RTMP and SRT to avoid a second
-lookahead. To check continuous publishing at 15 fps with 16 B-frames and
-20 ms audio blocks, run `dotnet run --project validation/mixer-output -c Release -- --x265-srt`
-with libopus and libsrt installed.
+For HEVC B-frames, explicitly select NVENC or VA-API. Automatic GPU selection requires zero B-frames.
 
 ### HEVC Main10 HLG
 
-For Enhanced RTMP(S), select `VideoStreamCodec.HevcAnnexB` in `HlgVideoOutput` and pass its registry to the corresponding mixer output. Supply tightly packed limited-range BT.2020 HLG P010 frames. Automatic publishing tries VA-API, NVENC and Vulkan Video before the standard x265 route. For x265 with either CPU or Vulkan composition, set `MediaMixerEncoding.PreferHardware = false` and use even dimensions from 64 to 4096 per side. The software encoder emits an Annex B IDR with VPS, SPS and PPS at startup and on keyframe requests. Target bitrate changes use whole kbit/s.
+For Enhanced RTMP(S), select `VideoStreamCodec.HevcAnnexB` in `HlgVideoOutput` and pass its registry to the corresponding mixer output. Supply tightly packed limited-range BT.2020 HLG P010 frames. Automatic publishing tries VA-API, NVENC and Vulkan Video. Startup fails if no compatible encoder is available. Use `CodecCapabilities.ProbePublishingEncoder` to check the automatic path.
 
-Rebuild `libhkvideo.so` with the `hk_video_hevc_hlg_encoder` entry point and a libx265 that provides the 10-bit API. Check `HlgVideoOutput.ProbeEncoder(VideoStreamCodec.HevcAnnexB, settings)` on a worker. An old bridge or 8-bit-only installation cannot encode this format. The separate SDR path still uses NV12.
-
-Run the following commands with the rebuilt bridge on the library search path. The roundtrip check also requires Main10 decoding through libde265 and Opus audio for local RTMP.
-
-```sh
-dotnet run --project validation/hlg-output -c Release -- --hevc output.hevc
-ffprobe -v error -show_entries stream=profile,pix_fmt,color_range,color_primaries,color_space,color_transfer output.hevc
-dotnet run --project validation/linux-hevc-hlg -c Release -- --x265 --rtmp
-```
-
-Expect Main 10, yuv420p10le, tv, BT.2020 primaries, BT.2020 non-constant luminance and ARIB STD-B67. The roundtrip check verifies chroma order, bitrate updates and a forced keyframe that decodes without earlier packets.
+To validate playback with a known Main10 stream, place `libhkde265.so` on the library search path and run `dotnet run --project validation/linux-hevc-hlg -c Release -- --rtmp`. The RTMP test also requires Opus.
 
 To require HEVC or AV1 Main10 hardware encoding, select a backend explicitly. Use an
 updated `libhkvideo_hw.so` for NVENC on the selected GPU (CUDA device zero by default) or
@@ -143,8 +123,7 @@ using var output = new HlgVideoOutput(settings.Width, settings.Height, codec,
 
 Use `output.Registry` for the matching mixer output. The encoder accepts packed P010 or compatible VA-API surfaces and checks Main10 HLG signaling in keyframes. Keep `MaxBFrames`
 at zero. AV1 publishing derives the RTMP configuration from a separate test
-keyframe before opening the live encoder. Omit the provider to select hkaom
-for AV1 or x265 for HEVC. Explicit hardware selection never falls back to
+keyframe before opening the live encoder. The standard AV1 route uses hkaom. Linux HEVC encoding requires a compatible GPU. Explicit hardware selection never falls back to
 software. VA-API bitrate changes temporarily require a second session.
 
 Use `--missing` to check that an unavailable bridge fails the request. Run the

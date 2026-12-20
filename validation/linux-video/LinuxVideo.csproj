@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../HaishinKit.csharp.csproj" />
+    <Compile Include="../HevcSdrFixture.cs" />
   </ItemGroup>
 </Project>

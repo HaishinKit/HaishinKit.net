@@ -26,11 +26,13 @@ if pkg-config --exists vpx; then
     cmake --build "$out/codecs/vpx" --parallel
     export LD_LIBRARY_PATH="$out/codecs/vpx${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
-if pkg-config --exists aom libde265 x265; then
-    cmake -S "$sdk/Codecs/Portable/native" -B "$out/codecs/portable" -DCMAKE_BUILD_TYPE=Release
-    cmake --build "$out/codecs/portable" --parallel
-    export LD_LIBRARY_PATH="$out/codecs/portable${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-fi
+for codec in aom libde265; do
+    if ! pkg-config --exists "$codec"; then continue; fi
+    if [[ "$codec" == aom ]]; then option=HKVIDEO_AV1_ONLY; else option=HKVIDEO_HEVC_ONLY; fi
+    cmake -S "$sdk/Codecs/Portable/native" -B "$out/codecs/$codec" -DCMAKE_BUILD_TYPE=Release "-D$option=ON"
+    cmake --build "$out/codecs/$codec" --parallel
+    export LD_LIBRARY_PATH="$out/codecs/$codec${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+done
 if pkg-config --exists 'libportal >= 0.7' libpipewire-0.3 xcb; then
     cmake -S "$sdk/Mixer/Devices/Desktop/native" -B "$out/mixer-devices/screen" -DCMAKE_BUILD_TYPE=Release
     cmake --build "$out/mixer-devices/screen" --parallel

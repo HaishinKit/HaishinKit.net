@@ -26,6 +26,21 @@ public static partial class CodecCapabilities
         ? ["media-foundation", "nvenc", "vulkan"] : OperatingSystem.IsLinux()
         ? ["vaapi", "nvenc", "vulkan"] : OperatingSystem.IsMacOS() ? ["video-toolbox"] : [];
 
+    /// <summary>Controls for automatic mixer publishing. A GPU-only route may be
+    /// available even without a standard encoder. Probe the host before publishing.</summary>
+    public static VideoEncoderOptions? GetPublishingEncoderOptions(VideoStreamCodec codec, bool hlg = false)
+    {
+        var standard = hlg ? GetHlgVideoEncoderOptions(codec) : GetVideoEncoderOptions(codec);
+        if (standard != null) return standard;
+        foreach (var backend in PublishingOrder)
+        {
+            var options = hlg ? GetHlgVideoEncoderOptions(codec, backend) : GetVideoEncoderOptions(codec, backend);
+            // Reordering requires an explicit factory. Automatic selection never uses it.
+            if (options != null) return options with { MaxBFrames = 0 };
+        }
+        return null;
+    }
+
     /// <summary>Eligible GPU backends in automatic publication order. The driver and
     /// native libraries are checked at startup. Explicit B-frame routes stay pinned.</summary>
     public static IEnumerable<string> GetPublishingHardware(VideoStreamCodec codec,

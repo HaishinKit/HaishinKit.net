@@ -84,8 +84,7 @@ if (OperatingSystem.IsMacOS())
     Console.WriteLine("PASS: macOS HLG capabilities, SDR separation, range, primaries, matrix and bit depth");
 }
 
-var rtmpPicture = args.Contains("--x265") ? CheckX265(factory) : packet;
-if (args.Contains("--rtmp")) await CheckRtmp(rtmpPicture);
+if (args.Contains("--rtmp")) await CheckRtmp(packet);
 
 foreach (int transfer in new[] { 16, 2 }) // PQ, unspecified
 {
@@ -100,54 +99,6 @@ foreach (int transfer in new[] { 16, 2 }) // PQ, unspecified
     decoder.Reset();
 }
 Console.WriteLine("HEVC HLG P010 playback passed.");
-
-// Supply a fresh, independently decodable IDR to the existing RTMP loopback.
-static byte[] CheckX265(IVideoDecoderFactory decoderFactory)
-{
-    const int size = 96 * 64;
-    const long period = TimeSpan.TicksPerSecond / 30;
-    const VideoStreamCodec codec = VideoStreamCodec.HevcAnnexB;
-    using var encoder = new LinuxHevcHlgEncoderFactory().Create(codec, new(96, 64, 30, 500_000));
-    var pixels = new ushort[size * 3 / 2];
-    for (int i = 0; i < pixels.Length; i++)
-        pixels[i] = (ushort)((i < size ? 309 : i % 2 == 0 ? 421 : 703) << 6);
-    var input = MemoryMarshal.AsBytes(pixels.AsSpan());
-    using (var intra = new LinuxHevcHlgEncoderFactory().Create(codec, new(96, 64, 30, 500_000) { GopSize = 1 }))
-    {
-        for (int i = 0; i < 3; i++)
-        {
-            var frame = intra.Encode(input, i * period, period).Single();
-            int sps = frame.Data.AsSpan().IndexOf(new byte[] { 0, 0, 1, 0x42, 1 });
-            if (frame.IsKeyFrame != true || sps < 0 || (frame.Data[sps + 6] & 31) != 2)
-                throw new IOException("GOP 1 must produce Main10 keyframes.");
-        }
-        Console.WriteLine("PASS: all-intra x265 HLG uses Main10.");
-    }
-    if (encoder.Encode(input, 0, period).Single().IsKeyFrame != true ||
-        encoder.SetTargetBitrate(600_000) != 600_000)
-        throw new IOException("Missing initial HEVC keyframe or failed bitrate update.");
-    encoder.RequestKeyFrame();
-    var idr = encoder.Encode(input, period, period).Single();
-    if (idr.IsKeyFrame != true || idr.Timestamp != period || encoder.Drain().Count != 0)
-        throw new IOException("Expected a forced HEVC keyframe without reordering.");
-
-    bool decoded = false;
-    using var check = decoderFactory.Create(codec, (frame, _, _) =>
-    {
-        var output = MemoryMarshal.Cast<byte, ushort>(frame.Pixels.Span);
-        if (frame.Format != VideoLayerFormat.P010HlgBt2020 || output.Length != pixels.Length)
-            throw new IOException("Expected P010 HLG output.");
-        for (int i = 0; i < pixels.Length; i++)
-            if (Math.Abs(output[i] - pixels[i]) > (4 << 6))
-                throw new IOException($"Unexpected x265 luma or chroma at {i}.");
-        decoded = true;
-    });
-    check.Push(idr.Data, TimeSpan.Zero);
-    check.Drain();
-    if (!decoded) throw new IOException("No independently decodable HEVC keyframe.");
-    Console.WriteLine("PASS: x265 Main10 HLG P010, bitrate change and standalone forced IDR.");
-    return idr.Data;
-}
 
 static async Task CheckRtmp(byte[] picture)
 {

@@ -36,8 +36,7 @@ Use `SoftwareCodecs.RegisterAll()` for all bundled codecs. For network sessions,
 
 Set `HK_LINUX_EXTRA_NATIVE` to the directory containing the [optional native modules](linux-media.md)
 to include `libhkaudio.so`, `libhkscreen.so`, `libhkvideo_hw.so`, and the separate
-`libhkvideo_av1.so` and `libhkvideo_hevc.so` bridges as needed. The older combined
-`libhkvideo.so` bridge is also supported.
+`libhkvideo_av1.so` and `libhkde265.so` bridges as needed. The latter requires system libde265 and includes a notice in `licenses/libde265.LICENSE`.
 The validation app loads every selected module. Install the same runtime libraries on
 the consumer. Vulkan composition requires the opt-in SDK source build.
 

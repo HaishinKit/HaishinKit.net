@@ -27,7 +27,7 @@ cmake --build "$stage/v4l2" --parallel
 
 # Optional native modules are built independently so a headless SDK needs no desktop or GPU headers.
 extras=()
-for module in hkscreen hkvideo hkvideo_av1 hkvideo_hevc hkvideo_hw hkaudio; do
+for module in hkscreen hkvideo_av1 hkde265 hkvideo_hw hkaudio; do
     if [[ -n "${HK_LINUX_EXTRA_NATIVE:-}" && -f "$HK_LINUX_EXTRA_NATIVE/lib$module.so" ]]; then
         mkdir -p "$stage/extra"
         cp -- "$HK_LINUX_EXTRA_NATIVE/lib$module.so" "$stage/extra/"

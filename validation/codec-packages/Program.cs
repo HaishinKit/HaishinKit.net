@@ -32,8 +32,8 @@ Action register = OpenH264Codec.Register;
 Action register = FdkAacCodec.Register;
 #elif TEST_Aom
 Action register = AomCodec.Register;
-#elif TEST_X265
-Action register = X265Codec.Register;
+#elif TEST_De265
+Action register = De265Codec.Register;
 #else
 Action register = () => { };
 #endif
@@ -71,7 +71,7 @@ var expected = args[0] switch
 {
     "Base" => Array.Empty<string>(),
     "All" => ["HaishinKit.Codecs", "HaishinKit.Codecs.Aom", "HaishinKit.Codecs.FdkAac",
-        "HaishinKit.Codecs.OpenH264", "HaishinKit.Codecs.Opus", "HaishinKit.Codecs.Vpx", "HaishinKit.Codecs.X265"],
+        "HaishinKit.Codecs.OpenH264", "HaishinKit.Codecs.Opus", "HaishinKit.Codecs.Vpx", "HaishinKit.Codecs.De265"],
     var name => ["HaishinKit.Codecs." + name]
 };
 if (!providers.SequenceEqual(expected.Order()))
@@ -84,6 +84,16 @@ if (audio.GetCodecs().Contains(AudioStreamCodec.Opus) != opus ||
     CodecCapabilities.AacEncoders.Any(f => f.FactoryIdentifier == "fdk-aac") != (args[0] is "All" or "FdkAac") ||
     (CodecCapabilities.GetHlgVideoEncoderOptions(VideoStreamCodec.Av1) != null) != (args[0] is "All" or "Aom"))
     throw new InvalidOperationException("Unexpected provider selection after registration.");
+if (CodecCapabilities.GetHlgVideoEncoderOptions(VideoStreamCodec.HevcAnnexB, "x265") != null)
+    throw new InvalidOperationException("Unexpected software HEVC HLG encoder.");
+if (OperatingSystem.IsLinux())
+{
+    if (video.GetCodecs().Contains(VideoStreamCodec.HevcAnnexB) != (args[0] is "All" or "De265") ||
+        CodecCapabilities.GetVideoEncoderOptions(VideoStreamCodec.HevcAnnexB) != null ||
+        CodecCapabilities.GetHlgVideoEncoderOptions(VideoStreamCodec.HevcAnnexB) != null)
+        throw new InvalidOperationException("HEVC software support must be decode-only.");
+    Reject(() => video.CreateEncoder(VideoStreamCodec.HevcAnnexB, new(160, 96, 30, 300000), "linux-software"));
+}
 if (!opus && Directory.EnumerateFiles(AppContext.BaseDirectory, "*opus*", SearchOption.AllDirectories).Any())
     throw new InvalidOperationException("An unrelated package deployed libopus.");
 if (opus && args.Contains("--native"))

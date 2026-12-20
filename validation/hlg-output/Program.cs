@@ -6,19 +6,16 @@ using HaishinKit.Mixer.Graphics;
 using HaishinKit.Mixer.Video;
 using HaishinKit.Streaming;
 
-if (args is not ([] or ["--encode" or "--hevc" or "--x265" or "--video-toolbox" or "--vulkan" or "--media-foundation", _] or ["--missing"]))
-    throw new ArgumentException("Expected --encode <output.obu>, --hevc <output.hevc>, --x265 <output.hevc>, --video-toolbox <output.hevc>, --vulkan <output.hevc>, --media-foundation <output.hevc>, --missing or no arguments.");
+if (args is not ([] or ["--encode" or "--hevc" or "--video-toolbox" or "--vulkan" or "--media-foundation", _] or ["--missing"]))
+    throw new ArgumentException("Expected --encode <output.obu>, --hevc <output.hevc>, --video-toolbox <output.hevc>, --vulkan <output.hevc>, --media-foundation <output.hevc>, --missing or no arguments.");
 
-bool x265 = args is ["--x265", _];
-if (x265 && !OperatingSystem.IsWindows() && !OperatingSystem.IsMacOS())
-    throw new PlatformNotSupportedException("Use --hevc for the default x265 route on Linux.");
 bool videoToolbox = args is ["--video-toolbox", _];
 if (videoToolbox && !OperatingSystem.IsMacOS())
     throw new PlatformNotSupportedException("VideoToolbox is available on macOS only.");
 bool vulkan = args is ["--vulkan", _];
 string? selected = args is ["--media-foundation", _] ? "media-foundation" :
-    vulkan ? "vulkan" : x265 ? "x265" : videoToolbox ? "video-toolbox" : null;
-bool hevc = selected != null || args is ["--hevc", _] || (args is ["--missing"] && !OperatingSystem.IsWindows());
+    vulkan ? "vulkan" : videoToolbox ? "video-toolbox" : null;
+bool hevc = selected != null || args is ["--hevc", _] || (args is ["--missing"] && OperatingSystem.IsMacOS());
 var codec = hevc ? VideoStreamCodec.HevcAnnexB : VideoStreamCodec.Av1;
 int width = hevc ? 640 : 160, height = hevc ? 360 : 96, size = width * height;
 var settings = new VideoEncoderSettings(width, height, 30, hevc ? 900000 : 400000);
@@ -38,6 +35,12 @@ Reject(VideoStreamCodec.Vp9);
 foreach (var route in new[] { VideoStreamCodec.HevcAnnexB, VideoStreamCodec.Av1 })
 {
     var options = CodecCapabilities.GetHlgVideoEncoderOptions(route);
+    if (OperatingSystem.IsLinux() && route == VideoStreamCodec.HevcAnnexB)
+    {
+        if (options != null || HlgVideoOutput.ProbeEncoder(route, settings).Status != CodecProbeStatus.Unsupported)
+            throw new InvalidDataException("Unexpected Linux HEVC software encoder.");
+        continue;
+    }
     if (options is not { SupportsH264Level: false, SupportsH264Profile: false, MaxBFrames: 0, FixedGopSeconds: null } ||
         !options.SupportsKeyFrameRequest || !options.SupportsLiveBitrate ||
         !options.SupportsOverrides(settings with { GopSize = 45 }) ||
@@ -70,21 +73,20 @@ if (OperatingSystem.IsLinux() || OperatingSystem.IsWindows())
     }
     catch (NotSupportedException e) when (e.Message.Contains("Vulkan Video")) { }
 }
-if (OperatingSystem.IsMacOS() || OperatingSystem.IsWindows()) routes.Add(("x265", VideoStreamCodec.HevcAnnexB));
 if (OperatingSystem.IsMacOS()) routes.Add(("video-toolbox", VideoStreamCodec.HevcAnnexB));
 if (OperatingSystem.IsWindows()) routes.Add(("media-foundation", VideoStreamCodec.HevcAnnexB));
 if (!routes.SetEquals(CodecCapabilities.HlgEncoders) || routes.Count != CodecCapabilities.HlgEncoders.Count ||
-    rejected.Count != routes.Count + 2 ||
+    rejected.Count != routes.Count + (OperatingSystem.IsLinux() ? 1 : 2) ||
     routes.Any(route => !rejected.Any(p => p.Backend == route.Backend && p.Codec == route.Codec &&
-        p.Mode == (route.Backend == "x265" ? CodecProviderMode.Software : CodecProviderMode.Hardware) &&
+        p.Mode == CodecProviderMode.Hardware &&
         p.VideoOptions is { MaxBFrames: 0, SupportsKeyFrameRequest: true, SupportsLiveBitrate: true })) ||
     rejected.Select(p => p.Codec).Distinct().Count() != 2 ||
     rejected.Any(p => p.Encoder?.Status != CodecProbeStatus.Unsupported || p.Decoder != null ||
         p.VideoOptions != CodecCapabilities.GetHlgVideoEncoderOptions(p.Codec, p.Backend)) ||
     !rejected.Any(p => p.Codec == VideoStreamCodec.Av1 && p.Provider == "libaom" && p.Mode == CodecProviderMode.Software) ||
-    !rejected.Any(p => p.Backend == null && p.Codec == VideoStreamCodec.HevcAnnexB && (p.Provider, p.Mode) ==
+    !OperatingSystem.IsLinux() && !rejected.Any(p => p.Backend == null && p.Codec == VideoStreamCodec.HevcAnnexB && (p.Provider, p.Mode) ==
         (OperatingSystem.IsWindows() ? ("Windows HEVC / NVENC", CodecProviderMode.Hardware) :
-         OperatingSystem.IsLinux() ? ("x265", CodecProviderMode.Software) : ("VideoToolbox", CodecProviderMode.Auto))))
+         ("VideoToolbox", CodecProviderMode.Auto))))
     throw new InvalidDataException("The HLG provider table lost a route, settings or override failure.");
 var combined = CodecCapabilities.ProbeHlgVideoProviders(settings with { MaxBFrames = 1 }, includeDecoders: true);
 if (combined.Count(p => p.Decoder != null && p.Backend == null) != 2 ||
@@ -108,7 +110,7 @@ foreach (var format in new[] { VideoStreamCodec.HevcAnnexB, VideoStreamCodec.Av1
         throw new InvalidDataException("Missing AV1 HLG software fallback.");
 }
 if (CodecCapabilities.GetVideoEncoderOptions(VideoStreamCodec.Av1)?.SupportsKeyFrameRequest != true ||
-    CodecCapabilities.GetVideoEncoderOptions(VideoStreamCodec.HevcAnnexB)?.SupportsKeyFrameRequest != true ||
+    !OperatingSystem.IsLinux() && CodecCapabilities.GetVideoEncoderOptions(VideoStreamCodec.HevcAnnexB)?.SupportsKeyFrameRequest != true ||
     CodecCapabilities.HardwareEncoders.Any(pair =>
         CodecCapabilities.GetVideoEncoderOptions(pair.Codec, pair.Backend)?.SupportsKeyFrameRequest != true))
     throw new InvalidDataException("Incorrect SDR keyframe control.");
@@ -214,7 +216,7 @@ if (args is [_, var path])
                 throw new InvalidDataException("Unexpected HLG payload or timestamp.");
             if ((videoToolbox || vulkan) && written == 6 && packet.IsKeyFrame != true)
                 throw new InvalidDataException($"{selected} missed the requested HLG keyframe.");
-            if ((x265 || codec == VideoStreamCodec.Av1) && packet.IsKeyFrame != (written is 0 or 6))
+            if (codec == VideoStreamCodec.Av1 && packet.IsKeyFrame != (written is 0 or 6))
                 throw new InvalidDataException($"Unexpected {codec} HLG keyframe flag at frame {written}.");
             decoder?.Push(packet.Data, TimeSpan.FromTicks(packet.Timestamp));
             file.Write(packet.Data);
@@ -231,7 +233,7 @@ if (args is [_, var path])
         if (i >= 6 && (automatic.Compositor.ActiveMode != VideoCompositorMode.Cpu ||
             !frame.AsSpan().SequenceEqual(cpu.Compose(layers))))
             throw new InvalidDataException("HLG frame was lost during fallback or the output switched back.");
-        if ((vulkan || x265 || videoToolbox || codec == VideoStreamCodec.Av1) && i == 6)
+        if ((vulkan || videoToolbox || codec == VideoStreamCodec.Av1) && i == 6)
         {
             // Reconfiguring the encoder must preserve the one-shot keyframe request.
             encoder.RequestKeyFrame();

@@ -7,7 +7,7 @@
     <Error Condition="'$(HaishinKitLocalCodecDirectory)' == ''"
            Text="Use scripts/Pack-LocalWindows.ps1 or scripts/pack-local-linux.sh to build and stage the local codec assemblies." />
     <ItemGroup>
-      <_LocalCodec Include="HaishinKit.Streaming;HaishinKit.Streaming.Rtmp;HaishinKit.Streaming.Srt;HaishinKit.Streaming.WebRtc;HaishinKit.Codecs;HaishinKit.Codecs.OpenH264;HaishinKit.Codecs.Aom;HaishinKit.Codecs.X265;HaishinKit.Codecs.Vpx;HaishinKit.Codecs.Opus;HaishinKit.Codecs.FdkAac" />
+      <_LocalCodec Include="HaishinKit.Streaming;HaishinKit.Streaming.Rtmp;HaishinKit.Streaming.Srt;HaishinKit.Streaming.WebRtc;HaishinKit.Codecs;HaishinKit.Codecs.OpenH264;HaishinKit.Codecs.Aom;HaishinKit.Codecs.De265;HaishinKit.Codecs.Vpx;HaishinKit.Codecs.Opus;HaishinKit.Codecs.FdkAac" />
       <_LocalCodecDll Include="@(_LocalCodec->'$(HaishinKitLocalCodecDirectory)/%(Identity).dll')" />
       <BuildOutputInPackage Include="@(_LocalCodecDll)" />
     </ItemGroup>

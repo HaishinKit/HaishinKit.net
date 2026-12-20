@@ -81,11 +81,10 @@ if ((OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) &&
 
 if (args.Contains("--require-b-frames"))
 {
-    if (!(OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()))
-        throw new PlatformNotSupportedException("Use --require-mf-b-frames on Windows.");
+    if (!OperatingSystem.IsMacOS())
+        throw new PlatformNotSupportedException("Use the Linux VA-API or NVENC checks, or --require-mf-b-frames on Windows.");
     foreach (var codec in new[] { VideoStreamCodec.H264AnnexB, VideoStreamCodec.HevcAnnexB })
     {
-        if (OperatingSystem.IsLinux() && codec == VideoStreamCodec.H264AnnexB) continue;
         var route = CodecCapabilities.GetBFrameEncoder(codec) ?? throw new Exception($"Missing B-frame route for {codec}.");
         foreach (int limit in new[] { 1, 2, route.MaxBFrames })
         {

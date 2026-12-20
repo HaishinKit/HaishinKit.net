@@ -13,8 +13,8 @@ public sealed class SrtStreamSession : IStreamSession, IConnectionStatisticsSour
     bool IMixerPublisher.ReordersVideo => true;
     bool IMixerPublisher.SupportsOpusTrim => true;
 
-    void IMixerPublisher.ConfigureMixer(bool useEncoderDecodeTime, Func<byte[]>? h264Probe,
-        IReadOnlyDictionary<byte, Func<byte[]>>? renditionProbes) => AcceptMixerDecodeTime = useEncoderDecodeTime;
+    void IMixerPublisher.ConfigureMixer(Func<byte[]>? h264Probe,
+        IReadOnlyDictionary<byte, Func<byte[]>>? renditionProbes) { }
 
     public SrtStreamSession(string destination) : this(destination, true) { }
 
@@ -50,8 +50,6 @@ public sealed class SrtStreamSession : IStreamSession, IConnectionStatisticsSour
     private TransportStreamWriter? transportStream;
     private TaskCompletionSource? nativeCompletion;
     private EncodedMediaTimingBuffer? timing;
-    // The mixer can supply x265's original DTS. Direct PTS-only callers keep the existing contract.
-    internal bool AcceptMixerDecodeTime { get; set; }
     private volatile bool sending;
     private volatile bool closing;
 
@@ -119,7 +117,7 @@ public sealed class SrtStreamSession : IStreamSession, IConnectionStatisticsSour
         ArgumentOutOfRangeException.ThrowIfGreaterThan(format.Video.MaxBFrames, 16);
         timing = format.Video.MaxBFrames == 0 ? null :
             new EncodedMediaTimingBuffer(format.Video.MaxBFrames, format.Video.FrameRate,
-                allowAudioPreroll: format.Audio.Codec == AudioStreamCodec.Opus, acceptDecodeTime: AcceptMixerDecodeTime);
+                allowAudioPreroll: format.Audio.Codec == AudioStreamCodec.Opus);
         return writer;
     }
 

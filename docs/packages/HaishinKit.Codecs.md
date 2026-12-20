@@ -14,7 +14,7 @@ using HaishinKit.Codecs;
 SoftwareCodecs.RegisterAll();
 ```
 
-Includes OpenH264, X265, Aom, Vpx, Opus and FdkAac. Install a single provider such as `HaishinKit.Codecs.Opus` to select only one. Each provider README lists its native filenames. Match the libraries to the
+Includes OpenH264, De265, Aom, Vpx, Opus and FdkAac. Install a single provider such as `HaishinKit.Codecs.Opus` to select only one. Each provider README lists its native filenames. Match the libraries to the
 host OS and process architecture. For example, Linux VP9 needs both
 `libhkvpx.so` and the corresponding libvpx runtime.
 

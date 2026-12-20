@@ -13,7 +13,7 @@ public sealed class RtmpStreamSession : IStreamSession, IConnectionStatisticsSou
 
     bool IMixerPublisher.ReordersVideo => true;
 
-    void IMixerPublisher.ConfigureMixer(bool useEncoderDecodeTime, Func<byte[]>? h264Probe,
+    void IMixerPublisher.ConfigureMixer(Func<byte[]>? h264Probe,
         IReadOnlyDictionary<byte, Func<byte[]>>? renditionProbes) => DeriveAv1Configuration = true;
 
     private readonly IRtmpPublication publisher;

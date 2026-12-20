@@ -30,7 +30,7 @@ such as `libopus.so.0` may also need its distribution's unversioned loader link.
 | Codecs.OpenH264 | Linux only | `libhkopenh264.so` with OpenH264 | Linux only |
 | Codecs.Vpx | `hkvpx.dll` and `libvpx.dll` | `libhkvpx.so` with libvpx | `libhkvpx.dylib` with libvpx |
 | Codecs.Aom | `hkaom.dll` | `libhkvideo_av1.so` for SDR, `libhkaom.so` for HLG | `libhkvideo_av1.dylib` for SDR, `libhkaom.dylib` for HLG |
-| Codecs.X265 | `hkx265.dll` for HLG encoding | `libhkvideo_hevc.so` with x265 and libde265 | `libhkx265.dylib` for HLG encoding |
+| Codecs.De265 | Linux only | `libhkde265.so` with system libde265 for HEVC playback | Linux only |
 
 - `HaishinKit.Streaming` registers all transports when you call
   `StreamingProtocols.RegisterAll()`. `HaishinKit.Codecs` provides
@@ -44,10 +44,8 @@ such as `libopus.so.0` may also need its distribution's unversioned loader link.
   WHEP initializes an Opus decoder. WHIP audio from the mixer requires a 48 kHz
   Opus encoder. Duplex audio selects libopus. Register the matching codecs before
   creating sessions and include a video backend for the negotiated format.
-- The [portable bridge loader](../Codecs/Portable/LinuxVideo.cs) also accepts
-  the legacy `libhkvideo.so` or `libhkvideo.dylib` if it implements the chosen codec.
-  Use separate AV1 and HEVC builds for new deployments. Check for libaom when
-  dynamically linking the SDR and HLG AV1 bridges.
+- Linux loads the AV1 and HEVC bridges independently. macOS also accepts
+  `libhkvideo.dylib` for AV1 SDR. Check for libaom when linking dynamically.
 
 ## Base SDK and visual layers
 
@@ -80,8 +78,7 @@ cmake --build obj/native/aom --config Release --target hkaom
 
 The [VPX project](../Codecs/Vpx/native/CMakeLists.txt) needs `VPX_SOURCE_DIR`,
 `VPX_STATIC_LIBRARY` and `VPX_EXPORTS` from the same upstream build. Deploy both
-DLLs. For optional HEVC HLG encoding configure `Codecs/Portable/native` with
-`-DHK_X265_BRIDGE_ONLY=ON` and supply x265 headers and libraries.
+DLLs.
 
 ### Linux
 
@@ -95,8 +92,8 @@ cmake -S Codecs/Portable/native -B obj/native/av1 -DHKVIDEO_AV1_ONLY=ON -DCMAKE_
 cmake --build obj/native/av1 --parallel
 ```
 
-For HEVC use a new build directory with `-DHKVIDEO_HEVC_ONLY=ON` and install
-the x265 and libde265 development files. For VP8/VP9 or AV1 HLG use
+For HEVC playback use a new build directory with `-DHKVIDEO_HEVC_ONLY=ON` and install
+the libde265 development files. Deploy `libde265.LICENSE` alongside `libhkde265.so`. For VP8/VP9 or AV1 HLG use
 `Codecs/Vpx/native` or `Codecs/Aom/native` with the corresponding pkg-config
 module (`vpx` or `aom`). See [Linux setup](linux-media.md) for device bridges.
 

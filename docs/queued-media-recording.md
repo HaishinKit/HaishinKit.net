@@ -110,11 +110,10 @@ Dispose only after the sender has stopped consuming the queue.
 
 Create one `HlgVideoOutput(width, height, codec, mode)` per HLG destination.
 Use `VideoStreamCodec.Av1` with hkaom or `VideoStreamCodec.HevcAnnexB` with Media Foundation on Windows,
-10-bit x265 through hkvideo on Linux or VideoToolbox on macOS. To override the
+VA-API, NVENC or Vulkan Video on Linux or VideoToolbox on macOS. To override the
 default, pass a backend from `CodecCapabilities.HlgEncoders` as the fifth
 constructor argument. HEVC and AV1 accept `"nvenc"` on Windows x64 and Linux
-and `"vaapi"` on Linux. HEVC also accepts [`"x265"`](desktop-platform-support.md#optional-x265-encoder)
-on Windows and macOS. The two- and three-argument
+and `"vaapi"` on Linux. HEVC also accepts `"vulkan"` on Windows and Linux. The two- and three-argument
 constructors select AV1. The default mode is `VideoCompositorMode.Auto`.
 
 On the destination worker, pass `output.Registry` to `MediaMixerOutput.StartPublishing`

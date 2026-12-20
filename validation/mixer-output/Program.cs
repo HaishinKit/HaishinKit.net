@@ -507,41 +507,6 @@ Console.WriteLine("AVC level, statistics, worker affinity, single-track drain an
 
 foreach (var option in args)
 {
-    if (option == "--x265-srt")
-    {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        using var listener = HaishinKit.Streaming.Srt.SrtSocket.Listen(new(System.Net.IPAddress.Loopback, 0));
-        var accepting = Task.Run(() => listener.Accept(timeout.Token));
-        var source = new MediaMixer(160, 96, null, new MixerAudioFormat(48_000, 2));
-        var settings = new MediaMixerEncoding(FrameRate: 15, VideoBitrate: 500_000)
-        {
-            VideoCodec = VideoStreamCodec.HevcAnnexB, VideoEncoderIdentifier = "linux-software",
-            MaxBFrames = 16, GopSize = 30
-        };
-        using var output = MediaMixerOutput.StartPublishing(source, $"srt://127.0.0.1:{listener.LocalEndpoint.Port}", settings, timeout.Token);
-        using var peer = accepting.GetAwaiter().GetResult();
-        var pixels = new byte[source.VideoFrameBytes];
-        var silence = new short[1920];
-        var clock = System.Diagnostics.Stopwatch.StartNew();
-        for (int block = 0, picture = 0; block < 250; block++)
-        {
-            TimeSpan pts = TimeSpan.FromMilliseconds(block * 20);
-            TimeSpan remaining = pts - clock.Elapsed;
-            if (remaining > TimeSpan.Zero) Thread.Sleep(remaining);
-            if (picture * 50 <= block * settings.FrameRate)
-            {
-                source.MixVideo([], pixels, TimeSpan.FromTicks(picture * TimeSpan.TicksPerSecond / settings.FrameRate));
-                picture++;
-            }
-            source.MixAudio([], silence, pts);
-        }
-        // Require delivery before drain, even with the longest x265 lookahead.
-        Check(!output.TransportCompletion.IsCompleted &&
-            peer.Receive(new byte[HaishinKit.Streaming.Srt.SrtSocket.PayloadBytes]) > 0);
-        output.Dispose();
-        Console.WriteLine("PASS: 15 fps x265 with 16 B-frames and continuous 20 ms audio over SRT.");
-        continue;
-    }
     if (option == "--reorder")
     {
         foreach (var candidate in new[] { VideoStreamCodec.H264AnnexB, VideoStreamCodec.HevcAnnexB })
@@ -646,7 +611,7 @@ foreach (var option in args)
     {
         "--opus" => AudioStreamCodec.Opus,
         "--aac" => AudioStreamCodec.AacRaw,
-        _ => throw new ArgumentException("Expected --opus, --aac, --aac-settings, --vpx, --reorder, --x265-srt or --timeout.")
+        _ => throw new ArgumentException("Expected --opus, --aac, --aac-settings, --vpx, --reorder or --timeout.")
     };
     var captured = new CaptureSession();
     using (var output = MediaMixerOutput.StartPublishing(mixer, () => captured, new(AudioCodec: codec)))

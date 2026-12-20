@@ -106,18 +106,18 @@ See [video inputs](video-inputs.md), [logical tracks](logical-video-tracks.md), 
 | SDK feature | Windows | Linux | macOS |
 | --- | --- | --- | --- |
 | Automatic publishing, compatible routes in order before platform fallback | Hardware Media Foundation, NVENC, Vulkan Video | VA-API, NVENC, Vulkan Video | Hardware VideoToolbox |
-| H.264 / HEVC | Media Foundation, installed codecs | OpenH264 / optional hkvideo | VideoToolbox |
+| H.264 / HEVC | Media Foundation, installed codecs | OpenH264 / GPU HEVC encoding and optional libde265 playback | VideoToolbox |
 | VP8 / VP9 SDR | hkvpx | hkvpx | hkvpx |
-| AV1 SDR | Media Foundation, NVDEC or Vulkan Video decode with hkaom fallback | VA-API, NVDEC or Vulkan Video decode with hkvideo fallback | VideoToolbox hardware decode with hkvideo / libaom fallback, optional libaom encode |
+| AV1 SDR | Media Foundation, NVDEC or Vulkan Video decode with hkaom fallback | VA-API, NVDEC or Vulkan Video decode with hkvideo_av1 fallback | VideoToolbox hardware decode with hkvideo / libaom fallback, optional libaom encode |
 | AAC-LC encode | Media Foundation at 44.1/48 kHz, optional FDK-AAC for other indexed rates | FDK-AAC | AudioConverter to 48 kHz, optional FDK-AAC to 96 kHz |
 | Standard H.264 encoding profiles | Baseline, Main, High | Baseline, Main, High (updated OpenH264 bridge, 1–60 fps) | Baseline, Main, High |
 | Explicit H.264 level including 3.2 | Media Foundation, NVENC | OpenH264, NVENC, VA-API | VideoToolbox |
-| B-frame control for SDR RTMP/SRT publishing | Media Foundation H.264 and HEVC including DXGI (up to 16), NVENC H.264 and HEVC (up to 4) | NVENC H.264 and HEVC (up to 4), VA-API H.264 and HEVC (up to 16), x265 HEVC | VideoToolbox H.264 and HEVC |
+| B-frame control for SDR RTMP/SRT publishing | Media Foundation H.264 and HEVC including DXGI (up to 16), NVENC H.264 and HEVC (up to 4) | NVENC H.264 and HEVC (up to 4), VA-API H.264 and HEVC (up to 16) | VideoToolbox H.264 and HEVC |
 | Raw AAC via `AudioCodec.CreateAacDecoder` | Media Foundation to 48 kHz, optional FDK-AAC to 96 kHz | FDK-AAC, 8–96 kHz | AVAudioConverter, 8–96 kHz |
 | Opus | libopus | libopus | libopus |
 | RTMP HLG input | HEVC and AV1 with suitable decoders | HEVC Main10 and AV1 with suitable bridges | HEVC Main10 via VideoToolbox and AV1 Main10 via VideoToolbox with hkaom fallback |
 | Explicit RTMP HLG decoder | Media Foundation or NVDEC for HEVC/AV1, Vulkan Video for AV1 | NVDEC or VA-API for HEVC/AV1, Vulkan Video for AV1 | VideoToolbox for HEVC/AV1 on supported hardware |
-| HEVC Main10 HLG output | Media Foundation, NVENC, Vulkan Video or explicit x265 | VA-API, NVENC, Vulkan Video or 10-bit x265 | VideoToolbox or explicit x265 |
+| HEVC Main10 HLG output | Media Foundation, NVENC, Vulkan Video | VA-API, NVENC, Vulkan Video | VideoToolbox |
 | AV1 Main10 HLG output | NVENC then hkaom | VA-API, NVENC then hkaom | hkaom encoder |
 | Packed P010 HLG composition | CPU or Vulkan | CPU or optional Vulkan | CPU or optional Vulkan |
 | [HLG to SDR preview](hlg-sdr-conversion.md) | D3D11, Vulkan or CPU | Vulkan with DMA-BUF or VkBuffer, CPU fallback | Metal IOSurface, Vulkan or CPU |
@@ -144,24 +144,6 @@ Use [CodecCapabilities](sdk-guide.md#checking-codecs-and-hardware) on a worker t
 Build with `-p:HaishinKitEnableVulkan=true` on the portable target for the compositor, shaders and `VulkanVideoEncodeCapabilities.Query()`. Query reports driver profiles. Use `Query(includeMain10: true)` to include 10-bit HEVC and `HlgVideoOutput.ProbeEncoder` to test actual HLG output. A compute device can provide zero video profiles. A working video encoder also needs a supported OS and native bridge. The SDK does not install a Vulkan driver.
 
 See [Linux modules](linux-media.md), [macOS video codecs](macos-video-codecs.md), [macOS network validation](macos-network.md) and the [native setup guide](nuget-native.md) for dependencies.
-
-## Optional x265 encoder
-
-On Windows and macOS the application can supply `hkx265.dll` or `libhkx265.dylib`
-for HEVC Main10 HLG. Build from the SDK root with CMake, the development
-headers and libraries for libaom and a 10-bit-capable x265, and a C++17 compiler.
-
-```sh
-cmake -S Codecs/Portable/native -B build/hkx265 -DHK_X265_BRIDGE_ONLY=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build build/hkx265 --config Release
-```
-
-Keep the bridge and its runtime dependencies on the application's library path.
-This optional bridge is supplied separately by the host. Review the licenses
-for the selected builds and dependencies before distributing them.
-Pass `"x265"` to `HlgVideoOutput.ProbeEncoder(VideoStreamCodec.HevcAnnexB, settings, "x265")`
-and check `Available` before constructing the output with that backend.
-On Linux the default HEVC HLG route uses x265 through `libhkvideo.so`.
 
 ## Verification and remaining work
 
@@ -200,8 +182,8 @@ On Windows and Linux, run it separately with `--unavailable` to simulate missing
 GPU libraries and, on Windows, a Media Foundation access failure.
 Use `--gpu nvenc H264AnnexB` or another supported backend/codec pair to check
 a physical GPU. For HLG, run `validation/hlg-output` with `--encode output.obu`
-for AV1 or `--hevc output.hevc` for HEVC on any of the three platforms.
-On macOS and Windows use `--x265 output.hevc` to test the optional software bridge.
+for AV1 or `--hevc output.hevc` for HEVC on Windows and macOS.
+On Linux, use `--vulkan output.hevc` with a compatible GPU.
 Supply fresh output paths.
 For HEVC/AV1 HLG encoding and reordered H.264/HEVC, see the
 [Windows NVIDIA commands](sdk-guide.md#nvidia-on-windows-x64) or the

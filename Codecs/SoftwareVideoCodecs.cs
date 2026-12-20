@@ -19,6 +19,10 @@ internal static class SoftwareVideoCodecs
     private sealed record Provider(IVideoEncoderFactory? Encoder, IVideoDecoderFactory? Decoder,
         IVideoDecoderFactory? HlgDecoder, IVideoEncoderFactory? HlgEncoder, Func<bool>? Probe);
 
+    // Availability in just one direction must not change the public codec order.
+    private static readonly VideoStreamCodec[] CodecOrder = [VideoStreamCodec.H264AnnexB, VideoStreamCodec.HevcAnnexB,
+        VideoStreamCodec.Av1, VideoStreamCodec.Vp8, VideoStreamCodec.Vp9];
+
     private sealed class Snapshot(Dictionary<VideoStreamCodec, Provider> providers)
     {
         internal readonly Dictionary<VideoStreamCodec, Provider> Providers = providers;
@@ -31,8 +35,7 @@ internal static class SoftwareVideoCodecs
 
         private static IEnumerable<Provider> Ordered(Dictionary<VideoStreamCodec, Provider> providers)
         {
-            foreach (var codec in new[] { VideoStreamCodec.H264AnnexB, VideoStreamCodec.HevcAnnexB,
-                         VideoStreamCodec.Av1, VideoStreamCodec.Vp8, VideoStreamCodec.Vp9 })
+            foreach (var codec in CodecOrder)
                 if (providers.TryGetValue(codec, out var provider)) yield return provider;
         }
     }
@@ -68,8 +71,9 @@ internal static class SoftwareVideoCodecs
         get
         {
             var snapshot = current;
-            return snapshot.Encoders.SelectMany(entry => entry.Factory.Codecs)
-                .Concat(snapshot.Decoders.SelectMany(factory => factory.Codecs));
+            return SystemEncoders.SelectMany(factory => factory.Codecs)
+                .Concat(SystemDecoders.SelectMany(factory => factory.Codecs))
+                .Concat(CodecOrder.Where(snapshot.Providers.ContainsKey));
         }
     }
 

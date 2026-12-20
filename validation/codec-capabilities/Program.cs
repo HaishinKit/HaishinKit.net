@@ -90,7 +90,12 @@ if (args is ["--native"])
 {
     foreach (var codec in new[] { H264AnnexB, HevcAnnexB })
     {
-        Require(ProbeEncoder(codec, settings));
+        if (OperatingSystem.IsLinux() && codec == HevcAnnexB)
+        {
+            if (ProbeEncoder(codec, settings).Available)
+                throw new IOException("Unexpected Linux HEVC software encoder.");
+        }
+        else Require(ProbeEncoder(codec, settings));
         Require(ProbeDecoder(codec));
     }
     foreach (var codec in new[] { AudioStreamCodec.AacRaw, AudioStreamCodec.Opus })
@@ -98,7 +103,7 @@ if (args is ["--native"])
         Require(ProbeEncoder(codec, new AudioEncoderSettings()));
         Require(ProbeDecoder(codec));
     }
-    Console.WriteLine("PASS: H.264, HEVC, AAC and Opus encoder and decoder initialization.");
+    Console.WriteLine("PASS: Standard H.264, HEVC, AAC and Opus routes, including decode-only Linux HEVC.");
     return;
 }
 if (args is ["--gpu", var requested, var format])
@@ -277,15 +282,23 @@ if (!expected.SetEquals(HardwareEncoders) || HardwareEncoders.Count != expected.
 
 var avc = GetVideoEncoderOptions(H264AnnexB);
 var hevc = GetVideoEncoderOptions(HevcAnnexB);
+if (OperatingSystem.IsLinux())
+{
+    foreach (bool hlg in new[] { false, true })
+        if (GetPublishingEncoderOptions(HevcAnnexB, hlg) is not
+                { SupportsLiveBitrate: true, SupportsKeyFrameRequest: true, MaxBFrames: 0 } ||
+            !GetPublishingHardware(HevcAnnexB, settings, hlg).Any())
+            throw new InvalidDataException("Automatic GPU HEVC publishing is unavailable.");
+}
 if (avc is not { SupportsH264Profile: true, SupportsH264Level: true, FixedGopSeconds: null } ||
     !avc.SupportsOverrides(settings with { H264Profile = 100, H264Level = 32 }) ||
     avc.SupportsOverrides(settings with { H264Profile = 66, MaxBFrames = 1 }) ||
     avc.SupportsOverrides(settings with { H264Profile = 110 }) ||
     avc.MaxBFrames != (OperatingSystem.IsLinux() ? 0 : 16) ||
-    hevc is not { SupportsH264Profile: false, SupportsH264Level: false, MaxBFrames: 16 } ||
+    (OperatingSystem.IsLinux() ? hevc != null : hevc is not { SupportsH264Profile: false, SupportsH264Level: false, MaxBFrames: 16 } ||
     !hevc.SupportsOverrides(settings with { MaxBFrames = 16 }) ||
     hevc.SupportsOverrides(settings with { MaxBFrames = 17 }) ||
-    hevc.SupportsOverrides(settings with { H264Level = 32 }) ||
+    hevc.SupportsOverrides(settings with { H264Level = 32 })) ||
     GetVideoEncoderOptions((VideoStreamCodec)999) != null || GetVideoEncoderOptions(Av1, "vulkan") != null ||
     ProbeEncoder(Vp9, settings with { H264Level = 32 }).Status != CodecProbeStatus.Unsupported)
     throw new InvalidDataException("Incorrect standard encoder controls.");
@@ -379,7 +392,7 @@ if (GetBFrameEncoder(Vp8) != null || (GetBFrameEncoder(H264AnnexB, "nvenc") != n
     ProbeEncoder(H264AnnexB, settings with { H264Profile = 66, MaxBFrames = 1 }).Status != CodecProbeStatus.Unsupported)
     throw new InvalidDataException("Unexpected B-frame support.");
 if (OperatingSystem.IsLinux() && (GetBFrameEncoder(H264AnnexB) != null ||
-        GetBFrameEncoder(HevcAnnexB)?.FactoryIdentifier != "linux-software") ||
+        GetBFrameEncoder(HevcAnnexB) != null) ||
     OperatingSystem.IsMacOS() && (GetBFrameEncoder(H264AnnexB)?.FactoryIdentifier != "video-toolbox" ||
         GetBFrameEncoder(HevcAnnexB, "video-toolbox")?.FactoryIdentifier != "video-toolbox-hardware"))
     throw new InvalidDataException("Wrong platform B-frame encoder.");
@@ -412,7 +425,8 @@ static void CheckProviders(VideoEncoderSettings settings)
     foreach (var codec in VideoCodecRegistry.Shared.GetCodecs())
     {
         var routes = video.Where(row => row.Codec == codec && row.Backend == null).ToArray();
-        if (routes.Count(row => row.Encoder != null) != 1 || routes.Count(row => row.Decoder != null) != 1)
+        int encoders = OperatingSystem.IsLinux() && codec == HevcAnnexB ? 0 : 1;
+        if (routes.Count(row => row.Encoder != null) != encoders || routes.Count(row => row.Decoder != null) != 1)
             throw new IOException($"Incorrect default directions for {codec}.");
     }
     var gpu = video.Where(row => row.Mode == CodecProviderMode.Hardware).ToArray();
@@ -431,7 +445,7 @@ static void CheckProviders(VideoEncoderSettings settings)
             { Provider: "libopus", Mode: CodecProviderMode.Software, Encoder: not null, Decoder: not null })
         throw new IOException("Missing software providers.");
     if (OperatingSystem.IsLinux() &&
-        (video.Single(row => row.Provider == "x265") is not { Codec: HevcAnnexB, Encoder: not null, Decoder: null } ||
+        (video.Any(row => row.Provider == "x265") ||
          video.Single(row => row.Backend == null && row.Codec == HevcAnnexB && row.Decoder != null) is not
              { Encoder: null, Provider: "libde265" or "VA-API" or "NVDEC" }))
         throw new IOException("HEVC encoder and decoder should have independent providers.");

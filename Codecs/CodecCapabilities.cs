@@ -82,11 +82,10 @@ public static partial class CodecCapabilities
         if (OperatingSystem.IsMacOS() && hardware is null or "video-toolbox")
             return (hardware is null ? "video-toolbox" : "video-toolbox-hardware", 16);
         if (OperatingSystem.IsLinux())
-            return (hardware, codec) switch
+            return hardware switch
             {
-                (null, VideoStreamCodec.HevcAnnexB) when SoftwareVideoCodecs.HasEncoder(codec) => ("linux-software", 16),
-                ("nvenc", _) => ("nvenc", 4),
-                ("vaapi", _) => ("vaapi", 16),
+                "nvenc" => ("nvenc", 4),
+                "vaapi" => ("vaapi", 16),
                 _ => null
             };
 #endif
@@ -118,7 +117,7 @@ public static partial class CodecCapabilities
     }
 
     /// <summary>Controls for the built-in P010 HLG route, independent of driver availability.
-    /// Use HlgEncoders for the explicit hardware and software choices on this target.
+    /// Use HlgEncoders for the explicit hardware choices on this target.
     /// All current HLG routes require MaxBFrames = 0, including those with SDR reorder support.</summary>
     public static VideoEncoderOptions? GetHlgVideoEncoderOptions(VideoStreamCodec codec, string? hardware = null)
     {
@@ -126,9 +125,9 @@ public static partial class CodecCapabilities
         return new(false, false, 0, null, SupportsLiveBitrate: true) { SupportsKeyFrameRequest = true };
     }
 
-    /// <summary>Explicit HLG routes. The default Linux HEVC route already uses x265.</summary>
+    /// <summary>Explicit HLG routes.</summary>
     public static IReadOnlyList<(string Backend, VideoStreamCodec Codec)> HlgEncoders =>
-        new[] { "nvenc", "media-foundation", "vaapi", "x265", "video-toolbox", "vulkan" }
+        new[] { "nvenc", "media-foundation", "vaapi", "video-toolbox", "vulkan" }
             .SelectMany(backend => new[] { VideoStreamCodec.HevcAnnexB, VideoStreamCodec.Av1 }
                 .Where(codec => HlgVideoOutput.FindFactory(codec, backend) != null)
                 .Select(codec => (backend, codec))).ToList().AsReadOnly();
@@ -153,7 +152,7 @@ public static partial class CodecCapabilities
         foreach (var (backend, codec) in HlgEncoders)
         {
             var options = GetHlgVideoEncoderOptions(codec, backend);
-            rows.Add(new(codec, HardwareProviderName(backend), backend == "x265" ? CodecProviderMode.Software : CodecProviderMode.Hardware,
+            rows.Add(new(codec, HardwareProviderName(backend), CodecProviderMode.Hardware,
                 HlgVideoOutput.ProbeEncoder(codec, settings, backend), null, backend) { VideoOptions = options });
         }
         return rows.AsReadOnly();
@@ -247,7 +246,6 @@ public static partial class CodecCapabilities
             "media-foundation" => "Media Foundation",
             "vulkan" => "Vulkan Video",
             "vaapi" => "VA-API",
-            "x265" => "x265",
             _ => backend.ToUpperInvariant()
         };
     }
@@ -269,6 +267,12 @@ public static partial class CodecCapabilities
                 using var instance = registry.CreateEncoder(codec, settings, ProbeFactory(codec, settings, null), out encoder);
                 if (settings.MaxBFrames != 0 || settings.H264Level != null) CheckFirstPicture(instance, settings);
             });
+            if (encoder == null && !SoftwareVideoCodecs.HasEncoder(codec))
+            {
+                var provider = VideoProvider(codec, decoder, true);
+                rows.Add(new(codec, provider.Name, provider.Mode, null, decode));
+                continue;
+            }
             AddRoutes(rows, codec, VideoProvider(codec, encoder, false), VideoProvider(codec, decoder, true), encode, decode,
                 encoder == null ? GetVideoEncoderOptions(codec) : null);
         }
@@ -325,7 +329,7 @@ public static partial class CodecCapabilities
             VideoStreamCodec.H264AnnexB or VideoStreamCodec.HevcAnnexB when OperatingSystem.IsWindows()
                 => new("Media Foundation", CodecProviderMode.Software),
             VideoStreamCodec.H264AnnexB => new("OpenH264", CodecProviderMode.Software),
-            VideoStreamCodec.HevcAnnexB => new(decoding ? "libde265" : "x265", CodecProviderMode.Software),
+            VideoStreamCodec.HevcAnnexB when decoding => new("libde265", CodecProviderMode.Software),
             _ => new("Standard", CodecProviderMode.Auto)
         };
     }

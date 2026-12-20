@@ -7,7 +7,7 @@ public static class SoftwareCodecs
     {
         OpenH264Codec.Register();
         AomCodec.Register();
-        X265Codec.Register();
+        De265Codec.Register();
         VpxCodec.Register();
         OpusCodec.Register();
         FdkAacCodec.Register();

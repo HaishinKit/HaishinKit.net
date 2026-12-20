@@ -50,10 +50,10 @@
     <InternalsVisibleTo Include="HaishinKit.Streaming.Srt" />
     <InternalsVisibleTo Include="HaishinKit.Streaming.WebRtc" />
     <InternalsVisibleTo Include="HaishinKit.Streaming" />
-    <Compile Remove="Codecs/All/**/*.cs;Codecs/Opus/**/*.cs;Codecs/FdkAac/**/*.cs;Codecs/Aom/**/*.cs;Codecs/Vpx/**/*.cs;Codecs/OpenH264/**/*.cs;Codecs/X265/**/*.cs;Codecs/Portable/LinuxVideo.cs" />
+    <Compile Remove="Codecs/All/**/*.cs;Codecs/Opus/**/*.cs;Codecs/FdkAac/**/*.cs;Codecs/Aom/**/*.cs;Codecs/Vpx/**/*.cs;Codecs/OpenH264/**/*.cs;Codecs/De265/**/*.cs;Codecs/Portable/LinuxVideo.cs" />
     <InternalsVisibleTo Include="HaishinKit.Codecs.OpenH264" />
     <InternalsVisibleTo Include="HaishinKit.Codecs.Aom" />
-    <InternalsVisibleTo Include="HaishinKit.Codecs.X265" />
+    <InternalsVisibleTo Include="HaishinKit.Codecs.De265" />
     <InternalsVisibleTo Include="HaishinKit.Codecs.Vpx" />
     <InternalsVisibleTo Include="HaishinKit.Codecs.Opus" />
     <InternalsVisibleTo Include="HaishinKit.Codecs.FdkAac" />

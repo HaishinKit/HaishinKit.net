@@ -9,7 +9,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
 SDK = "HaishinKit"
-CODECS = {f"{SDK}.Codecs.{name}" for name in ("Aom", "FdkAac", "OpenH264", "Opus", "Vpx", "X265")}
+CODECS = {f"{SDK}.Codecs.{name}" for name in ("Aom", "FdkAac", "OpenH264", "Opus", "Vpx", "De265")}
 TRANSPORTS = {f"{SDK}.Streaming.{name}" for name in ("Rtmp", "Srt", "WebRtc")}
 EXPECTED = {
     SDK: set(),

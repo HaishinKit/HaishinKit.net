@@ -7,7 +7,7 @@ namespace HaishinKit.Mixer.Graphics;
 /// <summary>Composes P010 for one AV1 or HEVC Main10 HLG destination using native images, Vulkan or the CPU.</summary>
 /// <remarks>Use on the destination's encoder worker. The caller owns this output and any encoder
 /// created from its registry. Default AV1 requires the hkaom bridge. HEVC requires a Main10 encoder
-/// through Media Foundation, x265, NVENC, VA-API, Vulkan Video or VideoToolbox. Composition fallback never changes the codec.</remarks>
+/// through Media Foundation, NVENC, VA-API, Vulkan Video or VideoToolbox. Composition fallback never changes the codec.</remarks>
 public sealed partial class HlgVideoOutput : IDisposable
 {
     readonly int width, height;
@@ -146,14 +146,11 @@ public sealed partial class HlgVideoOutput : IDisposable
 #endif
         VideoStreamCodec.HevcAnnexB when hardware == "vulkan" && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) =>
             Codecs.VulkanVideo.VulkanVideoEncoderFactory.HevcHlg,
-        VideoStreamCodec.HevcAnnexB when hardware == "x265" && (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()) =>
-            SoftwareVideoCodecs.HlgEncoder(codec),
         _ when hardware != null => null,
         VideoStreamCodec.Av1 => SoftwareVideoCodecs.HlgEncoder(codec),
 #if WINDOWS
         VideoStreamCodec.HevcAnnexB when OperatingSystem.IsWindows() => new Codecs.MediaFoundation.MediaFoundationHlgEncoderFactory(),
 #else
-        VideoStreamCodec.HevcAnnexB when OperatingSystem.IsLinux() => SoftwareVideoCodecs.HlgEncoder(codec),
         VideoStreamCodec.HevcAnnexB when OperatingSystem.IsMacOS() => new Codecs.VideoToolbox.VideoToolboxHlgEncoderFactory(),
 #endif
         _ => null

@@ -142,7 +142,7 @@ cmake --build exsample/build/codecs/vpx --parallel
 LD_LIBRARY_PATH="$PWD/exsample/build/codecs/vpx${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" bash exsample/run.sh
 ```
 
-Install `libaom-dev libde265-dev libx265-dev` for HEVC/AV1 encoding and decoding, and
+Install `libaom-dev` for AV1 and `libde265-dev` for HEVC playback. HEVC publishing requires a supported GPU. Install
 `libportal-dev libpipewire-0.3-dev libxcb1-dev` for screen capture. The launch script
 builds each module when its development packages are available. For local tests
 add `--hevc` or `--av1` to `--smoke`. H.264 remains the default.

@@ -9,6 +9,8 @@ StreamingProtocols.RegisterAll();
 using var package = ZipFile.OpenRead(args[0]);
 if (package.GetEntry("README.md") == null || package.GetEntry("linux-media.md") == null)
     throw new InvalidDataException("Missing Linux package documentation.");
+if (args.Skip(1).Contains("libhkde265.so") != (package.GetEntry("licenses/libde265.LICENSE") != null))
+    throw new InvalidDataException("HEVC decoder and license must be packaged together.");
 string[] expected =
 [
     "lib/net10.0/HaishinKit.csharp.dll",
@@ -19,7 +21,7 @@ string[] expected =
     "lib/net10.0/HaishinKit.Codecs.dll",
     "lib/net10.0/HaishinKit.Codecs.OpenH264.dll",
     "lib/net10.0/HaishinKit.Codecs.Aom.dll",
-    "lib/net10.0/HaishinKit.Codecs.X265.dll",
+    "lib/net10.0/HaishinKit.Codecs.De265.dll",
     "lib/net10.0/HaishinKit.Codecs.Vpx.dll",
     "lib/net10.0/HaishinKit.Codecs.Opus.dll",
     "lib/net10.0/HaishinKit.Codecs.FdkAac.dll",
@@ -41,7 +43,7 @@ foreach (string asset in expected.Where(path => path.StartsWith("runtimes/", Str
         {
             "libhkv4l2.so" => "hk_v4l2_open",
             "libhkscreen.so" => "hk_screen_capture",
-            "libhkvideo.so" or "libhkvideo_av1.so" or "libhkvideo_hevc.so" => "hk_video_decoder",
+            "libhkvideo_av1.so" or "libhkde265.so" => "hk_video_decoder",
             "libhkaudio.so" => "hk_audio_list",
             "libhkvideo_hw.so" => "hk_hw_create",
             _ => "hk_openh264_encoder_create"

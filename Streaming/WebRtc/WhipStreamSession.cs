@@ -12,7 +12,7 @@ public sealed class WhipStreamSession : IStreamSession, IConnectionStatisticsSou
 {
     bool IPendingSession.HasPendingSession => HasPendingSession;
 
-    void IMixerPublisher.ConfigureMixer(bool useEncoderDecodeTime, Func<byte[]>? h264Probe,
+    void IMixerPublisher.ConfigureMixer(Func<byte[]>? h264Probe,
         IReadOnlyDictionary<byte, Func<byte[]>>? renditionProbes)
     {
         EnableKeyFrameRequests = true;

@@ -9,7 +9,7 @@ internal interface IMixerPublisher
     bool ReordersVideo => false;
     bool SupportsOpusTrim => false;
 
-    void ConfigureMixer(bool useEncoderDecodeTime, Func<byte[]>? h264Probe,
+    void ConfigureMixer(Func<byte[]>? h264Probe,
         IReadOnlyDictionary<byte, Func<byte[]>>? renditionProbes);
 }
 

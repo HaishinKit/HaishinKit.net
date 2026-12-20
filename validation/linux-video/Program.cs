@@ -8,8 +8,33 @@ if (args.Contains("--vpx-rtmp"))
     return;
 }
 
-foreach (var codec in new[] { VideoStreamCodec.HevcAnnexB, VideoStreamCodec.Av1 })
+if (OperatingSystem.IsLinux())
 {
+    var pictures = HevcSdrFixture.Pictures();
+    int decoded = 0;
+    using var hevc = VideoCodec.CreateDecoder(VideoStreamCodec.HevcAnnexB, (frame, pts, duration) =>
+    {
+        var pixels = frame.Pixels.Span;
+        if (frame.Width != 320 || frame.Height != 180 || pts.Ticks != decoded * 400000L ||
+            Math.Abs(pixels[0] - (64 + 6 * decoded)) >= 8 || Math.Abs(pixels[320 * 180] - 104) >= 8 ||
+            Math.Abs(pixels[320 * 180 + 1] - 152) >= 8)
+            throw new InvalidDataException($"Invalid HEVC frame {decoded}.");
+        decoded++;
+    }, factoryIdentifier: "linux-software");
+    for (int pass = 0; pass < 2; pass++)
+    {
+        if (pass > 0) hevc.Reset();
+        decoded = 0;
+        for (int i = 0; i < pictures.Count; i++)
+            hevc.Push(pictures[i], TimeSpan.FromTicks(i * 400000L));
+        hevc.Drain();
+        if (decoded != pictures.Count) throw new InvalidDataException("Missing HEVC pictures.");
+    }
+    Console.WriteLine("HEVC software playback, timestamps, reset and drain passed.");
+}
+
+{
+    const VideoStreamCodec codec = VideoStreamCodec.Av1;
     using var encoder = VideoCodec.CreateEncoder(codec, new(160, 96, 30, 400000) { GopSize = 15 });
     var times = new List<long>();
     using var decoder = VideoCodec.CreateDecoder(codec, (frame, pts, duration) =>

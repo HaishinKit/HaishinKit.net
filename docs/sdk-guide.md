@@ -648,7 +648,7 @@ cmake --build build/portable
 
 The Vulkan builds fetch pinned sources with Git. Use a C++17 compiler for encoding and Rust stable, Cargo and Python 3 for AV1 decoding. The driver must support the requested Vulkan Video codec. Register a `VulkanVideoEncoderFactory(inputBt601: true)` for mixer NV12 input and select `vulkan` for H.264 or HEVC. Check the factory with the actual video settings. For AV1, check `VulkanAv1Decoder.IsSupported()` before setting `RtmpInput.UseVulkanAv1Decoder`. This checks device initialization. The first picture determines the required profile, dimensions and bit depth. Decoding also requires coincident DPB and output images. Select the encoder by its factory identifier to prevent fallback to software.
 
-The Aom build needs pkg-config and libaom development headers. It produces `libhkaom.so` for AV1 Main10 encoding and decoding. The Portable build needs libaom, x265 and libde265 development packages. Rebuild `libhkvideo.so` for HEVC HLG reception. With the libraries on the loader search path, run `dotnet run --project validation/linux-hevc-hlg -- --rtmp` to check P010 and local RTMP playback with Opus.
+The Aom build needs pkg-config and libaom development headers. It produces `libhkaom.so` for AV1 Main10 encoding and decoding. The Portable build produces separate AV1 (`libhkvideo_av1.so`) and HEVC playback (`libhkde265.so`) bridges using libaom and libde265 respectively. With the libraries on the loader search path, run `dotnet run --project validation/linux-hevc-hlg -- --rtmp` to check P010 and local RTMP playback with Opus.
 
 #### Checking codecs and hardware
 
@@ -727,7 +727,8 @@ the candidates returns to the platform's standard route, which can still require
 a codec library or hardware. Startup never changes the requested codec, color
 format or bit depth. A running stream keeps its encoder.
 
-Use `CodecCapabilities.GetPublishingHardware(codec, settings, hlg)` for candidate
+Use `CodecCapabilities.GetPublishingEncoderOptions(codec, hlg)` to check automatic
+publishing controls, including GPU-only HEVC on Linux. Use `GetPublishingHardware(codec, settings, hlg)` for candidate
 order and `ProbePublishingEncoder(codec, settings, hlg, out var hardware)` on a
 worker thread to test availability. Check `output.SelectedVideoHardware` for the
 actual automatic choice. Null means standard, registered or explicit selection.
@@ -789,16 +790,15 @@ For each Enhanced RTMP output, use `HlgVideoOutput` in `HaishinKit.Mixer.Graphic
 Select `VideoStreamCodec.Av1` or `VideoStreamCodec.HevcAnnexB`. Automatic
 publishing tries compatible Main10 hardware first. The standard AV1 route
 uses hkaom. The standard HEVC route uses NVENC or a Main10-capable MFT on
-Windows, 10-bit x265 via hkvideo on Linux and VideoToolbox on macOS.
+Windows and VideoToolbox on macOS. Linux requires VA-API, NVENC or Vulkan Video for HEVC.
 On Windows, `"media-foundation"` explicitly requires a hardware MFT for HEVC HLG.
 
 Enumerate `CodecCapabilities.HlgEncoders` for explicit alternatives and pass the
 backend as the fifth argument to `HlgVideoOutput`. For HEVC and AV1, choose
 `"nvenc"` on Windows x64 and Linux, or [`"vaapi"` on Linux](linux-media.md#hevc-main10-hlg).
 For HEVC on macOS, `"video-toolbox"` requires [hardware encoding](macos-video-codecs.md#hevc-main10-hlg).
-For HEVC on Windows and macOS, `"x265"` requests a [host-supplied software
-encoder](desktop-platform-support.md#optional-x265-encoder). On Linux,
-omit the backend and set `PreferHardware = false` to use x265. Explicit selection fails if the requested
+On Linux, leave hardware preference enabled or select a compatible GPU.
+Explicit selection fails if the requested
 encoder is unavailable. All routes read tightly packed P010 from host memory.
 
 Both codecs accept a custom GOP, keyframe requests and live bitrate changes.
@@ -1090,7 +1090,7 @@ var encoding = new MediaMixerEncoding
 ```
 
 The built-in choices are Media Foundation on Windows and VideoToolbox on
-macOS for H.264 and HEVC, plus x265 on Linux for HEVC. For explicit SDR
+macOS for H.264 and HEVC. For explicit SDR
 H.264 or HEVC hardware encoding, pass `"nvenc"` (up to 4 on Windows x64 and Linux) or
 `"vaapi"` (up to 16 on Linux) as the second argument to `GetBFrameEncoder`.
 Use `CodecCapabilities.CreateHardwareRegistry(backend, codec)` for the same backend.
