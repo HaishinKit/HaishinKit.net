@@ -97,13 +97,19 @@ static async Task<IStreamSession> Connect(IStreamPlayback input, CancellationTok
     }
 }
 
-// Keep both encoder instances on one processing thread.
+// Keep encoder instances on one processing thread.
 static void Publish(IStreamSession session, IStreamPlayback input, Observer observer, int rate, int channels,
     VideoStreamCodec codec, CancellationToken token)
 {
-    using var video = VideoCodec.CreateEncoder(codec, new(160, 96, 30, 500_000));
+    // HEVC playback must also work on Linux hosts with no HEVC encoder.
+    var hevc = codec == VideoStreamCodec.HevcAnnexB ? HevcSdrFixture.Pictures() : null;
+    var format = hevc == null ? new VideoStreamFormat(codec, 160, 96, 30, default)
+        : new VideoStreamFormat(codec, 320, 180, 25, default);
+    int fps = format.FrameRate;
+    int outputSamples = 48_000 / fps;
+    using var video = hevc == null ? VideoCodec.CreateEncoder(codec, new(160, 96, fps, 500_000)) : null;
     using var audio = AudioCodec.CreateEncoder(AudioStreamCodec.AacRaw, new(rate, channels, 96_000));
-    session.PublishAsync(new(new(codec, 160, 96, 30, default), audio.GetStreamFormat()), token)
+    session.PublishAsync(new(format, audio.GetStreamFormat()), token)
         .GetAwaiter().GetResult();
     byte[] yuv = new byte[160 * 96 * 3 / 2];
     Array.Fill(yuv, (byte)128);
@@ -112,10 +118,13 @@ static void Publish(IStreamSession session, IStreamPlayback input, Observer obse
     bool audible = false;
     for (int i = 0; i < 100; i++)
     {
-        long ticks = i * TimeSpan.TicksPerSecond / 30;
-        foreach (var frame in video.Encode(yuv, ticks, TimeSpan.TicksPerSecond / 30))
+        long ticks = i * TimeSpan.TicksPerSecond / fps;
+        IReadOnlyList<EncodedSample> frames = hevc == null
+            ? video!.Encode(yuv, ticks, TimeSpan.TicksPerSecond / fps)
+            : [new(hevc[i % hevc.Count], ticks) { IsKeyFrame = i % 8 == 0 }];
+        foreach (var frame in frames)
             session.SendVideoAsync(new(frame.Data, TimeSpan.FromTicks(frame.Timestamp)) { IsKeyFrame = frame.IsKeyFrame == true }, token).GetAwaiter().GetResult();
-        while (sent * 30 <= i * rate)
+        while (sent * fps <= i * rate)
         {
             for (int n = 0; n < samples.Length; n++)
                 samples[n] = (short)(8000 * Math.Sin(2 * Math.PI * 440 * (sent + n / channels) / rate));
@@ -123,8 +132,8 @@ static void Publish(IStreamSession session, IStreamPlayback input, Observer obse
                 .GetAwaiter().GetResult();
             sent += audio.SamplesPerFrame;
         }
-        Thread.Sleep(33);
-        if (input.GetAudio(i * 1600L, 1600) is { Channels: 2 } block)
+        Thread.Sleep(1000 / fps);
+        if (input.GetAudio((long)i * outputSamples, outputSamples) is { Channels: 2 } block)
             foreach (short value in block.Samples.Span) audible |= Math.Abs((int)value) > 100;
         if (audible && input.GetVideo() is not null && observer.Valid) return;
     }

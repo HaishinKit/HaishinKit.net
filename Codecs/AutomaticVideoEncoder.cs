@@ -30,6 +30,11 @@ public static partial class CodecCapabilities
     /// available even without a standard encoder. Probe the host before publishing.</summary>
     public static VideoEncoderOptions? GetPublishingEncoderOptions(VideoStreamCodec codec, bool hlg = false)
     {
+        // On Linux the NVENC level range includes all OpenH264 and VA-API levels
+        // plus AVC 6.0–6.2. Reordering still requires an explicitly pinned GPU.
+        if (!hlg && OperatingSystem.IsLinux() && codec == VideoStreamCodec.H264AnnexB &&
+            GetVideoEncoderOptions(codec, "nvenc") is { } nvenc)
+            return nvenc with { MaxBFrames = 0 };
         var standard = hlg ? GetHlgVideoEncoderOptions(codec) : GetVideoEncoderOptions(codec);
         if (standard != null) return standard;
         foreach (var backend in PublishingOrder)

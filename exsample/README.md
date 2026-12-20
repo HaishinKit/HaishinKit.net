@@ -142,10 +142,16 @@ cmake --build exsample/build/codecs/vpx --parallel
 LD_LIBRARY_PATH="$PWD/exsample/build/codecs/vpx${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" bash exsample/run.sh
 ```
 
-Install `libaom-dev` for AV1 and `libde265-dev` for HEVC playback. HEVC publishing requires a supported GPU. Install
+Install `libaom-dev` for AV1 and `libde265-dev` for HEVC playback. HEVC publishing requires a supported GPU and its native bridge. Install
 `libportal-dev libpipewire-0.3-dev libxcb1-dev` for screen capture. The launch script
 builds each module when its development packages are available. For local tests
 add `--hevc` or `--av1` to `--smoke`. H.264 remains the default.
+
+For HEVC publishing, the script builds NVENC when the detected `ffnvcodec` 12.1+
+directory contains `nvEncodeAPI.h`. Set `NVENC_INCLUDE_DIR` to a separate
+Video Codec SDK 12.1+ Interface directory if needed. For VA-API or Vulkan Video,
+build [the corresponding bridge](../docs/linux-media.md#hardware-encoding)
+and add its directory to `LD_LIBRARY_PATH` before launching the sample.
 
 Select **NVDEC** before starting playback to prefer hardware decoding. The resolution label shows the decoder used for the displayed RTMP frame. The launch script automatically builds the hardware module when pkg-config detects `ffnvcodec` 12.1 or later. To require NVDEC during a loopback test, run the following command with the standalone nv-codec-headers directory. Add `--hevc` or `--av1` to change the test stream.
 

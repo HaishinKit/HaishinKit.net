@@ -284,6 +284,14 @@ var avc = GetVideoEncoderOptions(H264AnnexB);
 var hevc = GetVideoEncoderOptions(HevcAnnexB);
 if (OperatingSystem.IsLinux())
 {
+    var automatic = GetPublishingEncoderOptions(H264AnnexB);
+    foreach (uint level in new uint[] { 60, 61, 62 })
+    {
+        var high = settings with { H264Level = level };
+        if (automatic is not { MaxBFrames: 0 } || !automatic.SupportsOverrides(high) ||
+            !GetPublishingHardware(H264AnnexB, high).Contains("nvenc") || avc?.SupportsOverrides(high) != false)
+            throw new InvalidDataException($"Inconsistent automatic H.264 level {level}.");
+    }
     foreach (bool hlg in new[] { false, true })
         if (GetPublishingEncoderOptions(HevcAnnexB, hlg) is not
                 { SupportsLiveBitrate: true, SupportsKeyFrameRequest: true, MaxBFrames: 0 } ||

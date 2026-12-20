@@ -13,11 +13,18 @@ if pkg-config --exists 'libpipewire-0.3 >= 0.3.64'; then
     cmake --build "$out/mixer-devices/audio" --parallel
     export LD_LIBRARY_PATH="$out/mixer-devices/audio${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
-if [[ -n "${NVDEC_INCLUDE_DIR:-}" ]] || pkg-config --exists 'ffnvcodec >= 12.1'; then
-    headers="${NVDEC_INCLUDE_DIR:-$(pkg-config --variable=includedir ffnvcodec)/ffnvcodec}"
-    # The sample only uses NVDEC. Ignore unrelated system NVENC headers.
+nvdec="${NVDEC_INCLUDE_DIR:-}"
+nvenc="${NVENC_INCLUDE_DIR:-}"
+if [[ -z "$nvdec" ]] && pkg-config --exists 'ffnvcodec >= 12.1'; then
+    nvdec="$(pkg-config --variable=includedir ffnvcodec)/ffnvcodec"
+fi
+# One module serves both directions. A decode-only header set is still valid.
+if [[ -z "$nvenc" && -n "$nvdec" && -f "$nvdec/nvEncodeAPI.h" ]]; then
+    nvenc="$nvdec"
+fi
+if [[ -n "$nvdec" || -n "$nvenc" ]]; then
     cmake -S "$sdk/Codecs/Linux/native" -B "$out/codecs/hardware" -DCMAKE_BUILD_TYPE=Release \
-        -DNVDEC_INCLUDE_DIR="$headers" -DNVENC_INCLUDE_DIR:PATH=
+        -DNVDEC_INCLUDE_DIR:PATH="$nvdec" -DNVENC_INCLUDE_DIR:PATH="$nvenc"
     cmake --build "$out/codecs/hardware" --parallel
     export LD_LIBRARY_PATH="$out/codecs/hardware${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi

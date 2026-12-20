@@ -1,4 +1,4 @@
-// 16 Annex B pictures, 320x180 at 25 fps, no reordering, IDR every 8 pictures.
+// 16 Annex B pictures, 320x180 at 25 fps, no reordering, random access every 8 pictures (IDR, then CRA).
 // Limited-range Y = 64 + 6 * index, U = 104, V = 152. No encoder is needed at runtime.
 internal static class HevcSdrFixture
 {
