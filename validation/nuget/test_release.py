@@ -18,7 +18,7 @@ import release
 class ReleaseTests(unittest.TestCase):
     def test_release_gate(self):
         for version in ["0.1.0", "0.1.0-preview.1"]:
-            tag = "v" + version
+            tag = version
             repo = {"full_name": release.REPO, "visibility": "public"}
             item = {"tag_name": tag, "draft": False, "prerelease": "-" in version}
             event = {"action": "published", "repository": repo, "release": item}
@@ -27,7 +27,8 @@ class ReleaseTests(unittest.TestCase):
                 for bad in [
                     {"action": "edited"},
                     {"release": dict(item, draft=True)},
-                    {"release": dict(item, tag_name="v2.0.0")},
+                    {"release": dict(item, tag_name="2.0.0")},
+                    {"release": dict(item, tag_name="v" + version)},
                     {"release": dict(item, prerelease=not item["prerelease"])},
                     {"repository": dict(repo, visibility="private")},
                     {"repository": dict(repo, full_name="fork/HaishinKit.net")},
@@ -35,9 +36,21 @@ class ReleaseTests(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         release.check_event({**event, **bad}, version)
 
+            with patch.dict(os.environ, GITHUB_REF="refs/tags/v" + version), self.assertRaises(SystemExit):
+                release.check_event({**event, "release": dict(item, tag_name="v" + version)}, version)
+
+    @patch("release.subprocess.check_output")
+    def test_asset_upload_policy(self, api):
+        item = dict(id=5, draft=False, tag_name="1.0.0", prerelease=False)
+        for flags, allowed in [({"immutable": True}, False), ({"immutable": False}, True), ({}, False)]:
+            api.side_effect = ['{"visibility":"public"}', json.dumps({**item, **flags}),
+                               '{"object":{"type":"commit","sha":"expected"}}']
+            with patch.dict(os.environ, GITHUB_SHA="expected"):
+                self.assertEqual(release.check_live(item), allowed)
+
     @patch("release.subprocess.check_output")
     def test_moved_tag(self, api):
-        item = dict(id=5, draft=False, tag_name="v1.0.0", prerelease=False)
+        item = dict(id=5, draft=False, tag_name="1.0.0", prerelease=False)
         api.side_effect = ['{"visibility":"public"}', json.dumps(item),
                            '{"object":{"type":"tag","sha":"tag"}}',
                            '{"object":{"type":"commit","sha":"other"}}']

@@ -23,14 +23,13 @@ def require(condition, reason):
 
 
 def check_event(event, version):
-    tag = "v" + version
     repo, release = event["repository"], event["release"]
     require(repo["full_name"] == REPO and repo["visibility"] == "public", "Wrong repository or visibility")
     require(event["action"] == "published" and release["draft"] is False, "Expected a published release")
     require(re.fullmatch(r"\d+\.\d+\.\d+(-[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?", version),
             "Invalid package version")
-    require(release["tag_name"] == tag and os.environ["GITHUB_REF"] == "refs/tags/" + tag,
-            f"Expected tag {tag}")
+    require(release["tag_name"] == version and os.environ["GITHUB_REF"] == "refs/tags/" + version,
+            f"Expected tag {version}")
     require(release["prerelease"] == ("-" in version), "Incorrect pre-release flag")
 
 
@@ -46,6 +45,8 @@ def check_live(release):
     while ref["type"] == "tag":
         ref = api('/git/tags/' + ref["sha"])["object"]
     require(ref["type"] == "commit" and ref["sha"] == os.environ["GITHUB_SHA"], "Tag moved")
+    # Only attempt a post-publication asset upload when GitHub permits it.
+    return current.get("immutable") is False
 
 
 def verify(feed, version):
@@ -104,7 +105,10 @@ def main():
     version = ElementTree.parse(ROOT / "Directory.Build.props").findtext(".//HaishinKitPackageVersion")
     check_event(event, version)
     if args.command == "check-live":
-        check_live(event["release"])
+        can_attach = check_live(event["release"])
+        if "GITHUB_OUTPUT" in os.environ:
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                print("can_attach=" + str(can_attach).lower(), file=output)
     if args.command in ("verify", "push"):
         require(args.feed, "Missing release feed")
         packages = verify(args.feed, version)

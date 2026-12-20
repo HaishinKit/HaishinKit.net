@@ -59,6 +59,8 @@ jobs:
     needs: pack
     runs-on: ubuntu-24.04
     environment: nuget
+    outputs:
+      can_attach: ${{ steps.live.outputs.can_attach }}
     permissions:
       contents: read
       id-token: write
@@ -76,6 +78,7 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/feed
       - name: Recheck the artifacts and live GitHub release
+        id: live
         env:
           GH_TOKEN: ${{ github.token }}
           MANIFEST: ${{ needs.pack.outputs.manifest }}
@@ -94,6 +97,7 @@ jobs:
 
   attach:
     needs: [pack, publish]
+    if: needs.publish.outputs.can_attach == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
