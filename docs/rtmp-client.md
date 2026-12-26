@@ -56,6 +56,73 @@ media without a `NetStream.Play.Start` message. Check the start task for accepta
 `PlaybackState` for buffer readiness and `Completion` for subsequent termination
 or errors. A local close does not manufacture a server stop notification.
 
+### Video configuration changes
+
+Classic AVC and Enhanced RTMP `avc1` playback validate the lengths and
+NAL unit types of the SPS and PPS in each configuration. Enhanced RTMP
+`hvc1` playback checks the HEVC NAL headers and lengths against the configuration
+arrays. The sender can also include VPS, SPS and PPS in the keyframe.
+If those sets arrive in separate keyframe tags before the picture, playback
+keeps the latest of each type (up to 65,535 bytes each) for missing or
+incomplete configuration arrays. Sets in the keyframe take precedence.
+Windows automatic and Media Foundation HLG playback require Main10 4:2:0.
+
+For Enhanced RTMP `av01` (SDR or HLG), playback prepends the configuration
+OBUs from `av1C` to the first keyframe. A keyframe tag can contain only
+sequence headers, temporal delimiters, metadata or padding with OBU size
+fields. Playback keeps up to 65,535 bytes of these tags in order until the
+picture arrives. Delayed `vp08` pictures keep the outgoing `vpcC` color
+settings. For `vp09`, the decoder reads color from the bitstream.
+
+Empty and repeated headers leave the decoder running. When a configuration
+changes, the receiver waits for a keyframe containing a picture. It compares
+that picture's decode timestamp with the previous picture's DTS, including
+Enhanced RTMP timestamp offsets. Headers, access unit delimiters, supplemental
+information and parameter sets alone do not set the picture time.
+
+On a continuous timeline, including a 32-bit timestamp wrap, the receiver
+drains delayed pictures before decoding the new keyframe. Queued audio and
+the playback clock carry over. If the picture DTS moves backwards across
+the change, the receiver discards the old pictures and restarts buffering.
+While waiting for that keyframe, playback retains references to at most
+1,536 PCM blocks and 3.84 seconds of audio received since the configuration
+change. On a restart it restores audio near the new timestamp without
+repeating observer callbacks. The interval from the new picture's DTS to
+its PTS does not count as an audio gap. When a gap crosses back to the last
+pre-change audio timestamp, the receiver ignores trailing blocks if the gap exceeds
+300 ms or the next block continues the old audio within timestamp rounding
+tolerance. On a continuous timeline it releases the extra references.
+Install matching versions of the RTMP and base packages. A host loading
+an older base assembly with only the DTS-based reset retains that assembly's
+audio recovery behavior.
+
+`SequenceEnd` or normal end of input drains the old decoder even if the
+replacement keyframe never arrives. Switching codecs requires `SequenceEnd`.
+
+Use a delayed decoder and a simulated clock to check AVC, HEVC, AV1, VP8 and
+VP9, including HLG for HEVC and AV1.
+
+```sh
+dotnet run --project validation/rtmp-playback -c Release -- --avc-drain
+dotnet run --project validation/rtmp-playback -c Release -- --hevc-drain
+dotnet run --project validation/rtmp-playback -c Release -- --enhanced-drain
+```
+
+### AAC sequence changes
+
+Repeated or empty AAC headers keep the current decoder and sample clock.
+Enhanced RTMP `mp4a` `SequenceEnd` releases the AAC decoder and resampler.
+Playback keeps queued PCM, video and the session clock. It ignores AAC packets
+until a new AudioSpecificConfig arrives, even if the sender reuses the previous
+configuration. To switch between AAC and Opus, end the active sequence first.
+
+With the platform AAC codecs and libopus installed, check 44.1 kHz AAC
+decoding, 48 kHz stereo playback and timestamps across sequence changes.
+
+```sh
+dotnet run --project validation/rtmp-playback -c Release -- --aac-sequence-end
+```
+
 ## Publish from a mixer
 
 The host keeps rendering timed video and audio to the supplied mixer. Start
@@ -236,3 +303,7 @@ Both require peer support. Incoming custom commands are notifications only.
   The server must keep the application connection open to allow reuse.
 - `stream.DisposeAsync()` permanently releases the stream. Closing the connection
   ends all of its streams and pending calls. Reconnect with a new connection.
+- For synchronous playback, `RtmpInput` reuses up to 16 KiB for audio and
+  256 KiB for video or aggregate messages per connection. Larger messages and
+  messages that overlap a busy buffer get separate storage. Messages queued
+  for `RtmpStream` keep their own payloads.

@@ -6,6 +6,7 @@ using HaishinKit.Streaming.Srt;
 using HaishinKit.Streaming;
 
 AdtsRecovery.Verify();
+if (args is ["--adts-only"]) return;
 foreach (bool srt in new[] { false, true })
 {
     if (args is ["--without-fdk"])

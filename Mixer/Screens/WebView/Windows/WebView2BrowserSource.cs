@@ -12,21 +12,20 @@ namespace HaishinKit.Mixer.Screens.WebView.Windows;
 
 public class WebView2BrowserLayer
 {
-    public const int MaxWidth = 1280;
-    public const int MaxHeight = 720;
-    public const int MaxSources = 4;
+    public const int MaxWidth = WebViewOpenSettings.MaxWidth;
+    public const int MaxHeight = WebViewOpenSettings.MaxHeight;
+    public const int MaxSources = WebViewLifetime<WebView2BrowserSources.View>.MaxSources;
     public const int LottieCaptureIntervalMs = 33;
     private const int MinimumLottieViewport = 32;
     public static readonly Uri LottieAddress = new("https://lottie.haishinkit.invalid/");
-    private ScreenFrame? frame;
-    private string status = "Waiting to Load";
+    private volatile WebViewOutput output = new("Waiting to Load");
+    private int hasView;
 
     public WebView2BrowserLayer(string url, string css, int width, int height)
     {
-        if (url.Length > 4096 || !Uri.TryCreate(url, UriKind.Absolute, out Uri? address) ||
-            address.UserInfo.Length != 0 || !IsAllowed(address, address))
+        if (WebViewOpenSettings.ParseAddress(url, trim: false) is not { } address)
             throw new ArgumentException("Enter an HTTPS URL or a loopback HTTP URL for local testing.");
-        if (css.Length > 16384)
+        if (css.Length > WebViewOpenSettings.MaxCssLength)
             throw new ArgumentException("Custom CSS is limited to 16,384 characters.");
         if (width is < 2 or > MaxWidth || height is < 2 or > MaxHeight)
             throw new ArgumentException("Browser width must be 2–1280 and height must be 2–720.");
@@ -53,18 +52,23 @@ public class WebView2BrowserLayer
         Width = Math.Max(MinimumLottieViewport, lottie.Width);
         Height = Math.Max(MinimumLottieViewport, lottie.Height);
     }
-    public string Status => Volatile.Read(ref status);
-    public ScreenFrame? GetFrame(long _) => Volatile.Read(ref frame);
+    public string Status => output.Status;
+    public ScreenFrame? GetFrame(long _) => output.Latest;
 
-    public void SetFrame(ScreenFrame? value) => Volatile.Write(ref frame, value);
-    public void SetStatus(string value) => Volatile.Write(ref status, value);
+    public void SetFrame(ScreenFrame? value) => output.Latest = value;
+    public void SetStatus(string value) => output.Status = value;
 
-    public static bool IsAllowed(Uri address, Uri source) =>
-        address.UserInfo.Length == 0 &&
-        (source.IsLoopback
-            ? address.IsLoopback && address.Scheme is "http" or "https" &&
-              address.Scheme == source.Scheme && address.Host == source.Host && address.Port == source.Port
-            : address.Scheme == "https" && !address.IsLoopback);
+    internal WebViewOutput BeginView()
+    {
+        // The first view adopts any caller-provided frame and status. Reopening
+        // isolates the layer from late events and disposal of the previous view.
+        var initial = output;
+        if (Interlocked.Exchange(ref hasView, 1) == 0) return initial;
+        return output = new("Waiting to Load");
+    }
+
+    /// <summary>Allows credential-free HTTPS between remote sites or HTTP(S) within one loopback origin.</summary>
+    public static bool IsAllowed(Uri address, Uri source) => WebViewNavigationPolicy.IsAllowed(address, source);
 }
 
 public static class WebView2BrowserSources
@@ -72,7 +76,6 @@ public static class WebView2BrowserSources
     const int LottieLoadTimeoutMs = 15000;
     [ThreadStatic] static Task<CoreWebView2Environment>? environment;
     [ThreadStatic] static string? environmentFolder;
-    static readonly SemaphoreSlim slots = new(WebView2BrowserLayer.MaxSources);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     static extern nint CreateWindowExW(uint exStyle, string className, string windowName,
@@ -89,7 +92,6 @@ public static class WebView2BrowserSources
         if (!OperatingSystem.IsWindows() || Thread.CurrentThread.GetApartmentState() != ApartmentState.STA ||
             SynchronizationContext.Current is null || SynchronizationContext.Current.GetType() == typeof(SynchronizationContext))
             throw new InvalidOperationException("WebView2 capture must open on an STA UI thread with its running synchronization context.");
-        var view = new View(layer);
         string folder = capture.UserDataFolder ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "HaishinKit", "VisualSources", "WebView2");
         if (environment == null || environment.IsFaulted || environmentFolder != folder)
@@ -97,35 +99,37 @@ public static class WebView2BrowserSources
             environment = CoreWebView2Environment.CreateAsync(userDataFolder: folder);
             environmentFolder = folder;
         }
+        var view = new View(layer);
         view.Completion = view.RunAsync(environment, capture);
         return view;
     }
 
     public sealed class View(WebView2BrowserLayer layer) : IScreenRenderer
     {
-        public ScreenFrame? Latest => layer.GetFrame(0);
-        public string Status => layer.Status;
-        readonly CancellationTokenSource stop = new();
+        readonly WebViewLifetime<View> lifetime = new(layer.BeginView());
+        public ScreenFrame? Latest => disposed ? null : lifetime.Latest;
+        public string Status => disposed ? "Inactive" : lifetime.Status;
         public Task Completion { get; internal set; } = Task.CompletedTask;
         private CoreWebView2Controller? controller;
         private nint host;
         private bool ready;
-        int disposeRequested;
-        private bool disposed => Volatile.Read(ref disposeRequested) != 0;
+        private bool disposed => lifetime.IsStopping;
         readonly int ownerThread = Environment.CurrentManagedThreadId;
         private int navigationVersion;
         private ulong navigationId;
         private long navigationCompletedAt;
+        private (string Data, ScreenFrame Frame)? previousScreenshot;
 
-        internal async Task RunAsync(Task<CoreWebView2Environment> initialization, WebViewCaptureOptions capture)
+        internal Task RunAsync(Task<CoreWebView2Environment> initialization, WebViewCaptureOptions capture)
+            => lifetime.RunAsync(token => RunControllerAsync(initialization, capture, token));
+
+        private async Task RunControllerAsync(Task<CoreWebView2Environment> initialization,
+            WebViewCaptureOptions capture, CancellationToken cancellation)
         {
-            bool leased = false;
             try
             {
-                await slots.WaitAsync(stop.Token); leased = true;
-                if (disposed) return;
-                layer.SetStatus("Starting WebView2…");
-                var runtime = await initialization.WaitAsync(stop.Token);
+                lifetime.PublishStatus("Starting WebView2…");
+                var runtime = await initialization.WaitAsync(cancellation);
                 if (disposed)
                     return;
                 // Keep controller lifetime and thread affinity on the Avalonia STA.
@@ -169,26 +173,19 @@ public static class WebView2BrowserSources
                     // Poll navigation independently so a long interval does not delay the first frame.
                     int delay = layer.Lottie != null ? WebView2BrowserLayer.LottieCaptureIntervalMs
                         : started ? Math.Max(1, capture.CaptureIntervalMs - (int)(Environment.TickCount64 - start)) : 16;
-                    await Task.Delay(delay, stop.Token);
+                    await Task.Delay(delay, cancellation);
                 }
             }
             catch (WebView2RuntimeNotFoundException)
             {
-                if (!disposed)
-                    layer.SetStatus("WebView2 Runtime was not found.");
-                CloseController();
+                lifetime.Publish(null, "WebView2 Runtime was not found.");
             }
             catch (Exception error) when (error is not OutOfMemoryException)
             {
-                if (!disposed)
-                {
-                    layer.SetFrame(null);
-                    layer.SetStatus(layer.Lottie is null ? "Could not capture browser video. Reload to try again."
-                        : "Could not play the Lottie animation. Reload to try again.");
-                    CloseController();
-                }
+                lifetime.Publish(null, layer.Lottie is null ? "Could not capture browser video. Reload to try again."
+                    : "Could not play the Lottie animation. Reload to try again.");
             }
-            finally { try { CloseController(); } finally { if (leased) slots.Release(); } }
+            finally { previousScreenshot = null; CloseController(); }
         }
 
         private void Configure(CoreWebView2 web)
@@ -216,17 +213,17 @@ public static class WebView2BrowserSources
             web.ProcessFailed += (_, _) =>
             {
                 ready = false;
-                layer.SetFrame(null);
-                layer.SetStatus("The browser stopped. Reload to try again.");
+                previousScreenshot = null;
+                lifetime.Publish(null, "The browser stopped. Reload to try again.");
             };
             web.NavigationStarting += (_, e) =>
             {
                 ready = false;
+                previousScreenshot = null;
                 navigationVersion++;
                 navigationId = e.NavigationId;
-                layer.SetFrame(null);
                 e.Cancel = !Allows(e.Uri);
-                layer.SetStatus(e.Cancel ? "The page navigated to an unauthorized URL." : "Loading…");
+                lifetime.Publish(null, e.Cancel ? "The page navigated to an unauthorized URL." : "Loading…");
             };
             web.FrameNavigationStarting += (_, e) => e.Cancel = !Allows(e.Uri);
             web.NavigationCompleted += (_, e) =>
@@ -236,7 +233,7 @@ public static class WebView2BrowserSources
                 ready = e.IsSuccess;
                 navigationCompletedAt = Environment.TickCount64;
                 if (!ready)
-                    layer.SetStatus(layer.Lottie is null ? "Could not load the page. Check the URL and reload."
+                    lifetime.Publish(null, layer.Lottie is null ? "Could not load the page. Check the URL and reload."
                         : "Could not load the Lottie player.");
             };
             web.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
@@ -293,24 +290,28 @@ public static class WebView2BrowserSources
                 return;
             if (screenshot.Length > 6 * 1024 * 1024)
                 throw new IOException("Browser frame exceeds the capture limit.");
+            // SetFrame and SetStatus can change the output between captures. Republish even on a hit.
+            var frame = previousScreenshot is { } last && last.Data == screenshot
+                ? last.Frame : DecodeScreenshot(screenshot);
+            previousScreenshot = (screenshot, frame);
+            lifetime.Publish(frame, layer.Lottie is null ? "Receiving" : "Playing");
+        }
+
+        private ScreenFrame DecodeScreenshot(string screenshot)
+        {
             using JsonDocument data = JsonDocument.Parse(screenshot);
             using var stream = new MemoryStream(data.RootElement.GetProperty("data").GetBytesFromBase64());
             using var bitmap = SkiaSharp.SKBitmap.Decode(stream, new SkiaSharp.SKImageInfo(layer.Width, layer.Height,
                 SkiaSharp.SKColorType.Bgra8888, SkiaSharp.SKAlphaType.Unpremul));
             if (bitmap == null || bitmap.Width != layer.Width || bitmap.Height != layer.Height)
                 throw new IOException("Unexpected browser viewport size.");
-            layer.SetFrame(ScreenFrame.FromBgra32(bitmap.Bytes, bitmap.Width, bitmap.Height, bitmap.RowBytes));
-            layer.SetStatus(layer.Lottie is null ? "Receiving" : "Playing");
+            return ScreenFrame.FromBgra32(bitmap.GetPixelSpan(), bitmap.Width, bitmap.Height, bitmap.RowBytes);
         }
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref disposeRequested, 1) != 0) return;
-            stop.Cancel();
-            _ = Completion.ContinueWith(_ => stop.Dispose(), TaskScheduler.Default);
-            layer.SetFrame(null);
-            layer.SetStatus("Inactive");
-            // Native cleanup stays in RunAsync's owner-context finally. Dispose may
+            lifetime.RequestStop(Completion);
+            // Native cleanup stays in RunControllerAsync's owner-context finally. Dispose may
             // be called from a mixer/background thread; DisposeAsync waits for it.
         }
 

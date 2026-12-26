@@ -12,6 +12,7 @@ public sealed class MediaSendQueue : IDisposable
 {
     enum State { Sending, Stopped, Overflow, Draining }
     volatile State state;
+    volatile GpuVideoDiagnostic? lastGpuReadback;
     internal bool ReportAudioTime { get; init; }
     internal bool AllowCleanTransportStop { get; init; }
     readonly record struct Packet(TimeSpan Time, int Length, byte[]? Video = null, short[]? Audio = null, VideoLayer[]? Hlg = null, GpuVideoFrame? Gpu = null, byte TrackId = 0, int TrackWidth = 0, int TrackHeight = 0);
@@ -23,6 +24,12 @@ public sealed class MediaSendQueue : IDisposable
     readonly Stack<short[]> blocks = new();
     readonly Stack<VideoLayer[]> scenes = new();
     readonly int width, height, frameBytes, capacity;
+
+    /// <summary>Why the worker last requested packed input for a VideoGpu packet or native VideoHlg scene.
+    /// Null initially and after a GPU frame was accepted or skipped. Safe to read from another thread.</summary>
+    /// <remarks>Reports the first handoff decision for the packet before any fallback copy or recomposition.
+    /// Packed inputs, scenes with no GPU submission, dropped packets and errors before a decision leave it unchanged.</remarks>
+    public GpuVideoDiagnostic? LastGpuReadbackDiagnostic => lastGpuReadback;
 
     /// <summary>Creates a queue with a fixed source format and bounded packet count.</summary>
     /// <remarks>Storage is reused across producer and sender threads. Larger bursts and inputs
@@ -38,8 +45,8 @@ public sealed class MediaSendQueue : IDisposable
         for (int i = 0; i < Math.Min(capacity, WarmFrames); i++) scenes.Push(new VideoLayer[16]);
     }
 
-    // Warm the normal SDR path on the sender, not on the mixer. Avoid reserving an entire
-    // backlog of 4K frames, or unused video storage for audio-only recording and HLG scenes.
+    // Warm on the sender after returning the first packed frame to the pool.
+    // Native submissions and worker-side readbacks never borrow producer buffers.
     void PrepareVideo()
     {
         // Cap the SDR reservation per output even when a larger queue is requested.
@@ -96,9 +103,18 @@ public sealed class MediaSendQueue : IDisposable
         if (frame.Width != width || frame.Height != height ||
             frame.Format is not (VideoLayerFormat.Nv12Bt601 or VideoLayerFormat.P010HlgBt2020))
             throw new ArgumentException("GPU frame does not match the queue format.", nameof(frame));
-        if (state != State.Sending) return;
+        if (state != State.Sending)
+        {
+            Interlocked.Increment(ref GpuVideoCounters.QueueDrops);
+            return;
+        }
         var owned = frame.Retain();
-        if (!Enqueue(new(time, frame.ByteCount, Gpu: owned))) owned.Dispose();
+        try
+        {
+            if (Enqueue(new(time, frame.ByteCount, Gpu: owned))) owned = null;
+            else Interlocked.Increment(ref GpuVideoCounters.QueueDrops);
+        }
+        finally { owned?.Dispose(); }
     }
 
     // Raw receiver frames and scene overlays are immutable, unlike the SDR canvas.
@@ -153,7 +169,11 @@ public sealed class MediaSendQueue : IDisposable
         {
             Packet pending;
             lock (gate) if (!packets.TryDequeue(out pending)) return;
-            pending.Gpu?.Dispose();
+            if (pending.Gpu != null)
+            {
+                Interlocked.Increment(ref GpuVideoCounters.QueueDrops);
+                pending.Gpu.Dispose();
+            }
         }
     }
 
@@ -206,29 +226,32 @@ public sealed class MediaSendQueue : IDisposable
         VideoLayer[] layers = new VideoLayer[1];
         TimeSpan? origin = null;
         bool firstVideo = true;
-        if (!ReportAudioTime && !transformVideo) PrepareVideo();
-        timeout.CancelAfter(limit);
-        // A single cancellation registration wakes the synchronous worker even on an empty queue.
-        using var registration = timeout.Token.UnsafeRegister(static value =>
-        {
-            lock (value!) Monitor.PulseAll(value);
-        }, gate);
         byte[]? readback = null;
         try
         {
+            timeout.CancelAfter(limit);
+            // A single cancellation registration wakes the synchronous worker even on an empty queue.
+            using var registration = timeout.Token.UnsafeRegister(static value =>
+            {
+                lock (value!) Monitor.PulseAll(value);
+            }, gate);
             SendPackets();
         }
-        catch { Stop(); throw; }
+        // A clean transport close can also leave packets pending. The current packet
+        // has already been released by SendPackets, and Stop owns only queued packets.
+        finally { Stop(); }
 
         void SendPackets()
         {
             var stereo = format.Channels == 2 ? format : new MixerAudioFormat(format.SampleRate, 2);
+            bool warmVideo = !ReportAudioTime && !transformVideo;
             while (Take(timeout, out var packet))
             {
                 try
                 {
                     if (transportCompletion.IsCompleted)
                     {
+                        if (packet.Gpu != null) Interlocked.Increment(ref GpuVideoCounters.QueueDrops);
                         if (AllowCleanTransportStop && transportCompletion.IsCompletedSuccessfully) return;
                         throw new IOException("Transport closed");
                     }
@@ -244,23 +267,25 @@ public sealed class MediaSendQueue : IDisposable
                     if (packet.Gpu is { } gpu)
                     {
                         bool hdr = gpu.Format == VideoLayerFormat.P010HlgBt2020;
-                        bool match = videoWidth == w && videoHeight == h && transform == null && (hlg != null) == hdr;
-                        if (hdr && !match) throw new InvalidOperationException("P010 requires an equal-size HLG destination.");
-                        if (match && sink is IGpuVideoOutput direct && direct.SubmitGpuVideo(time, gpu) != GpuVideoSubmission.Readback)
+                        bool resize = videoWidth != w || videoHeight != h;
+                        bool convert = transform != null || (hlg != null) != hdr;
+                        if (hdr && (resize || convert)) throw new InvalidOperationException("P010 requires an equal-size HLG destination.");
+                        var reason = resize ? GpuVideoReadback.SizeMismatch :
+                            convert ? GpuVideoReadback.TransformRequired :
+                            sink is IGpuVideoOutput direct ? GpuVideoReadback.Submit(direct, time, gpu) : GpuVideoReadback.PackedInput;
+                        lastGpuReadback = reason;
+                        if (reason != null)
                         {
-                            setSeconds((int)time.TotalSeconds);
-                            if (state == State.Sending) timeout.CancelAfter(limit);
-                            continue;
+                            if (readback == null || readback.Length < gpu.ByteCount) readback = new byte[gpu.ByteCount];
+                            if (!gpu.TryCopyTo(readback)) throw new NotSupportedException("GPU frame readback failed.");
+                            if (hdr) sink.OnVideo(time, readback.AsSpan(0, gpu.ByteCount), w, h);
+                            else SendPixels(readback, gpu.ByteCount, time);
                         }
-                        if (readback == null || readback.Length < gpu.ByteCount) readback = new byte[gpu.ByteCount];
-                        if (!gpu.TryCopyTo(readback)) throw new NotSupportedException("GPU frame readback failed.");
-                        if (hdr) sink.OnVideo(time, readback.AsSpan(0, gpu.ByteCount), w, h);
-                        else SendPixels(readback, gpu.ByteCount, time);
                         setSeconds((int)time.TotalSeconds);
                     }
                     else if (packet.Hlg is { } scene)
                     {
-                        SendLayers(scene.AsSpan(0, packet.Length), time);
+                        SendLayers(scene.AsSpan(0, packet.Length), time, reportGpu: true);
                         setSeconds((int)time.TotalSeconds);
                     }
                     else if (packet.Video is { } video)
@@ -282,6 +307,11 @@ public sealed class MediaSendQueue : IDisposable
                     if (state == State.Sending) timeout.CancelAfter(limit);
                 }
                 finally { Release(packet); }
+                if (warmVideo && packet.Video != null && packet.TrackWidth == 0)
+                {
+                    warmVideo = false;
+                    PrepareVideo();
+                }
             }
         }
 
@@ -297,7 +327,8 @@ public sealed class MediaSendQueue : IDisposable
             if (transformVideo)
             {
                 layers[0] = new(video.AsMemory(0, length), w, h, x & ~1, y & ~1, fitWidth, fitHeight);
-                SendLayers(layers, time);
+                // A later native HLG submission cannot undo an earlier source readback.
+                SendLayers(layers, time, reportGpu: false);
                 layers[0] = default;
             }
             else if (resized == null) Forward(video.AsSpan(0, length), w, h);
@@ -310,7 +341,7 @@ public sealed class MediaSendQueue : IDisposable
             }
         }
 
-        void SendLayers(ReadOnlySpan<VideoLayer> scene, TimeSpan time)
+        void SendLayers(ReadOnlySpan<VideoLayer> scene, TimeSpan time, bool reportGpu)
         {
             if (hlg != null)
             {
@@ -321,7 +352,9 @@ public sealed class MediaSendQueue : IDisposable
                     using var input = hlg.RetainInput(scene, out bool composed);
                     if (input != null)
                     {
-                        if (direct.SubmitGpuVideo(time, input) != GpuVideoSubmission.Readback) return;
+                        var reason = GpuVideoReadback.Submit(direct, time, input);
+                        if (reportGpu) lastGpuReadback = reason;
+                        if (reason == null) return;
                         if (composed) hlg.DeferNativeComposition();
                     }
                 }

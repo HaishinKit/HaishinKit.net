@@ -5,7 +5,7 @@ using Microsoft.Win32.SafeHandles;
 namespace HaishinKit.Codecs.FdkAac;
 
 // FDK-AAC 2.x uses 16-bit signed PCM by default. One TT_MP4_RAW input is a complete access unit.
-internal sealed unsafe class FdkAacDecoder : IAudioDecoder
+internal sealed unsafe class FdkAacDecoder : IAudioDecoder, IBorrowedAacDecoder
 {
 #if WINDOWS
     internal const string Library = "libfdk-aac-2.dll";
@@ -16,6 +16,7 @@ internal sealed unsafe class FdkAacDecoder : IAudioDecoder
 
     private readonly byte[] configuration;
     private readonly int channels;
+    private short[]? scratch;
     private DecoderHandle handle;
     public int SampleRate { get; }
     public int PlaybackChannels => 2;
@@ -40,6 +41,7 @@ internal sealed unsafe class FdkAacDecoder : IAudioDecoder
     internal FdkAacDecoder(ReadOnlySpan<byte> asc)
     {
         (SampleRate, channels) = AacLc.Parse(asc);
+        if (channels == 1) scratch = new short[1024];
         configuration = asc[..2].ToArray();
         handle = Create();
     }
@@ -73,9 +75,21 @@ internal sealed unsafe class FdkAacDecoder : IAudioDecoder
 
     public short[]? Decode(ReadOnlySpan<byte> packet, out ReadOnlySpan<short> codedPcm, out int codedChannels)
     {
-        ObjectDisposedException.ThrowIf(handle.IsClosed, this);
-        codedPcm = default;
+        var pcm = DecodePcm(packet, borrow: false);
+        codedPcm = pcm;
         codedChannels = channels;
+        return pcm is null ? null : AacLc.Playback(pcm, channels);
+    }
+
+    public ReadOnlySpan<short> DecodeBorrowed(ReadOnlySpan<byte> packet, out int codedChannels)
+    {
+        codedChannels = channels;
+        return DecodePcm(packet, borrow: true);
+    }
+
+    private short[]? DecodePcm(ReadOnlySpan<byte> packet, bool borrow)
+    {
+        ObjectDisposedException.ThrowIf(handle.IsClosed, this);
         if (packet.IsEmpty) return null;
 
         fixed (byte* source = packet)
@@ -89,7 +103,7 @@ internal sealed unsafe class FdkAacDecoder : IAudioDecoder
             }
         }
 
-        short[] pcm = new short[1024 * channels];
+        short[] pcm = AacLc.DecodeBuffer(channels, borrow, ref scratch);
         fixed (short* samples = pcm)
         {
             if (aacDecoder_DecodeFrame(handle, samples, pcm.Length, 0) != 0)
@@ -100,8 +114,7 @@ internal sealed unsafe class FdkAacDecoder : IAudioDecoder
             throw new InvalidDataException("Decoded AAC does not match the configured PCM format.");
         GC.KeepAlive(handle);
 
-        codedPcm = pcm;
-        return AacLc.Playback(pcm, channels);
+        return pcm;
     }
 
     public void Reset()

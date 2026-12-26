@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using HaishinKit.Mixer.Video;
 using Silk.NET.Vulkan;
 
@@ -27,10 +28,11 @@ public sealed class VulkanDxgiVideoCompositor(DxgiVideoDevice device) : IDisposa
 
     public void Dispose() => compositor.Dispose();
 
-    private sealed unsafe class DxgiTarget(DxgiVideoDevice dxgi) : IVulkanTarget
+    private sealed unsafe class DxgiTarget(DxgiVideoDevice dxgi) : IVulkanSurfaceTarget
     {
         private VulkanDxgiSurface? surface;
-        private int targetWidth, targetHeight;
+        public bool HasSurface => surface != null;
+        public ExceptionDispatchInfo? CleanupFailure { get; private set; }
 
         public bool Matches(Vk vk, PhysicalDevice candidate) =>
             VulkanVideoCompositor.MatchesAdapter(vk, candidate, dxgi.AdapterLuid);
@@ -51,13 +53,24 @@ public sealed class VulkanDxgiVideoCompositor(DxgiVideoDevice device) : IDisposa
 
         public void Prepare(Vk vk, Device device, int width, int height)
         {
-            if (surface is not null && width == targetWidth && height == targetHeight)
+            if (surface?.Matches(width, height) == true)
                 return;
             var replacement = new VulkanDxgiSurface(vk, device, dxgi, width, height);
-            surface?.Dispose();
-            surface = replacement;
-            targetWidth = width;
-            targetHeight = height;
+            try { replacement.Initialize(); }
+            catch
+            {
+                Release(replacement, rollback: true);
+                throw;
+            }
+            // The target must own the replacement even if retiring its predecessor fails.
+            Release(Interlocked.Exchange(ref surface, replacement));
+        }
+
+        private void Release(VulkanDxgiSurface? previous, bool rollback = false)
+        {
+            if (OptionalVulkan.Dispose(previous) is not { } error) return;
+            CleanupFailure = ExceptionDispatchInfo.Capture(error);
+            if (!rollback) CleanupFailure.Throw();
         }
 
         public void RecordCopy(CommandBuffer command, uint family, Silk.NET.Vulkan.Buffer composed) =>
@@ -67,6 +80,8 @@ public sealed class VulkanDxgiVideoCompositor(DxgiVideoDevice device) : IDisposa
 
         public IDisposable AcquireFrame() => surface!.UnpackForEncoder(dxgi);
 
-        public void Dispose() => surface?.Dispose();
+        public void ReleaseSharedHandles() => Interlocked.Exchange(ref surface, null)?.ReleaseSharedHandles();
+
+        public void Dispose() => Interlocked.Exchange(ref surface, null)?.Dispose();
     }
 }

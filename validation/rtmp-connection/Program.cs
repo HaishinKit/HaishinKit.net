@@ -7,6 +7,7 @@ using HaishinKit.Mixer;
 using HaishinKit.Streaming.Rtmp;
 using HaishinKit.Streaming;
 
+PlaybackChunkCheck.Run();
 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
 var token = timeout.Token;
 using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -82,6 +83,7 @@ await publication.SendAudioAsync(new(new byte[] { 4 }, TimeSpan.FromMilliseconds
 await publication.DisposeAsync();
 await server;
 await VerifyConnectionRejectionAsync(listener, application, token);
+await VerifyPlaybackStatusAsync(listener, application, token);
 await VerifyReusableStreamAsync(listener, application, format, token);
 await VerifyEnhancedAsync(listener, application, token);
 await VerifyEnhancedHeadersAsync(listener, application, format, key, token);
@@ -176,6 +178,68 @@ static async Task VerifyConnectionRejectionAsync(TcpListener listener, Uri appli
             rejection.Info["detail"] is not 12d)
             throw new InvalidDataException("Missing RTMP connection rejection details.");
     }
+}
+
+static async Task VerifyPlaybackStatusAsync(TcpListener listener, Uri application, CancellationToken token)
+{
+    // Keep the socket open so a missed status cannot pass as a transport failure.
+    foreach (var (started, id, method, argument, failed) in new (bool, uint, string, object?, bool)[]
+    {
+        (false, 3, "onStatus", new Dictionary<string, object?> { ["level"] = "error", ["code"] = "Relay.AccessDenied" }, true),
+        (true, 3, "onStatus", new Dictionary<string, object?> { ["level"] = "error" }, true),
+        (true, 3, "onStatus", new Dictionary<string, object?> { ["level"] = "error", ["code"] = "NetStream.Play.Stop" }, true),
+        (true, 0, "_error", null, true),
+        (true, 3, "onStatus", new Dictionary<string, object?> { ["code"] = "NetStream.Publish.BadName" }, true),
+        (true, 3, "onStatus", new Dictionary<string, object?> { ["code"] = "NetStream.Play.Complete" }, false),
+        (true, 3, "onStatus", new Dictionary<string, object?> { ["code"] = "NetStream.Unpublish.Success" }, false),
+        (true, 0, "deleteStream", 3d, false)
+    })
+    {
+        await using var input = StreamSessionFactory.CreatePlaybackSession($"{application}/status");
+        var opening = input.ConnectAsync(token);
+        using var peer = await listener.AcceptTcpClientAsync(token);
+        var chunks = await AcceptApplicationAsync(peer.GetStream(), token);
+        await ReadStreamRequestAsync(chunks, 3, "play", "status", token);
+        if (started)
+        {
+            var unrelated = new Dictionary<string, object?> { ["code"] = "NetStream.Play.Failed" };
+            await Reply(chunks, 2, token, "onStatus", 0d, null, unrelated);
+            await Reply(chunks, 0, token, "deleteStream", 0d, null, 2d);
+            await Reply(chunks, 3, token, "onPeer", 0d, null, unrelated);
+            await Reply(chunks, 3, token, "onStatus", 0d, null,
+                new Dictionary<string, object?> { ["level"] = "warning", ["code"] = "Relay.Buffering" });
+            await Reply(chunks, 3, token, "onStatus", 0d, null,
+                new Dictionary<string, object?> { ["code"] = "NetStream.Play.Start" });
+            await opening.WaitAsync(token);
+        }
+        await Reply(chunks, id, token, method, 0d, null, argument);
+        if (!started)
+            await ExpectFailureAsync<IOException>(() => opening.WaitAsync(TimeSpan.FromSeconds(3), token), token);
+        await foreach (var entry in input.WatchLifecycleAsync(token))
+        {
+            if (entry.Kind != StreamSessionEventKind.SessionClosed) continue;
+            var expected = failed ? StreamPlaybackState.Failed : StreamPlaybackState.Ended;
+            if (input.PlaybackState != expected || (failed ? entry.Error is not IOException : entry.Error != null))
+                throw new InvalidDataException($"Expected {expected} for {method} on stream {id}, got {input.PlaybackState}.", entry.Error);
+            break;
+        }
+    }
+
+    await using var receiver = StreamSessionFactory.CreateRtmpListenerSession(0);
+    await receiver.ConnectAsync(token);
+    foreach (byte[] placeholder in new byte[][] { [0xaf, 0], [0xaf] })
+    {
+        using var publisher = new RtmpPublisher($"rtmp://127.0.0.1:{receiver.LocalEndpoint!.Port}/live/status");
+        await publisher.ConnectAsync(token);
+        await publisher.SendMediaAsync(8, 0, placeholder, token);
+        while (receiver.GetStatistics()?.Total.AudioUnits != 1) await Task.Delay(10, token);
+        if (receiver.PlaybackState != StreamPlaybackState.Connected || receiver.GetStatistics()?.Total.AudioBytes != placeholder.Length)
+            throw new InvalidDataException("A listener retained bytes from a previous publisher.");
+        await publisher.CloseStreamAsync(token);
+        while (receiver.PlaybackState != StreamPlaybackState.Listening) await Task.Delay(10, token);
+    }
+    Console.WriteLine("PASS: dedicated playback failures and stops, command isolation and local publisher close.");
+    await PreviewDisconnect.CheckAsync(token);
 }
 
 static async Task VerifyReusableStreamAsync(TcpListener listener, Uri application, StreamPublishFormat format,
@@ -279,6 +343,21 @@ static async Task VerifyReusableStreamAsync(TcpListener listener, Uri applicatio
     await ExpectDeleteAsync(7);
     if (stream.State != RtmpStreamState.Idle || !streamCodes.Contains("NetStream.Play.Stop"))
         throw new InvalidDataException("A remote stop did not release the stream.");
+
+    var conflicting = stream.PlayAsync("conflicting", token);
+    await ReadStreamRequestAsync(chunks, 8, "play", "conflicting", token);
+    await Reply(chunks, 8, token, "onStatus", 0d, null,
+        new Dictionary<string, object?> { ["code"] = "NetStream.Play.Start", ["level"] = "error" });
+    await ExpectFailureAsync<IOException>(() => conflicting, token);
+    await ExpectDeleteAsync(8);
+    var interruptedPlayback = stream.PlayAsync("interruptedPlayback", token);
+    await AcceptAsync(9, "play", "interruptedPlayback", "NetStream.Play.Start");
+    await interruptedPlayback;
+    await Reply(chunks, 9, token, "onStatus", 0d, null, new Dictionary<string, object?> { ["level"] = "error" });
+    await ExpectFailureAsync<IOException>(() => stream.Completion, token);
+    await ExpectDeleteAsync(9);
+    if (streamCodes.ToArray() is not [.., "NetStream.Play.Start", "NetStream.Play.Start", "NetStream.Failed"])
+        throw new InvalidDataException("Missing or out-of-order playback statuses.");
     await stream.DisposeAsync();
     await ExpectFailureAsync<ObjectDisposedException>(() => stream.PlayAsync("disposed", token), token);
     if (stream.State != RtmpStreamState.Disposed || !publication.IsCompletedSuccessfully ||
@@ -301,15 +380,20 @@ static async Task VerifyReusableStreamAsync(TcpListener listener, Uri applicatio
 
 static async Task AcceptStreamAsync(RtmpChunks chunks, uint id, string action, string name, string? code, CancellationToken token)
 {
+    await ReadStreamRequestAsync(chunks, id, action, name, token);
+    await Reply(chunks, id, token, "onStatus", 0d, null, code is null
+        ? new Dictionary<string, object?> { ["level"] = "error", ["description"] = "denied" }
+        : new Dictionary<string, object?> { ["code"] = code });
+}
+
+static async Task ReadStreamRequestAsync(RtmpChunks chunks, uint id, string action, string name, CancellationToken token)
+{
     double transaction = await ReadTransactionAsync(chunks, "createStream", token);
     await Reply(chunks, 0, token, "_result", transaction, null, (double)id);
     var (message, fields) = await Read(chunks, token);
     if (message.StreamId != id || fields is not [string operation, _, null, string key, ..] ||
         operation != action || key != name)
         throw new InvalidDataException($"Expected {action} of {name} on stream {id}.");
-    await Reply(chunks, id, token, "onStatus", 0d, null, code is null
-        ? new Dictionary<string, object?> { ["level"] = "error", ["description"] = "denied" }
-        : new Dictionary<string, object?> { ["code"] = code });
 }
 
 static async Task<double> ReadTransactionAsync(RtmpChunks chunks, string name, CancellationToken token)
@@ -389,17 +473,24 @@ static async Task VerifyIncomingDataAsync(RtmpConnection connection, RtmpStream 
     };
     stream.CommandReceived += (_, e) => client.TrySetResult(e);
     connection.CommandReceived += (_, e) => remote.TrySetResult(e);
+    stream.TimestampReceived += (_, e) => callbacks.Enqueue($"timestamp {e.TimestampNanoseconds}");
     await chunks.WriteAsync(5, 18, id, 0, RtmpAmf0.Encode("@setDataFrame", "onMetaData",
         new Dictionary<string, object?> { ["width"] = 160d }), token);
     byte[] tag = RtmpAmf0.Encode("onCuePoint", "intro");
-    byte[] aggregate = [18, 0, 0, (byte)tag.Length, 0, 0, 4, 0, 0, 0, 0, .. tag, 0, 0, 0, (byte)(11 + tag.Length)];
+    // Both video tags count as traffic. Only track 0 emits a timestamp, relative
+    // to the cue point. SequenceEnd requires no native decoder.
+    byte[] aggregate = [
+        18, 0, 0, (byte)tag.Length, 0, 0, 4, 0, 0, 0, 0, .. tag, 0, 0, 0, (byte)(11 + tag.Length),
+        9, 0, 0, 12, 0, 0, 5, 0, 0, 0, 0, 0x97, 2, 0, 0, 3, 6, 2, .. "xxxx"u8, 7, 0, 0, 0, 23,
+        9, 0, 0, 12, 0, 0, 9, 0, 0, 0, 0, 0x97, 2, 0, 0, 5, 6, 2, .. "av01"u8, 0, 0, 0, 0, 23];
     await chunks.WriteAsync(5, 22, id, 123, aggregate, token);
     await chunks.WriteAsync(5, 18, id, 124, RtmpAmf0.Encode("onTextData", "after"), token);
     await Reply(chunks, 0, token, "onPeer", 0d, null, "server");
     await Reply(chunks, id, token, "onPeer", 0d, null, "stream");
     await followup.Task.WaitAsync(token);
-    if (callbacks.ToArray() is not ["onMetaData", "onCuePoint", "onTextData"])
-        throw new InvalidDataException("Standalone and aggregate data callbacks were reordered.");
+    if (callbacks.ToArray() is not ["onMetaData", "onCuePoint", "timestamp 128000005", "onTextData"] ||
+        stream.GetStatistics().Total is not { VideoUnits: 2, VideoBytes: 24 })
+        throw new InvalidDataException("Incorrect aggregate callback order, timestamp or media counters.");
     if (await metadata.Task.WaitAsync(token) is not { Name: "onMetaData", Arguments: [Dictionary<string, object?> map] } ||
         map["width"] is not 160d || await cue.Task.WaitAsync(token) is not { Arguments: ["intro"], Timestamp.TotalMilliseconds: 123 } ||
         await client.Task.WaitAsync(token) is not { Name: "onPeer", Arguments: ["stream"] } ||
@@ -646,7 +737,10 @@ static async Task VerifyAggregateAsync(TcpListener listener, Uri application, bo
         waitForRtmpPlayStart: waitForPlayStart, rtmpHlgPlayback: hlg,
         videoCodecs: hlg ? new VideoCodecRegistry { HlgDecoder = new HlgProbe() } : null);
     Task opening = input.ConnectAsync(token);
-    using var peer = await listener.AcceptTcpClientAsync(token);
+    // Surface startup failures instead of waiting for a peer that will never connect.
+    var accepting = listener.AcceptTcpClientAsync(token).AsTask();
+    await Task.WhenAny(opening, accepting).Unwrap();
+    using var peer = await accepting;
     var chunks = await AcceptApplicationAsync(peer.GetStream(), token, expectHlg: hlg);
     if ((await Read(chunks, token)).Command is not ["createStream", double transaction, ..])
         throw new InvalidDataException("Expected createStream.");
@@ -659,11 +753,17 @@ static async Task VerifyAggregateAsync(TcpListener listener, Uri application, bo
     }
     else
         await opening.WaitAsync(TimeSpan.FromSeconds(3), token);
-    // No Play.Start. An aggregate with an AAC placeholder needs no native codec.
+    // No Play.Start. A shorter second aggregate must not include a stale sub-tag.
+    await chunks.SetSendSizeAsync(16, token);
     byte[] aggregate = [8, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0xaf, 0, 0, 0, 0, 13];
-    await chunks.WriteAsync(4, 22, 1, 0, aggregate, token);
+    await chunks.WriteAsync(4, 22, 1, 0, (byte[])[.. aggregate, .. aggregate], token);
     await opening.WaitAsync(TimeSpan.FromSeconds(4), token);
-    while (input.GetStatistics()?.Total.AudioUnits != 1) await Task.Delay(10, token);
+    await chunks.WriteAsync(4, 22, 1, 1, aggregate, token);
+    await chunks.WriteAsync(2, 4, 0, 0, new byte[] { 0, 6, 1, 2, 3, 4 }, token);
+    var pong = await chunks.ReadAsync(token);
+    if (pong.Type != 4 || pong.Payload is not [0, 7, 1, 2, 3, 4] ||
+        input.GetStatistics()?.Total is not { AudioUnits: 3, AudioBytes: 6 })
+        throw new InvalidDataException("Invalid aggregate length or interleaved ping reply.");
     await input.CloseAsync(token);
 }
 

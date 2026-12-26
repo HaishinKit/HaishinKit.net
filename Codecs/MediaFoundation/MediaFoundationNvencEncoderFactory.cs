@@ -49,10 +49,11 @@ public sealed class MediaFoundationNvencEncoderFactory : IVideoEncoderFactory
     public IVideoEncoder Create(VideoStreamCodec codec, VideoEncoderSettings settings)
     {
         if (!Supports(codec, settings)) throw new NotSupportedException("Unsupported codec or settings for this Windows NVENC factory.");
+        var selection = GpuVideoDevices.Bind();
         if (device != null && NativeHardwareVideoEncoder.TryCreateDxgi(device, settings, codec, hlg: false) is { } native)
             return native;
         // The legacy transform cannot preserve a selected adapter or reordered timestamps.
-        if (codec == VideoStreamCodec.Av1 || settings.MaxBFrames > 0 || GpuVideoDevices.SelectedId != null)
+        if (codec == VideoStreamCodec.Av1 || settings.MaxBFrames > 0 || selection != null)
             return NativeHardwareVideoEncoder.Create("nvenc", codec, settings);
         if (device != null)
         {

@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using HaishinKit.Codecs.Opus;
 using HaishinKit.Streaming;
 
@@ -21,16 +20,8 @@ public static class OpusCodec
         public IAudioEncoder Create(AudioStreamCodec codec, AudioEncoderSettings settings) =>
             new OpusEncoder(settings.Channels, settings.Bitrate);
 
-        public bool IsDecoderAvailable
-        {
-            get
-            {
-                if (!NativeLibrary.TryLoad(NativeLibraryNames.Opus, typeof(OpusCodec).Assembly, null, out nint library))
-                    return false;
-                try { return NativeLibrary.TryGetExport(library, "opus_decoder_create", out _); }
-                finally { NativeLibrary.Free(library); }
-            }
-        }
+        public bool IsDecoderAvailable => NativeBridgeProbe.Inspect(NativeLibraryNames.Opus,
+            typeof(OpusCodec).Assembly, static bridge => bridge.HasExports("opus_decoder_create"));
 
         public IAudioDecoder CreateDecoder(ReadOnlySpan<byte> configuration) => new OpusPlaybackDecoder();
     }

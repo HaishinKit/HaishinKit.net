@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using HaishinKit.Codecs.Vpx;
 using HaishinKit.Streaming;
 
@@ -14,10 +13,6 @@ public static class VpxCodec
         SoftwareVideoCodecs.Register([VideoStreamCodec.Vp8, VideoStreamCodec.Vp9], encoder, decoder, probe: CanDecode);
     }
 
-    private static bool CanDecode()
-    {
-        if (!NativeLibrary.TryLoad(NativeLibraryNames.Vpx, typeof(VpxCodec).Assembly, null, out var lib)) return false;
-        try { return NativeLibrary.TryGetExport(lib, "hkvpx_decoder_next_frame", out _); }
-        finally { NativeLibrary.Free(lib); }
-    }
+    private static bool CanDecode() => NativeBridgeProbe.Inspect(NativeLibraryNames.Vpx,
+        typeof(VpxCodec).Assembly, static bridge => bridge.HasExports("hkvpx_decoder_next_frame"));
 }

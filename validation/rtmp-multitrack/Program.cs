@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using HaishinKit.Codecs;
 using HaishinKit.Mixer;
 using HaishinKit.Mixer.Audio;
@@ -8,6 +9,13 @@ using HaishinKit.Mixer.Video;
 using HaishinKit.Streaming;
 using HaishinKit.Streaming.Rtmp;
 
+if (args is not ["--timed-srt"]) CheckTagRestoration();
+if (args is ["--tags-only"]) return;
+
+// Allow for the Media Foundation pipeline delay and the 300 ms playback buffer
+// before checking live output. Keep the audio and video fixtures the same length.
+const int FixtureFrames = 64;
+const int SamplesPerVideoFrame = 48_000 / 25;
 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
 var token = timeout.Token;
 var main = Pictures(0, 160, 96);
@@ -262,15 +270,15 @@ async Task CheckMixer()
     byte[] picture = new byte[mixer.VideoFrameBytes], destination = new byte[mixer.VideoFrameBytes];
     Array.Fill(picture, (byte)128);
     VideoLayer[] layers = [new(picture, 320, 192, 0, 0, 320, 192)];
-    short[] tone = new short[3840], mixed = new short[tone.Length];
+    short[] tone = new short[SamplesPerVideoFrame * 2], mixed = new short[tone.Length];
     AudioTrack[] tracks = [new(tone, 2)];
     bool seen = false;
-    for (int frame = 0; frame < 28; frame++)
+    for (int frame = 0; frame < FixtureFrames; frame++)
     {
         if (stream.Completion.IsCompleted) await stream.Completion;
-        for (int i = 0; i < 1920; i++)
+        for (int i = 0; i < SamplesPerVideoFrame; i++)
             for (int c = 0; c < 2; c++)
-                tone[i * 2 + c] = (short)(8000 * Math.Sin(2 * Math.PI * (c + 1) * 440 * (frame * 1920 + i) / 48000));
+                tone[i * 2 + c] = (short)(8000 * Math.Sin(2 * Math.PI * (c + 1) * 440 * (frame * SamplesPerVideoFrame + i) / 48000));
         var pts = TimeSpan.FromMilliseconds(frame * 40);
         mixer.MixVideo(layers, destination, pts);
         mixer.MixAudio(tracks, mixed, pts);
@@ -353,6 +361,41 @@ async Task Loopback(StreamPublishFormat format, byte videoId, byte audioId, bool
     Console.WriteLine($"PASS shared={shared}, multi={format.IsMultitrack}, IDs={videoId}/{audioId}, {width}px, {hz:F1} Hz.");
 }
 
+// Inspect the exact receive buffer, including when a selected payload fails synchronously.
+static void CheckTagRestoration()
+{
+    var sink = typeof(VideoCodec).Assembly.GetType("HaishinKit.Playback.DecodedMediaPlayback", true)!;
+    var playback = Activator.CreateInstance(sink, [48_000, 2, TimeProvider.System])!;
+    var type = typeof(RtmpInput).Assembly.GetType("HaishinKit.Streaming.Rtmp.RtmpMediaDecoder", true)!;
+    using var receiver = (IDisposable)Activator.CreateInstance(type, [playback, null, null, false, false])!;
+    var decode = type.GetMethod("Decode", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .CreateDelegate<Action<byte, uint, Span<byte>>>(receiver);
+
+    void RejectTag<T>(byte[] tag) where T : Exception
+    {
+        var wire = tag.ToArray();
+        try { decode(8, 0, tag); throw new IOException("Accepted an invalid RTMP audio tag."); }
+        catch (T) { }
+        if (!tag.AsSpan().SequenceEqual(wire))
+            throw new IOException("A failed decode changed the RTMP message.");
+    }
+
+    RejectTag<NotSupportedException>([0x97, 2, 0, 0, 1, 2, .. "xxxx"u8]);
+    RejectTag<NotSupportedException>([0x97, 2, 0, 0, 1, 5, 0x22, .. "Opus"u8, 7, 0, 0, 0, .. "xxxx"u8, 0, 0, 0, 0]);
+    // A skipped track still needs a complete payload.
+    RejectTag<InvalidDataException>([0x95, 0x12, .. "Opus"u8, 7, 0, 0, 1]);
+
+    // Ignore the unknown codec on track 7. SequenceEnd on track 0 needs no decoder.
+    byte[] grouped = [0x97, 2, 0, 0, 1, 5, 0x22, .. "xxxx"u8, 7, 0, 0, 0, .. "Opus"u8, 0, 0, 0, 0];
+    var original = grouped.ToArray();
+    decode(8, 0, grouped);
+    long before = GC.GetAllocatedBytesForCurrentThread();
+    for (uint i = 1; i <= 1024; ++i) decode(8, i, grouped);
+    if (GC.GetAllocatedBytesForCurrentThread() != before || !grouped.AsSpan().SequenceEqual(original))
+        throw new IOException("Grouped tag decoding allocated memory or changed the RTMP message.");
+    Console.WriteLine("PASS ModEx and grouped header restoration on success and failure, allocation-free tag dispatch.");
+}
+
 static async Task Reject<T>(Func<Task> action) where T : Exception
 {
     try { await action(); }
@@ -374,7 +417,7 @@ static (VideoStreamFormat Format, List<Packet> Packets) Pictures(byte id, int wi
     }
     byte[] nv12 = new byte[width * height * 3 / 2];
     Array.Fill(nv12, (byte)128);
-    for (int frame = 0; frame < 32; frame++)
+    for (int frame = 0; frame < FixtureFrames; frame++)
     {
         nv12.AsSpan(0, width * height / 2).Fill((byte)(32 + frame * 3));
         Collect(encoder.Encode(nv12, frame * 400_000L, 400_000));
@@ -388,7 +431,7 @@ static (AudioStreamFormat Format, List<Packet> Packets) Tone(byte id, int hz, Au
     using var encoder = AudioCodecRegistry.Shared.CreateEncoder(codec, new());
     short[] pcm = new short[encoder.SamplesPerFrame * 2];
     var packets = new List<Packet>();
-    for (int start = 0; start < 61_440; start += encoder.SamplesPerFrame)
+    for (int start = 0; start < FixtureFrames * SamplesPerVideoFrame; start += encoder.SamplesPerFrame)
     {
         for (int i = 0; i < encoder.SamplesPerFrame; i++)
             pcm[i * 2] = pcm[i * 2 + 1] = (short)(8000 * Math.Sin(2 * Math.PI * hz * (start + i) / 48_000));

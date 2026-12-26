@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../HevcHlgLoopback.cs" />
     <ProjectReference Include="../../HaishinKit.csharp.csproj" />
   </ItemGroup>
 </Project>

@@ -9,7 +9,7 @@ public sealed class PagFrameSource : IDisposable
     private readonly byte[] pixels;
     private readonly int stride;
     private int previousIndex = -1;
-    private ScreenFrame? previousFrame;
+    private BgraFrameCache? frames;
 
     public int Width { get; }
     public int Height { get; }
@@ -97,20 +97,21 @@ public sealed class PagFrameSource : IDisposable
         ObjectDisposedException.ThrowIf(decoder.IsClosed, this);
         ArgumentOutOfRangeException.ThrowIfNegative(index);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(index, FrameCount);
-        if (index == previousIndex && previousFrame != null) return previousFrame;
+        if (index == previousIndex && frames?.Latest is { } previous) return previous;
 
         const int bgra8888 = 3, unpremultiplied = 3;
         if (!native.Read(decoder, index, pixels, (nuint)stride, bgra8888, unpremultiplied))
             throw new InvalidOperationException($"libpag could not decode frame {index}.");
 
-        previousFrame = ScreenFrame.FromBgra32(pixels, Width, Height, stride);
+        frames ??= new(Width, Height, stride, ScreenFrame.FromBgra32);
+        var frame = frames.GetFrame(pixels);
         previousIndex = index;
-        return previousFrame;
+        return frame;
     }
 
     public void Dispose()
     {
         decoder.Dispose();
-        previousFrame = null;
+        frames = null;
     }
 }

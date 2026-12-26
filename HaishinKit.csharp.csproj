@@ -13,7 +13,7 @@
   </PropertyGroup>
   <ItemGroup>
     <None Include="Mixer/Graphics/Vulkan/Shaders/HaishinKit.kt.LICENSE" Pack="true" PackagePath="licenses/" />
-    <Compile Remove="**/obj/**/*.cs;**/bin/**/*.cs;validation/**/*.cs;samples/**/*.cs;exsample/**/*.cs;exsamples/**/*.cs" />
+    <Compile Remove="validation/**/*.cs;samples/**/*.cs;exsample/**/*.cs;exsamples/**/*.cs" />
   </ItemGroup>
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
     <Compile Remove="Mixer/Devices/Desktop/**/*.cs;Codecs/Linux/**/*.cs;Codecs/Portable/**/*.cs;Codecs/VideoToolbox/**/*.cs;Mixer/Devices/V4L2/**/*.cs;Mixer/Devices/PipeWire/**/*.cs;Mixer/Devices/PulseAudio/**/*.cs;Codecs/OpenH264/**/*.cs;Codecs/Aac/**/*.cs" />
@@ -37,7 +37,7 @@
     <EmbeddedResource Include="Mixer/Graphics/Vulkan/Shaders/hlg-sdr.spv" LogicalName="HaishinKit.Mixer.Shaders.hlg-sdr.spv" />
   </ItemGroup>
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
-    <Compile Include="NativeLibraryNames.cs;Codecs/*.cs;Mcp/**/*.cs;Codecs/Aac/*.cs" />
+    <Compile Include="NativeLibraryNames.cs;NativeBridgeProbe.cs;Codecs/*.cs;Mcp/**/*.cs;Codecs/Aac/*.cs" />
     <Compile Include="Codecs/VulkanVideo/VulkanAv1*.cs;Codecs/VulkanVideo/VulkanVideoEncoder*.cs" />
     <Compile Include="Codecs/Linux/**/*.cs;Codecs/Portable/HevcHlgSps.cs;Codecs/VideoToolbox/**/*.cs" />
     <Compile Include="Mixer/**/*.cs;Playback/**/*.cs" Exclude="Mixer/Graphics/Vulkan/**/*.cs;Mixer/Graphics/Dxgi/**/*.cs;Mixer/Devices/MediaFoundation/**/*.cs;Mixer/Devices/Wasapi/**/*.cs;Mixer/Devices/WindowsGraphicsCapture/**/*.cs;Mixer/Recording/MediaFoundation/**/*.cs" />
@@ -46,6 +46,9 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Remove="Streaming/Rtmp/**/*.cs;Streaming/Srt/**/*.cs;Streaming/WebRtc/**/*.cs;Streaming/All/**/*.cs" />
+    <Compile Include="Codecs/Portable/DecodedFrameDuration.cs" />
+    <!-- Apply after the portable globs so generated files from retired projects stay out of core. -->
+    <Compile Remove="**/obj/**/*.cs;**/bin/**/*.cs" />
     <InternalsVisibleTo Include="HaishinKit.Streaming.Rtmp" />
     <InternalsVisibleTo Include="HaishinKit.Streaming.Srt" />
     <InternalsVisibleTo Include="HaishinKit.Streaming.WebRtc" />
@@ -58,11 +61,14 @@
     <InternalsVisibleTo Include="HaishinKit.Codecs.Opus" />
     <InternalsVisibleTo Include="HaishinKit.Codecs.FdkAac" />
   </ItemGroup>
-  <!-- VisualSources builds the backends that require Playwright, WebView2 or SkiaSharp. -->
+  <!-- Scene primitives stay in core. Animation sources and optional renderers ship separately. -->
   <ItemGroup>
-    <Compile Remove="Mixer/Screens/VisualSources/**/*.cs" />
+    <Compile Remove="Mixer/Screens/All/**/*.cs" />
     <Compile Remove="Mixer/Screens/Image/ImageDecoder.cs;Mixer/Screens/Text/TextRenderer.cs" />
-    <Compile Remove="Mixer/Screens/Lottie/LottieRenderer.cs;Mixer/Screens/Lottie/SkottieSource.cs" />
+    <Compile Remove="Mixer/Screens/PagScreenObject.cs;Mixer/Screens/Pag/**/*.cs" />
+    <Compile Remove="Mixer/Screens/LottieScreenObject.cs;Mixer/Screens/Lottie/**/*.cs" />
+    <!-- Lottie places the original composition using ScreenPlacement's internal crop bounds. -->
+    <InternalsVisibleTo Include="HaishinKit.ScreenObjects.Lottie" />
     <Compile Remove="Mixer/Screens/WebView/WebViewRenderer.cs;Mixer/Screens/WebView/Linux/**/*.cs;Mixer/Screens/WebView/Windows/**/*.cs" />
   </ItemGroup>
   <PropertyGroup Condition="'$(HaishinKitLocalNativeDirectory)' != ''">

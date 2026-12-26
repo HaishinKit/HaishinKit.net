@@ -47,38 +47,20 @@ public sealed partial class SceneFile
     public IReadOnlyDictionary<string, byte[]> Resources { get; }
 
     public SceneFile(ScreenObjectSnapshot snapshot, IReadOnlyDictionary<string, byte[]>? resources = null)
-        : this(snapshot, resources, SceneRights.Empty, allowExternalSources: false) { }
+        : this(snapshot ?? throw new ArgumentNullException(nameof(snapshot)),
+            new ResourceCollector(resources), SceneRights.Empty, allowExternalSources: false) { }
 
     public SceneFile(ScreenObjectSnapshot snapshot, IReadOnlyDictionary<string, byte[]>? resources, SceneRights rights)
-        : this(snapshot, resources, rights, allowExternalSources: true) { }
+        : this(rights: rights ?? throw new ArgumentNullException(nameof(rights)),
+            snapshot: snapshot ?? throw new ArgumentNullException(nameof(snapshot)),
+            resources: new ResourceCollector(resources), allowExternalSources: true) { }
 
-    private SceneFile(ScreenObjectSnapshot snapshot, IReadOnlyDictionary<string, byte[]>? resources, SceneRights rights,
+    internal SceneFile(ScreenObjectSnapshot snapshot, ResourceCollector resources, SceneRights rights,
         bool allowExternalSources)
     {
-        ArgumentNullException.ThrowIfNull(rights);
-        ArgumentNullException.ThrowIfNull(snapshot);
-        var copiedResources = new SortedDictionary<string, byte[]>(StringComparer.Ordinal);
-        var canonicalNames = new Dictionary<string, string>(StringComparer.Ordinal);
-        var caseKeys = new HashSet<string>(StringComparer.Ordinal);
-        long resourceBytes = 0;
-        if (resources is not null)
-        {
-            if (resources.Count > MaximumResourceCount)
-                throw new InvalidDataException("The scene has too many resources.");
-            foreach (var (name, bytes) in resources)
-            {
-                if (!IsResourceName(name) || bytes is null || !caseKeys.Add(ResourceCaseKey(name)))
-                    throw new InvalidDataException("The scene has an invalid or colliding resource name.");
-                resourceBytes += bytes.Length;
-                if (resourceBytes > MaximumResourceBytes)
-                    throw new InvalidDataException("The scene resources exceed the size limit.");
-                canonicalNames.Add(name.Normalize(), name);
-                copiedResources.Add(name, bytes);
-            }
-        }
-
-        Snapshot = PrepareSnapshot(snapshot, canonicalNames, makePortable: !allowExternalSources, allowExternalSources, depth: 0);
-        Resources = new ReadOnlyDictionary<string, byte[]>(copiedResources);
+        Snapshot = PrepareSnapshot(snapshot, resources.CanonicalNames, makePortable: !allowExternalSources,
+            allowExternalSources, depth: 0);
+        Resources = resources.Finish();
         Rights = rights.Validate(Resources);
     }
 
@@ -139,8 +121,7 @@ public sealed partial class SceneFile
         byte[]? snapshotJson = null;
         byte[]? rightsJson = null;
         bool hasCredits = false;
-        var resources = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-        long resourceBytes = 0;
+        var resources = new ResourceCollector();
         foreach (var entry in entries)
         {
             switch (entry.Name)
@@ -161,12 +142,9 @@ public sealed partial class SceneFile
                     _ = entry.Extract(bytes, 0);
                     break;
                 default:
-                    if (!entry.Name.StartsWith(MediaPrefix, StringComparison.Ordinal) ||
-                        !IsResourceName(entry.Name[MediaPrefix.Length..]) || resources.Count >= MaximumResourceCount)
+                    if (!entry.Name.StartsWith(MediaPrefix, StringComparison.Ordinal))
                         throw new InvalidDataException("The scene archive has an unexpected entry.");
-                    byte[] resource = entry.Extract(bytes, MaximumResourceBytes - (int)resourceBytes);
-                    resourceBytes += resource.Length;
-                    resources.Add(entry.Name[MediaPrefix.Length..], resource);
+                    resources.AddEntry(entry, bytes);
                     break;
             }
         }

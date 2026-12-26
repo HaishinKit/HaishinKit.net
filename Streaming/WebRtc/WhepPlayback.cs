@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
@@ -9,20 +10,17 @@ using static HaishinKit.Streaming.WebRtc.DataChannel;
 namespace HaishinKit.Streaming.WebRtc;
 
 /// <summary>Receives H.264, VP8 or VP9 with Opus from WHEP and exposes decoded NV12 and stereo PCM.</summary>
-public sealed class WhepPlayback : IStreamPlayback, IConnectionStatisticsSource, IManagedPlaybackClock, IPendingSession
+public sealed class WhepPlayback : IStreamPlayback, IBufferedPlayback, IConnectionStatisticsSource, IManagedPlaybackClock, IPendingSession
 {
     bool IPendingSession.HasPendingSession => HasPendingSession;
 
-    private readonly MediaTrafficCounter media = new();
+    // Bound idle storage across all viewers to 4 MiB. Larger access units aren't retained.
+    private static readonly ArrayPool<byte> FrameBuffers = ArrayPool<byte>.Create(256 * 1024, 8);
     private readonly object statisticsGate = new();
-    private long receiveQueueDrops;
     public ConnectionStatistics GetStatistics(bool resetInterval = false)
     {
         lock (statisticsGate)
-        {
-            var stats = media.Read(resetInterval) with { ReceiveQueueDrops = Interlocked.Read(ref receiveQueueDrops) };
-            return peer.AddRtpStatistics(stats, resetInterval);
-        }
+            return peer.AddRtpStatistics(queue.GetStatistics(resetInterval), resetInterval);
     }
 
     internal bool HasPendingSession => endpoint.HasSession;
@@ -30,12 +28,11 @@ public sealed class WhepPlayback : IStreamPlayback, IConnectionStatisticsSource,
     private readonly WebRtcEndpoint endpoint;
     private readonly WebRtcPeer peer;
     private readonly DecodedMediaPlayback playback = new(48000, 2, TimeProvider.System);
-    private readonly Channel<Frame> queue;
+    private readonly FrameQueue queue = new(FrameBuffers, TimeProvider.System);
     private readonly FrameCallback onFrame;
     private readonly Task decoder;
     private readonly int videoTrack, audioTrack;
     private readonly VideoStreamCodec videoCodec;
-    private readonly long started = Stopwatch.GetTimestamp();
     private readonly CancellationTokenSource stop = new();
     private readonly SemaphoreSlim disposal = new(1, 1);
     private bool disposed;
@@ -46,11 +43,6 @@ public sealed class WhepPlayback : IStreamPlayback, IConnectionStatisticsSource,
     {
         this.videoCodec = videoCodec;
         playback.GetObserver = getObserver;
-        queue = Channel.CreateBounded<Frame>(new BoundedChannelOptions(96)
-        {
-            SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest
-        }, _ => Interlocked.Increment(ref receiveQueueDrops));
-
         // A viewer can join well before the first decodable keyframe.
         playback.Clear();
         endpoint = new WebRtcEndpoint(url, token);
@@ -67,6 +59,7 @@ public sealed class WhepPlayback : IStreamPlayback, IConnectionStatisticsSource,
         }
         catch
         {
+            if (decoder is null) queue.CompleteAndDrain();
             peer.Dispose();
             stop.Dispose();
             throw;
@@ -115,6 +108,8 @@ public sealed class WhepPlayback : IStreamPlayback, IConnectionStatisticsSource,
     }
 
     public ScreenFrame? GetVideo() => playback.ReadVideo();
+    ScreenFrame? IBufferedPlayback.ReadVideo(PlaybackVideoReader reader) => playback.ReadVideo(reader);
+    object? IBufferedPlayback.ReadVideoIdentity() => playback.ReadVideoIdentity();
     ScreenAudioFrame? IManagedPlaybackClock.GetManagedAudio(long firstSample, int samplesPerChannel) =>
         playback.ReadAudio(firstSample, samplesPerChannel, managedClock: true);
 
@@ -129,26 +124,25 @@ public sealed class WhepPlayback : IStreamPlayback, IConnectionStatisticsSource,
 
     private void ReceiveFrame(int track, nint data, int size, in FrameInfo info, nint context)
     {
-        if (size <= 0)
-            return;
-        media.Add(track == videoTrack, size);
-        if (size > 4 * 1024 * 1024)
-            return;
-        byte[] buffer = new byte[size];
-        Marshal.Copy(data, buffer, 0, size);
-        queue.Writer.TryWrite(new Frame(track == videoTrack, buffer, info.Timestamp, Stopwatch.GetElapsedTime(started)));
+        if (size > 0)
+            queue.Enqueue(track == videoTrack, data, size, info.Timestamp);
     }
 
     private void Decode(bool canObserve, VideoCodecRegistry? videoCodecs)
     {
+        try { DecodeFrames(canObserve, videoCodecs); }
+        // Close the writer even when creating a decoder fails. Only the decoder drains.
+        finally { queue.CompleteAndDrain(); }
+    }
+
+    private void DecodeFrames(bool canObserve, VideoCodecRegistry? videoCodecs)
+    {
         bool isH264 = videoCodec == VideoStreamCodec.H264AnnexB;
         bool isVp8 = videoCodec == VideoStreamCodec.Vp8;
         bool needsKeyframe = true;
-        byte[] sps = [], pps = [];
+        var avcRecovery = isH264 ? new AvcRecovery() : null;
         TimeSpan nextRequest = TimeSpan.Zero;
-        TimeSpan presentationOffset = TimeSpan.Zero;
-        using var video = VideoCodec.CreateDecoder(videoCodec, (frame, position, duration) =>
-            playback.AddVideo(position + presentationOffset, duration, frame, position), videoCodecs);
+        using var video = VideoCodec.CreateDecoder(videoCodec, playback.QueueVideo, videoCodecs);
         using var opus = AudioCodec.CreateOpusPlaybackDecoder();
         var videoClock = new RtpClock(90000);
         var audioClock = new RtpClock(48000);
@@ -168,10 +162,7 @@ public sealed class WhepPlayback : IStreamPlayback, IConnectionStatisticsSource,
                     {
                         synchronized = true;
                         if (candidate.Duration() >= TimeSpan.FromMilliseconds(20))
-                        {
-                            presentationOffset = candidate;
-                            playback.Clear();
-                        }
+                            playback.ResynchronizeVideo(candidate);
                         Trace.TraceInformation("WHEP received valid RTCP sender reports.");
                     }
                 }
@@ -179,9 +170,14 @@ public sealed class WhepPlayback : IStreamPlayback, IConnectionStatisticsSource,
 
             if (!frame.Video)
             {
-                if (opus.Decode(frame.Data, out var observed, out int channels) is { } pcm)
+                ReadOnlySpan<short> observed = default;
+                int channels = 0;
+                var pcm = canObserve
+                    ? opus.Decode(frame.Data, out observed, out channels)
+                    : opus.DecodePlaybackOnly(frame.Data);
+                if (pcm is not null)
                 {
-                    if (canObserve && !observed.IsEmpty)
+                    if (!observed.IsEmpty)
                         playback.ObserveDecoderAudio(pts, observed, opus.SampleRate, channels);
                     playback.AddAudio(pts, pcm);
                 }
@@ -190,18 +186,14 @@ public sealed class WhepPlayback : IStreamPlayback, IConnectionStatisticsSource,
             }
 
             ReadOnlySpan<byte> accessUnit = frame.Data;
-            if (isH264 && needsKeyframe)
-            {
-                if (!ReadAvcParameterSets(accessUnit, ref sps, ref pps))
-                    return;
-                accessUnit = (byte[])[.. sps, .. pps, .. accessUnit];
-            }
+            if (needsKeyframe && avcRecovery is not null)
+                accessUnit = avcRecovery.Prepare(accessUnit, requireIdr: true);
 
-            if (isH264 || !needsKeyframe || IsVpKeyframe(accessUnit, isVp8))
+            if (!accessUnit.IsEmpty && (isH264 || !needsKeyframe || IsVpKeyframe(accessUnit, isVp8)))
             {
                 try
                 {
-                    video.Push(accessUnit, pts);
+                    playback.PushVideo(video, accessUnit, pts, null, stop.Token);
                     needsKeyframe = false;
                 }
                 catch (InvalidDataException) when (!isH264)
@@ -225,13 +217,7 @@ public sealed class WhepPlayback : IStreamPlayback, IConnectionStatisticsSource,
         try
         {
             // Media Foundation initialization, processing and disposal stay on the same MTA thread.
-            while (queue.Reader.WaitToReadAsync(stop.Token).AsTask().GetAwaiter().GetResult())
-            {
-                stop.Token.ThrowIfCancellationRequested();
-                if (!queue.Reader.TryRead(out var frame))
-                    continue;
-                DecodeFrame(frame);
-            }
+            queue.Consume(DecodeFrame, stop.Token);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
     }
@@ -256,26 +242,6 @@ public sealed class WhepPlayback : IStreamPlayback, IConnectionStatisticsSource,
         return true;
     }
 
-    private static bool ReadAvcParameterSets(ReadOnlySpan<byte> data, ref byte[] sps, ref byte[] pps)
-    {
-        int start = AnnexB.FindStartCode(data, 0, out int prefix);
-        while (start + prefix < data.Length)
-        {
-            int nal = start + prefix;
-            int type = data[nal] & 31;
-            if (type is >= 1 and <= 5)
-                return type == 5;
-            int next = AnnexB.FindStartCode(data, nal + 1, out int nextPrefix);
-            if (type == 7)
-                sps = data[start..next].ToArray();
-            else if (type == 8)
-                pps = data[start..next].ToArray();
-            start = next;
-            prefix = nextPrefix;
-        }
-        return false;
-    }
-
     private static bool IsVpKeyframe(ReadOnlySpan<byte> data, bool vp8) => vp8
         ? data.Length >= 10 && (data[0] & 1) == 0 && data[3] == 0x9d && data[4] == 0x01 && data[5] == 0x2a
         : data.Length >= 4 && (data[0] & 0xfc) == 0x80 && data[1] == 0x49 && data[2] == 0x83 && data[3] == 0x42;
@@ -292,7 +258,7 @@ public sealed class WhepPlayback : IStreamPlayback, IConnectionStatisticsSource,
                     disposed = true;
                     playback.GetObserver = null;
                     stop.Cancel();
-                    queue.Writer.TryComplete();
+                    queue.Complete();
                     try { await decoder.ConfigureAwait(false); }
                     catch (Exception error) when (error is IOException or InvalidDataException or COMException or DllNotFoundException or
                         EntryPointNotFoundException or InvalidOperationException or BadImageFormatException or NotSupportedException) { }
@@ -329,7 +295,77 @@ public sealed class WhepPlayback : IStreamPlayback, IConnectionStatisticsSource,
     private static bool IsDeleteError(Exception error) =>
         error is IOException or HttpRequestException or OperationCanceledException;
 
-    private readonly record struct Frame(bool Video, byte[] Data, uint Timestamp, TimeSpan Arrival);
+    private readonly record struct Frame(bool Video, byte[] Buffer, int Length, uint Timestamp, TimeSpan Arrival)
+    {
+        public ReadOnlySpan<byte> Data => Buffer.AsSpan(0, Length);
+    }
+
+    private sealed class FrameQueue
+    {
+        private readonly MediaTrafficCounter media = new();
+        private readonly ArrayPool<byte> pool;
+        private readonly TimeProvider clock;
+        private readonly long started;
+        private readonly Channel<Frame> frames;
+        private long drops;
+
+        public FrameQueue(ArrayPool<byte> pool, TimeProvider clock)
+        {
+            this.pool = pool;
+            this.clock = clock;
+            started = clock.GetTimestamp();
+            frames = Channel.CreateBounded<Frame>(new BoundedChannelOptions(96)
+            {
+                SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest
+            }, dropped =>
+            {
+                Interlocked.Increment(ref drops);
+                this.pool.Return(dropped.Buffer);
+            });
+        }
+
+        public ConnectionStatistics GetStatistics(bool reset) =>
+            media.Read(reset) with { ReceiveQueueDrops = Interlocked.Read(ref drops) };
+
+        public void Enqueue(bool video, nint data, int size, uint timestamp)
+        {
+            media.Add(video, size);
+            if (size > 4 * 1024 * 1024 || frames.Reader.Completion.IsCompleted) return;
+
+            byte[] buffer = pool.Rent(size);
+            bool queued = false;
+            try
+            {
+                // The native pointer expires when the callback returns.
+                Marshal.Copy(data, buffer, 0, size);
+                queued = frames.Writer.TryWrite(new Frame(video, buffer, size, timestamp, clock.GetElapsedTime(started)));
+            }
+            finally
+            {
+                if (!queued) pool.Return(buffer);
+            }
+        }
+
+        public void Consume(Action<Frame> decode, CancellationToken cancellation)
+        {
+            while (frames.Reader.WaitToReadAsync(cancellation).AsTask().GetAwaiter().GetResult())
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (!frames.Reader.TryRead(out var frame)) continue;
+                try { decode(frame); }
+                finally { pool.Return(frame.Buffer); }
+            }
+        }
+
+        public void Complete() => frames.Writer.TryComplete();
+
+        public void CompleteAndDrain()
+        {
+            Complete();
+            while (frames.Reader.TryRead(out var frame))
+                pool.Return(frame.Buffer);
+        }
+    }
 
     private sealed class RtpClock(int rate)
     {

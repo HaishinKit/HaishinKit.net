@@ -9,6 +9,29 @@ private struct Endpoint: Codable {
     let id: String
     let name: String
     let kind: String
+    var ownerPid: pid_t?
+}
+
+struct WindowTarget {
+    let id: CGWindowID
+    let ownerPid: pid_t?
+
+    init?(_ target: String) {
+        guard target.hasPrefix("window:") else { return nil }
+        let parts = target.dropFirst(7).split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let id = CGWindowID(parts[0]) else { return nil }
+        self.id = id
+        if parts.count == 1 {
+            ownerPid = nil // Older managed clients pass only the public window number.
+        } else {
+            guard let pid = pid_t(parts[1]), pid > 0 else { return nil }
+            ownerPid = pid
+        }
+    }
+
+    func matches(_ windowID: CGWindowID, owner: pid_t?) -> Bool {
+        id == windowID && (ownerPid == nil || ownerPid == owner)
+    }
 }
 
 struct CapturedFrame {
@@ -162,7 +185,9 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, SCS
         let filter: SCContentFilter
         if id.hasPrefix("display:"), let value = UInt32(id.dropFirst(8)), let display = content.displays.first(where: { $0.displayID == value }) {
             filter = SCContentFilter(display: display, excludingWindows: [])
-        } else if id.hasPrefix("window:"), let value = UInt32(id.dropFirst(7)), let window = content.windows.first(where: { $0.windowID == value }) {
+        } else if let target = WindowTarget(id), let window = content.windows.first(where: {
+            target.matches($0.windowID, owner: $0.owningApplication?.processID)
+        }) {
             filter = SCContentFilter(desktopIndependentWindow: window)
         } else { throw CaptureError.unavailable }
         try startStream(filter, fps: fps, width: width, height: height)
@@ -266,13 +291,14 @@ func activeDisplays() throws -> [CGDirectDisplayID] {
     return Array(displays.prefix(Int(count)))
 }
 
-private func endpoints(refreshScreens: Bool) -> [Endpoint]? {
-    var result: [Endpoint] = []
-    if !refreshScreens {
-        result = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .external], mediaType: .video, position: .unspecified).devices.map {
-            Endpoint(id: "mac-camera:" + $0.uniqueID, name: $0.localizedName, kind: "camera")
-        }
+private func cameras() -> [Endpoint] {
+    AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .external], mediaType: .video, position: .unspecified).devices.map {
+        Endpoint(id: "mac-camera:" + $0.uniqueID, name: $0.localizedName, kind: "camera")
     }
+}
+
+private func endpoints(refreshScreens: Bool) -> [Endpoint]? {
+    var result = refreshScreens ? [] : cameras()
     if let displays = try? activeDisplays() {
         // Preserve the first single-display choice for existing callers.
         result += displays.map { Endpoint(id: "mac-screen:display:\($0)", name: "Display \($0)", kind: "screen") }
@@ -283,8 +309,11 @@ private func endpoints(refreshScreens: Bool) -> [Endpoint]? {
     // Do not trigger Screen Recording consent simply by opening a device menu.
     if CGPreflightScreenCaptureAccess() {
         guard let content = try? sharedContent() else { return refreshScreens ? nil : result }
-        result += content.windows.filter { $0.owningApplication?.processID != ProcessInfo.processInfo.processIdentifier }.map {
-            Endpoint(id: "mac-screen:window:\($0.windowID)", name: ($0.owningApplication?.applicationName ?? "Window") + " — " + ($0.title ?? "Untitled"), kind: "screen")
+        let ownPid = ProcessInfo.processInfo.processIdentifier
+        result += content.windows.compactMap { window in
+            guard let owner = window.owningApplication, owner.processID > 0, owner.processID != ownPid else { return nil }
+            return Endpoint(id: "mac-screen:window:\(window.windowID)", name: owner.applicationName + " — " + (window.title ?? "Untitled"),
+                            kind: "screen", ownerPid: owner.processID)
         }
     }
     return result
@@ -292,15 +321,20 @@ private func endpoints(refreshScreens: Bool) -> [Endpoint]? {
 
 @_cdecl("hk_capture_list")
 public func captureList() -> UnsafeMutablePointer<CChar>? {
-    encodedEndpoints(refreshScreens: false)
+    encodedEndpoints(endpoints(refreshScreens: false))
+}
+// Endpoint diagnostics do not need screen metadata or the ScreenCaptureKit timeout.
+@_cdecl("hk_capture_list_cameras")
+public func captureListCameras() -> UnsafeMutablePointer<CChar>? {
+    encodedEndpoints(cameras())
 }
 // A failed refresh must not look like all windows or displays have gone away.
 @_cdecl("hk_capture_refresh_screens")
 public func refreshScreens() -> UnsafeMutablePointer<CChar>? {
-    encodedEndpoints(refreshScreens: true)
+    encodedEndpoints(endpoints(refreshScreens: true))
 }
-private func encodedEndpoints(refreshScreens: Bool) -> UnsafeMutablePointer<CChar>? {
-    guard let devices = endpoints(refreshScreens: refreshScreens),
+private func encodedEndpoints(_ devices: [Endpoint]?) -> UnsafeMutablePointer<CChar>? {
+    guard let devices,
           let data = try? JSONEncoder().encode(devices), let text = String(data: data, encoding: .utf8) else { return nil }
     return strdup(text)
 }

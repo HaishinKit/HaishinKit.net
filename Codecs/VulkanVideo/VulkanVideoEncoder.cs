@@ -42,8 +42,7 @@ public sealed unsafe class VulkanVideoEncoder : IDisposable
             if (shared?.Owner == owner) return shared.Available;
             if (Environment.TickCount64 < retryAt && rejected != null && rejected.TryGetTarget(out var last) && last == owner)
                 return false;
-            shared?.Dispose();
-            shared = null;
+            Interlocked.Exchange(ref shared, null)?.Dispose();
             try
             {
                 Span<byte> identity = stackalloc byte[32];
@@ -56,8 +55,7 @@ public sealed unsafe class VulkanVideoEncoder : IDisposable
                     }
                 }
             }
-            catch (Exception error) when (GpuVideoCapabilities.Recoverable(error) ||
-                error is Silk.NET.Core.Loader.SymbolLoadingException) { }
+            catch (Exception error) when (OptionalVulkan.Recoverable(error)) { }
             rejected = new(owner);
             retryAt = Environment.TickCount64 + 1000;
             return false;
@@ -88,14 +86,9 @@ public sealed unsafe class VulkanVideoEncoder : IDisposable
     private static extern int ExportInput(EncoderHandle handle, byte* identity, out VulkanVideoCompositor.SharedInput info);
 #endif
 
-    public static bool IsAvailable()
-    {
-        if ((!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) ||
-            !NativeLibrary.TryLoad(Library, typeof(VulkanVideoEncoder).Assembly, DllImportSearchPath.AssemblyDirectory, out nint native))
-            return false;
-        NativeLibrary.Free(native);
-        return true;
-    }
+    public static bool IsAvailable() => (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) &&
+        NativeBridgeProbe.Inspect(Library, typeof(VulkanVideoEncoder).Assembly,
+            static bridge => bridge.IsLoaded, DllImportSearchPath.AssemblyDirectory);
 
     /// <summary>Creates a limited-range BT.709 encoder, optionally converting limited-range BT.601 input.</summary>
     public VulkanVideoEncoder(VideoStreamCodec codec, int width, int height, int framesPerSecond, int bitrateKbps, bool inputBt601 = false)
@@ -222,10 +215,11 @@ public sealed unsafe class VulkanVideoEncoder : IDisposable
     {
         lock (gate)
         {
-            handle.Dispose();
 #if HAISHINKIT_VULKAN
-            shared?.Dispose();
-            shared = null;
+            try { handle.Dispose(); }
+            finally { Interlocked.Exchange(ref shared, null)?.Dispose(); }
+#else
+            handle.Dispose();
 #endif
         }
     }

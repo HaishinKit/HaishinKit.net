@@ -181,8 +181,9 @@ public sealed partial class VideoCodecRegistry
             (codec is VideoStreamCodec.H264AnnexB or VideoStreamCodec.HevcAnnexB ||
              codec == VideoStreamCodec.Av1 && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())))
         {
-            var decoder = new AutomaticVideoDecoder(codec, SdrCandidates(codec),
-                codec == VideoStreamCodec.Av1 ? SoftwareAv1 : send => CreateBuiltInDecoder(codec, send, null), output);
+            var decoder = new AutomaticVideoDecoder(codec, PlaybackCandidates(codec, hlg: false),
+                codec == VideoStreamCodec.Av1 ? SoftwareAv1 : send => CreateBuiltInDecoder(codec, send, null), output,
+                hlg: false, DecoderSelectionProgress);
             provider = decoder.Provider;
             return decoder;
         }
@@ -191,14 +192,19 @@ public sealed partial class VideoCodecRegistry
         {
             // Record the attempted route inside the probe. The native capability check itself can fail.
             provider = "VideoToolbox";
-            if (VideoToolbox.VideoToolboxAv1Decoder.IsHardwareSupported)
+            if (VideoToolbox.VideoToolboxAv1Decoder.HardwareFailure is not { } failure)
             {
                 if (SdrBudget(codec) is int budget && Mixer.Graphics.AppleVideoFrame.IsSupported)
-                    return new Mixer.Graphics.GpuPlaybackDecoderFactory(codec) { MaximumRetainedBytes = budget }
-                        .Create(codec, output);
-                return new VideoToolbox.VideoToolboxAv1Decoder(output);
+                    return new Mixer.Graphics.GpuPlaybackDecoderFactory(codec)
+                    {
+                        MaximumRetainedBytes = budget, Av1SelectionProgress = DecoderSelectionProgress
+                    }.Create(codec, output);
+                return new VideoToolbox.VideoToolboxAv1Decoder(output) { SelectionProgress = DecoderSelectionProgress };
             }
             provider = null;
+            if (DecoderSelectionProgress != null)
+                new VideoCodecSelection(codec, false).Reject("video-toolbox", failure).Report(DecoderSelectionProgress);
+            return CreateBuiltInDecoder(codec, output, null);
         }
         // File buffering is opt-in; never change the live receiver's default latency.
         if (factoryIdentifier == "video-toolbox-file")

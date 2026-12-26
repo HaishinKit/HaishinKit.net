@@ -115,6 +115,24 @@ internal static class StudioSmoke
             viewer.ApplySpeakers([headphones, fallback]);
             viewer.Speaker = headphones;
             viewer.Muted = false;
+            if (OperatingSystem.IsMacOS())
+            {
+                var choices = viewer.Speakers;
+                int losses = viewer.SpeakerLossVersion;
+                viewer.ApplySpeakerScan(new([], [new(MediaDeviceKind.Speaker, "CoreAudio",
+                    MediaDeviceFailure.EnumerationFailed, "Temporary failure")]));
+                if (viewer.Speakers != choices || viewer.Speaker != headphones || viewer.Muted || viewer.SpeakerLossVersion != losses)
+                    throw new IOException("A failed speaker scan discarded the selected output.");
+                viewer.ApplySpeakerScan(new([headphones, fallback], []));
+                if (viewer.Speaker != headphones || viewer.Muted)
+                    throw new IOException("The selected output changed after recovery.");
+                viewer.ApplySpeakerScan(new([], []));
+                if (viewer.Speaker != null || !viewer.Muted || viewer.SpeakerLossVersion != losses + 1)
+                    throw new IOException("An empty speaker scan did not mute the lost output.");
+                viewer.ApplySpeakers([headphones, fallback]);
+                viewer.Speaker = headphones;
+                viewer.Muted = false;
+            }
             Toggle();
             viewer.ApplySpeakers([fallback]);
             Toggle();

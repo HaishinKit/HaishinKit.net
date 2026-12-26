@@ -29,18 +29,21 @@ internal static unsafe partial class MediaFoundationCapture
     [DllImport("mfplat.dll")] private static extern int MFGetStrideForBitmapInfoHeader(uint format, uint width, out int stride);
 
     private const string Prefix = "mf:";
+    private const string Backend = "Media Foundation";
 
-    internal static IReadOnlyList<MediaDevice> ListDevices()
+    internal static void Discover(EndpointDiscovery scan)
     {
-        using var runtime = new MediaFoundationRuntime();
-        var devices = new List<MediaDevice>();
-        Enumerate(true, devices);
-        Enumerate(false, devices);
-        return devices;
+        scan.Probe(Backend, () =>
+        {
+            using var runtime = new MediaFoundationRuntime();
+            foreach (var kind in new[] { MediaDeviceKind.Camera, MediaDeviceKind.Microphone })
+                scan.Probe(Backend, () => Enumerate(kind, scan), kind);
+        }, MediaDeviceKind.Camera, MediaDeviceKind.Microphone);
     }
 
-    private static void Enumerate(bool video, List<MediaDevice> result)
+    private static void Enumerate(MediaDeviceKind kind, EndpointDiscovery scan)
     {
+        bool video = kind == MediaDeviceKind.Camera;
         using var attributes = CreateAttributes();
         Mf.SetGuid(attributes.Pointer, SourceType, video ? CameraType : MicrophoneType);
         ComInterop.Check(MFEnumDeviceSources(attributes.Pointer, out nint* devices, out uint count));
@@ -49,12 +52,11 @@ internal static unsafe partial class MediaFoundationCapture
             for (uint index = 0; index < count; index++)
             {
                 nint device = devices[index];
-                string? id = ReadString(device, video ? CameraId : MicrophoneId);
-                if (string.IsNullOrWhiteSpace(id))
-                    continue;
-                string? name = ReadString(device, FriendlyName);
-                result.Add(new MediaDevice(Prefix + id, string.IsNullOrWhiteSpace(name) ? id : name,
-                    video ? MediaDeviceKind.Camera : MediaDeviceKind.Microphone));
+                scan.Probe(Backend, () =>
+                {
+                    string? id = ReadString(device, video ? CameraId : MicrophoneId);
+                    scan.AddWindowsEndpoint(Backend, kind, Prefix, id, () => ReadString(device, FriendlyName));
+                }, kind);
             }
         }
         finally
@@ -68,6 +70,9 @@ internal static unsafe partial class MediaFoundationCapture
     internal static void ReadCamera(MediaDevice device, Action<ScreenFrame> receive, CancellationToken cancellation,
         (int Width, int Height, int FrameRate) request)
     {
+        // A synchronous ReadSample can block. Expiry interrupts it through the same
+        // MTA source shutdown as a requested stop, without abandoning the reader.
+        using var interrupt = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         Read(device, (reader, stream) =>
         {
             using var output = Mf.CreateType();
@@ -75,9 +80,13 @@ internal static unsafe partial class MediaFoundationCapture
             if (!TryCameraMode(reader, stream, output.Pointer, request, cancellation))
                 SetType(reader, stream, output.Pointer);
             var (width, height, stride) = ReadVideoFormat(reader, stream);
-            ReadSamples(reader, stream, sample => receive(ReadCameraBuffer(sample, width, height, stride)), cancellation,
-                () => (width, height, stride) = ReadVideoFormat(reader, stream));
-        }, cancellation);
+            ReadCameraSamples(reader, stream, sample =>
+            {
+                var frame = ReadCameraBuffer(sample, width, height, stride);
+                cancellation.ThrowIfCancellationRequested();
+                receive(frame);
+            }, () => (width, height, stride) = ReadVideoFormat(reader, stream), interrupt, cancellation, TimeProvider.System);
+        }, cancellation, shutdownSignal: interrupt.Token);
     }
 
     private static (int Width, int Height, int Stride) ReadVideoFormat(nint reader, uint stream)
@@ -97,12 +106,12 @@ internal static unsafe partial class MediaFoundationCapture
         return (width, height, stride);
     }
 
-    internal static void ReadMicrophone(MediaDevice device, Action<short[]> receive, CancellationToken cancellation)
+    internal static void ReadMicrophone(MediaDevice device, Action<ReadOnlySpan<short>> receive, CancellationToken cancellation)
     {
         // Device sessions deliver 48 kHz stereo. Managed tracks convert to the mixer rate.
         const uint sampleRate = 48_000;
         const uint channelCount = 2;
-        void Deliver(byte[] bytes) => receive(MemoryMarshal.Cast<byte, short>(bytes.AsSpan()).ToArray());
+        using var interrupt = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
 
         Read(device, (reader, stream) =>
         {
@@ -116,7 +125,7 @@ internal static unsafe partial class MediaFoundationCapture
             uint channels = ReadUInt32(actual.Pointer, MfMediaType.ChannelCount);
             if (pcmAccepted && rate == sampleRate && channels == channelCount)
             {
-                ReadSamples(reader, stream, sample => Deliver(Mf.ReadPacket(sample).Data), cancellation);
+                ReadPcm(reader, stream, receive, cancellation, interrupt);
                 return;
             }
             using var resampler = Mf.CreateTransform(AudioResampler);
@@ -126,18 +135,44 @@ internal static unsafe partial class MediaFoundationCapture
             Mf.Message(resampler.Pointer, 0x10000000); // MFT_MESSAGE_NOTIFY_BEGIN_STREAMING
             Mf.Message(resampler.Pointer, 0x10000003); // MFT_MESSAGE_NOTIFY_START_OF_STREAM
             uint align = ReadUInt32(actual.Pointer, MfMediaType.BlockAlign);
-            ReadSamples(reader, stream, sample =>
-            {
-                EncodedSample packet = Mf.ReadPacket(sample);
-                long frames = packet.Data.Length / align;
-                Mf.Push(resampler.Pointer, packet.Data, packet.Timestamp, frames * 10_000_000 / rate);
-                while (Mf.Pull(resampler.Pointer, minimumBufferBytes: 8192) is { } converted)
-                    Deliver(converted.Data);
-            }, cancellation);
-        }, cancellation);
+            ReadPcm(reader, stream, receive, cancellation, interrupt, resampler.Pointer, align, rate);
+        }, cancellation, shutdownSignal: interrupt.Token);
     }
 
-    private static void Read(MediaDevice device, Action<nint, uint> read, CancellationToken cancellation)
+    private static void ReadPcm(nint reader, uint stream, Action<ReadOnlySpan<short>> receive,
+        CancellationToken cancellation, CancellationTokenSource interrupt, nint resampler = 0, uint align = 0, uint rate = 0)
+    {
+        // Only delivered PCM counts. Stream ticks and samples buffered by the
+        // resampler must not extend the deadline for a blocked ReadSample.
+        var packets = new EncodedPacketBuffer();
+        MicrophoneTimeout.ReadCore(receive, cancellation, deliver =>
+        {
+            ReadSamples(reader, stream, sample =>
+            {
+                EncodedPacketWriter writer = new(packets);
+                long? offset = null;
+                Mf.ReadPacketInto(sample, ref writer, null, ref offset);
+                var packet = packets.TakeSingle(MicrophoneTimeout.MaximumRetainedBytes);
+                if (resampler == 0)
+                {
+                    deliver(MemoryMarshal.Cast<byte, short>(packet.Data.Span));
+                    return;
+                }
+                // Push copies into an independent native sample. Reuse the input slot
+                // for each output only after Push and the previous callback return.
+                long frames = packet.Data.Length / align;
+                Mf.Push(resampler, packet.Data.Span, packet.PresentationTime.Ticks, frames * 10_000_000 / rate);
+                while (Mf.PullInto(resampler, ref writer, null, ref offset, minimumBufferBytes: 8192))
+                {
+                    var converted = packets.TakeSingle(MicrophoneTimeout.MaximumRetainedBytes);
+                    deliver(MemoryMarshal.Cast<byte, short>(converted.Data.Span));
+                }
+            }, cancellation, interrupt: interrupt.Token);
+        }, interrupt.Cancel, TimeProvider.System, static pcm => !pcm.IsEmpty);
+    }
+
+    private static void Read(MediaDevice device, Action<nint, uint> read, CancellationToken cancellation,
+        CancellationToken shutdownSignal)
     {
         if (!device.Id.StartsWith(Prefix, StringComparison.Ordinal) || device.Id.Length == Prefix.Length)
             throw new ArgumentException("Choose a device from MediaDevices.ListDevices().", nameof(device));
@@ -160,8 +195,8 @@ internal static unsafe partial class MediaFoundationCapture
             // on its own thread before calling Shutdown concurrently with the source reader.
             using var delayedInterrupt = video ? null : new CancellationTokenSource();
             using var scheduleInterrupt = delayedInterrupt is null ? default :
-                cancellation.Register(() => delayedInterrupt.CancelAfter(TimeSpan.FromMilliseconds(250)));
-            var interrupt = delayedInterrupt?.Token ?? cancellation;
+                shutdownSignal.Register(() => delayedInterrupt.CancelAfter(TimeSpan.FromMilliseconds(250)));
+            var interrupt = delayedInterrupt?.Token ?? shutdownSignal;
             using var registration = interrupt.Register(() =>
             {
                 int result = ComInterop.CoInitializeEx(0, 0);
@@ -181,12 +216,9 @@ internal static unsafe partial class MediaFoundationCapture
             }
             finally
             {
-                if (delayedInterrupt is not null)
-                {
-                    // Disarm the fallback before the source reader shuts down its media source.
-                    scheduleInterrupt.Dispose();
-                    registration.Dispose();
-                }
+                // Finish any concurrent shutdown before releasing the reader and source.
+                scheduleInterrupt.Dispose();
+                registration.Dispose();
             }
         }
         catch (COMException) when (cancellation.IsCancellationRequested)
@@ -219,27 +251,26 @@ internal static unsafe partial class MediaFoundationCapture
             int pitch = checked(-stride);
             if (pitch < row || (long)(height - 1) * pitch + row > pixels.Length)
                 throw new ArgumentException("The RGB32 buffer or stride is too small.", nameof(pixels));
-            byte[] topDown = new byte[checked(row * height)];
-            for (int y = 0; y < height; ++y)
-                pixels.Slice((height - 1 - y) * pitch, row).CopyTo(topDown.AsSpan(y * row));
-            pixels = topDown;
-            stride = row;
+            ScreenFrame.CopyOpaqueBgra32ToNv12Core(pixels, width, height, stride, nv12);
         }
-        ScreenFrame.CopyOpaqueBgra32ToNv12(pixels, width, height, stride, nv12);
+        else
+            ScreenFrame.CopyOpaqueBgra32ToNv12(pixels, width, height, stride, nv12);
         return new ScreenFrame(nv12, width, height);
     }
 
     private static void ReadSamples(nint reader, uint stream, Action<nint> receive, CancellationToken cancellation,
-        Action? formatChanged = null)
+        Action? formatChanged = null, CancellationToken interrupt = default)
     {
-        while (!cancellation.IsCancellationRequested)
+        while (!cancellation.IsCancellationRequested && !interrupt.IsCancellationRequested)
         {
             uint flags;
-            nint sample;
+            nint sample = 0; // Never reuse the last pointer if shutdown interrupts ReadSample.
             int hr = ((delegate* unmanaged[Stdcall]<nint, uint, uint, uint*, uint*, long*, nint*, int>)ComInterop.Slot(reader, 9))(
                 reader, stream, 0, null, &flags, null, &sample);
-            using var packet = new ComObject(sample);
+            using var packet = new Mf.ScopedReference(sample);
+            // CancelAsync marks the session before notifying the linked shutdown token.
             cancellation.ThrowIfCancellationRequested();
+            interrupt.ThrowIfCancellationRequested();
             ComInterop.Check(hr);
             if ((flags & 3) != 0)
                 throw new InvalidOperationException("The capture device stopped delivering samples.");

@@ -18,23 +18,21 @@ public sealed class NativeVirtualCameraConnector : IVirtualCameraConnector
     public IVirtualCameraConnection Open(VirtualCameraVideoFormat format, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(format);
-        lease.Wait(cancellationToken);
-        try
+        return VirtualCameraConnection.Open(lease, cancellationToken, () =>
         {
             cancellationToken.ThrowIfCancellationRequested();
             nint handle = open(format);
             if (handle == 0) throw new IOException("Native virtual camera connection is unavailable.");
-            return new Connection(handle, format.FrameBytes, write, close, lease);
-        }
-        catch { lease.Release(); throw; }
+            return new Connection(handle, format.FrameBytes, write, close);
+        });
     }
-    sealed class Connection(nint handle, int frameBytes, Func<nint, byte[], int> write, Action<nint> close, SemaphoreSlim lease) : IVirtualCameraConnection
+    sealed class Connection(nint handle, int frameBytes, Func<nint, byte[], int> write, Action<nint> close) : VirtualCameraConnection
     {
-        int disposed;
-        public bool RepeatLastFrame => false;
-        public bool Write(ReadOnlyMemory<byte> nv12, CancellationToken cancellationToken)
+        public override bool RepeatLastFrame => false;
+        public override bool Write(ReadOnlyMemory<byte> nv12, CancellationToken cancellationToken)
         {
-            ObjectDisposedException.ThrowIf(disposed != 0, this); cancellationToken.ThrowIfCancellationRequested();
+            ThrowIfDisposed();
+            cancellationToken.ThrowIfCancellationRequested();
             if (nv12.Length != frameBytes) throw new ArgumentException("Unexpected NV12 frame size.", nameof(nv12));
             var bytes = MemoryMarshal.TryGetArray(nv12, out var segment) && segment.Offset == 0 && segment.Count == segment.Array!.Length
                 ? segment.Array : nv12.ToArray();
@@ -42,10 +40,6 @@ public sealed class NativeVirtualCameraConnector : IVirtualCameraConnector
             if (result < 0) throw new IOException("Native virtual camera rejected the frame.");
             return result == 0;
         }
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-            try { close(handle); } finally { lease.Release(); }
-        }
+        protected override void Close() => close(handle);
     }
 }

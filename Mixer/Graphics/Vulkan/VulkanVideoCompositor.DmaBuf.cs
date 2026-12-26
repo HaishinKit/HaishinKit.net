@@ -4,6 +4,7 @@ using HaishinKit.Mixer.Video;
 using Microsoft.Win32.SafeHandles;
 using Silk.NET.Vulkan;
 using System.Numerics;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using Buffer = Silk.NET.Vulkan.Buffer;
 using Queue = Silk.NET.Vulkan.Queue;
@@ -25,7 +26,7 @@ public sealed unsafe partial class VulkanVideoCompositor
         }
         catch
         {
-            compositor.Dispose();
+            compositor.ReleaseReference();
             throw;
         }
     }
@@ -43,6 +44,7 @@ public sealed unsafe partial class VulkanVideoCompositor
         VulkanVideoCompositor owner = null!;
         Writer? writer;
         WritePlanes? fill;
+        Exception? fillFailure;
         delegate* unmanaged<Device, ExternalMemoryHandleTypeFlags, int, MemoryFdPropertiesKHR*, Result> fdProperties;
         readonly Imported[] sources = new Imported[DmaBufVideoCompositor.MaximumLayers];
         Imported destination;
@@ -89,7 +91,7 @@ public sealed unsafe partial class VulkanVideoCompositor
 
         internal DmaBufFrame? Compose(ReadOnlySpan<GpuVideoLayer> layers)
         {
-            if (owner.failed) return null;
+            if (owner.Unavailable) return null;
             layerCount = layers.Length;
             var descriptors = owner.EnsureBuffer(ref owner.scene, layerCount * sizeof(ShaderLayer));
             var scene = MemoryMarshal.Cast<byte, ShaderLayer>(descriptors.Bytes);
@@ -129,10 +131,13 @@ public sealed unsafe partial class VulkanVideoCompositor
                         layers[i].Alpha.Span.CopyTo(storage.Bytes[scene[i].AlphaOffset..]);
                 owner.UpdateBindings(storage, owner.previewCurves ?? descriptors, owner.output!);
                 var image = hk_va_writer_fill(writer!, fill!, 0, 0, 0, out var layout);
-                if (DmaBufFrame.Validate(image, layout, out var uvObject))
-                    return new DmaBufFrame(image, layout, uvObject);
-                image.Dispose();
-                return null;
+                if (fillFailure is { } error)
+                {
+                    fillFailure = null;
+                    image.Dispose();
+                    ExceptionDispatchInfo.Throw(error);
+                }
+                return DmaBufFrame.TryAdopt(image, layout);
             }
             finally
             {
@@ -144,6 +149,18 @@ public sealed unsafe partial class VulkanVideoCompositor
         }
 
         int Fill(nint user, DmaBufLayout* layout, int fd, int uvFd, ulong uvModifier)
+        {
+            // The synchronous native writer must reclaim its image before a failure
+            // (including a missing destroy symbol) can reach the managed fallback.
+            try { return FillCore(layout, fd, uvFd, uvModifier); }
+            catch (Exception error)
+            {
+                fillFailure = error;
+                return 0;
+            }
+        }
+
+        int FillCore(DmaBufLayout* layout, int fd, int uvFd, ulong uvModifier)
         {
             if (fd < 0 || uvFd < 0 || layout->Width != width || layout->Height != height ||
                 layout->Format != (owner.hlg ? VideoLayerFormat.P010HlgBt2020 : VideoLayerFormat.Nv12Bt601)) return 0;
@@ -169,6 +186,7 @@ public sealed unsafe partial class VulkanVideoCompositor
                 {
                     owner.Dispatch((uint)width, (uint)height, (uint)bytes, (uint)layerCount, groups,
                         owner.output!, VulkanVideoEffect.None, 64, toneMap: owner.preview);
+                    Interlocked.Add(ref GpuVideoCounters.GpuCopies, count);
                 }
                 catch
                 {
@@ -179,7 +197,7 @@ public sealed unsafe partial class VulkanVideoCompositor
                 }
                 return 1;
             }
-            catch (Exception) { return 0; } // Never unwind through the native writer.
+            catch (Exception error) when (!OptionalVulkan.LoaderFailure(error)) { return 0; }
             finally { Free(ref destination); }
         }
 
@@ -200,9 +218,12 @@ public sealed unsafe partial class VulkanVideoCompositor
 
         void Free(ref Imported value)
         {
-            Free(value.UV);
-            Free(value.Y);
-            value = default;
+            try
+            {
+                Free(value.UV);
+                Free(value.Y);
+            }
+            finally { value = default; }
         }
 
         void Free(in Allocation value)

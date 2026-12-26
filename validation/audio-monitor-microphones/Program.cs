@@ -9,6 +9,7 @@ async Task Wait(Func<bool> condition)
     throw new IOException("Audio SDK fixture timed out");
 }
 AudioBusChecks.Run();
+await AudioRuntimeChecks.Run();
 var input = new PcmInputBuffer();
 input.Append([1,2]); input.Muted=true; input.Append([3,4]); input.Muted=false;
 var pcm = new short[4]; input.Read(pcm); Require(pcm.All(x=>x==0),"Muted PCM survived transition");
@@ -59,12 +60,18 @@ void Renderer(MediaDevice selected,Func<CancellationToken,short[]> next,Cancella
 await using(var monitor=new AudioMonitorOutput(Renderer,queueCapacity:2))
 {
     await monitor.SetAsync(new("fixture:speaker","Mock",MediaDeviceKind.Speaker));await entered.Task;
+    monitor.Push(new short[1024 * 2]);
+    try { monitor.Push(new short[1025 * 2]); throw new IOException("Direct monitor accepted more than 1024 stereo frames."); }
+    catch (ArgumentException error) when (error.ParamName == "samples") { }
     short[] block=[1,1];monitor.Push(block);Array.Clear(block);monitor.Push(new short[]{2,2});monitor.Push(new short[]{3,3});
     release.Set();await Wait(()=>frames.Count==2);
     Require(frames.Select(x=>x[0]).SequenceEqual(new short[]{2,3}),"Monitor queue did not drop oldest / own PCM");
     await monitor.SetAsync(new("fixture:second","Second",MediaDeviceKind.Speaker));
     monitor.Push(new short[]{4,4});await Wait(()=>frames.Count==3);
     Require(maxActive==1 && frames.Last()[0]==4,"Switch overlapped renderer sessions or kept stale blocks");
+    monitor.Push([7,7]);await Wait(()=>frames.Count==4);
+    monitor.Push([8,8]);await Wait(()=>frames.Count==5);
+    Require(frames.Select(x=>x[0]).SequenceEqual(new short[]{2,3,4,7,8}),"Monitor reused PCM retained by a host renderer");
     var longPcm=Enumerable.Repeat((short)6,4800).ToArray();
     var audioMixer=new HaishinKit.Mixer.MediaMixer(2,2,null,new MixerAudioFormat(48000,2));
     var sink=new Counter();audioMixer.RegisterOutput(monitor);audioMixer.RegisterOutput(sink);

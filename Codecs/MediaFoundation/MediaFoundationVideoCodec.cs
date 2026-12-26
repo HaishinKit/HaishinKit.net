@@ -27,6 +27,7 @@ internal sealed class MediaFoundationVideoCodec : MfCodec, IVideoEncoder
     internal static readonly Guid SequenceHeader = new("3c036de7-3ad0-4c9e-9216-ee6d6ac21cb3");
     private static readonly Guid GopSize = new("95f31b26-95a4-41aa-9303-246a7fc6eef1");
     private static readonly Guid BPictureCount = new("8d390aac-dc5c-4200-b57f-814d04babab2");
+    private MfVideoInput input;
 
     internal MediaFoundationVideoCodec(bool hevc, VideoEncoderSettings settings)
         : base(hevc ? HevcEncoder : Mf.VideoEncoder,
@@ -35,7 +36,32 @@ internal sealed class MediaFoundationVideoCodec : MfCodec, IVideoEncoder
                 settings.MaxBFrames, settings.GopSize, settings.H264Profile),
             preserveInputTimeline: settings.MaxBFrames > 0) { }
 
-    public byte[]? ReadSequenceHeader() => ReadSequenceHeader(Transform);
+    public byte[]? ReadSequenceHeader()
+    {
+        ObjectDisposedException.ThrowIf(Transform == 0, this);
+        return ReadSequenceHeader(Transform);
+    }
+
+    public IReadOnlyList<EncodedSample> Encode(ReadOnlySpan<byte> data, long time, long duration)
+    {
+        EncodedPacketWriter writer = default;
+        EncodeInto(data, time, duration, ref writer);
+        return writer.Owned;
+    }
+
+    internal void EncodeInto(ReadOnlySpan<byte> data, long time, long duration, ref EncodedPacketWriter writer)
+    {
+        input.EnsureActive(Transform, this);
+        Push(data, time, duration, ref writer);
+    }
+
+    public IReadOnlyList<EncodedSample> Drain()
+    {
+        if (!input.BeginDrain(Transform, this)) return [];
+        EncodedPacketWriter writer = default;
+        ReadPackets(ref writer);
+        return writer.Owned;
+    }
 
     int IVideoEncoder.SetTargetBitrate(int bitrate)
     {
@@ -43,14 +69,22 @@ internal sealed class MediaFoundationVideoCodec : MfCodec, IVideoEncoder
         return bitrate;
     }
 
-    internal void SetTargetBitrate(int bitrate) => SetTargetBitrate(Transform, bitrate);
+    internal void SetTargetBitrate(int bitrate)
+    {
+        input.EnsureActive(Transform, this);
+        SetTargetBitrate(Transform, bitrate);
+    }
 
     internal static void SetTargetBitrate(nint transform, int bitrate) =>
         Mf.SetCodecUInt32(transform, MeanBitrate, (uint)bitrate);
 
     private static readonly Guid ForceKeyFrame = new("398c1b98-8353-475a-9ef2-8f265d260345");
 
-    void IVideoEncoder.RequestKeyFrame() => RequestKeyFrame(Transform);
+    void IVideoEncoder.RequestKeyFrame()
+    {
+        input.EnsureActive(Transform, this);
+        RequestKeyFrame(Transform);
+    }
 
     internal static void RequestKeyFrame(nint transform) => Mf.SetCodecUInt32(transform, ForceKeyFrame, 1);
 

@@ -44,14 +44,13 @@ public sealed partial class SceneFile
         IReadOnlyDictionary<string, byte[]>? baseResources, SceneRights? baseRights) where T : class
     {
         ArgumentNullException.ThrowIfNull(root);
-        var resources = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-        var names = new HashSet<string>(StringComparer.Ordinal);
+        var resources = new ResourceCollector();
         var assets = new Dictionary<string, SceneAssetRights>(StringComparer.Ordinal);
         var ancestors = new HashSet<T>(ReferenceEqualityComparer.Instance);
-        long bytes = 0;
-        Add(baseResources ?? new Dictionary<string, byte[]>(), baseRights?.Validate().Assets ?? []);
+        Add(baseResources, baseRights?.Validate().Assets ?? []);
         var captured = Visit(root, 0);
-        return new SceneFile(captured, resources, new SceneRights(assets.Values.ToArray()) { Scene = baseRights?.Scene });
+        return new SceneFile(captured, resources, new SceneRights(assets.Values.ToArray()) { Scene = baseRights?.Scene },
+            allowExternalSources: true);
 
         ScreenObjectSnapshot Visit(T node, int depth)
         {
@@ -73,26 +72,9 @@ public sealed partial class SceneFile
             return value with { Children = capturedChildren };
         }
 
-        void Add(IReadOnlyDictionary<string, byte[]> incoming, IReadOnlyList<SceneAssetRights> declarations)
+        void Add(IReadOnlyDictionary<string, byte[]>? incoming, IReadOnlyList<SceneAssetRights> declarations)
         {
-            foreach (var (name, data) in incoming)
-            {
-                if (!IsResourceName(name) || data is null)
-                    throw new InvalidDataException("Scene capture contains an invalid resource.");
-                if (resources.TryGetValue(name, out var existing))
-                {
-                    if (!existing.AsSpan().SequenceEqual(data))
-                        throw new InvalidDataException("Scene capture contains conflicting bytes for a resource.");
-                    continue;
-                }
-                if (!names.Add(ResourceCaseKey(name)))
-                    throw new InvalidDataException("Scene capture contains colliding resource names.");
-                bytes += data.Length;
-                if (resources.Count >= MaximumResourceCount || bytes > MaximumResourceBytes)
-                    throw new InvalidDataException("Scene capture exceeds the resource limits.");
-                resources.Add(name, data);
-            }
-
+            resources.AddRange(incoming, allowIdentical: true);
             foreach (var asset in declarations)
             {
                 if (asset is null || string.IsNullOrWhiteSpace(asset.Id))

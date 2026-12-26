@@ -3,6 +3,42 @@ using HaishinKit.Mixer;
 using HaishinKit.Streaming;
 using RtmpMonitor;
 
+if (args is ["--decoder-drain"])
+{
+    HardwareDecoderDrainCheck.Run();
+    return;
+}
+
+if (args is ["--hardware-drain"])
+{
+    HardwareDrainCheck.Run();
+    return;
+}
+
+if (args is ["--hardware-timing"])
+{
+    HardwareTimingCheck.Run();
+    return;
+}
+
+if (args is ["--av1-timing"])
+{
+    SoftwareTimingCheck.RunAv1();
+    return;
+}
+
+if (args is ["--av1-sdr"] or ["--av1-sdr", "--compare-hkaom"])
+{
+    Av1SdrCheck.Run(args.Length == 2);
+    return;
+}
+
+if (args is ["--vpx-timing"])
+{
+    SoftwareTimingCheck.RunVpx();
+    return;
+}
+
 var settings = new VideoEncoderSettings(1280, 720, 30, 1_800_000) { MaxBFrames = 2 };
 static void Reject<T>(VideoEncoderSettings settings, string? factory = "media-foundation",
     VideoStreamCodec codec = VideoStreamCodec.H264AnnexB) where T : Exception
@@ -46,6 +82,8 @@ foreach (var (backend, codec) in CodecCapabilities.HardwareEncoders)
     else Reject<NotSupportedException>(invalid, expected, codec);
 }
 Console.WriteLine("PASS: shared encoder API and explicit B-frame selection guards.");
+
+if (args.Contains("--software-drain")) SoftwareDrainCheck.Run();
 
 // Direct Vulkan registration must trigger the WHIP probe even on a target with
 // no Vulkan entry in HardwareEncoders. This check does not open a GPU session.
@@ -112,6 +150,7 @@ if (args.Contains("--require-b-frames"))
                 samples.AddRange(encoder.Encode(pixels, start + i * duration, duration));
             }
             samples.AddRange(encoder.Drain());
+            CheckDrained(encoder, pixels, start + count * duration, duration);
             var pts = samples.Select(s => s.Timestamp).ToArray();
             if (samples.Count != count || !pts.Order().SequenceEqual(Enumerable.Range(0, count).Select(i => start + i * duration)) ||
                 pts.SequenceEqual(pts.Order()) || samples.Any(s => s.Data.Length == 0 || !s.DecodeTimestamp.HasValue) ||
@@ -148,6 +187,7 @@ foreach (var codec in new[] { VideoStreamCodec.H264AnnexB, VideoStreamCodec.Hevc
         packets.AddRange(encoder.Encode(frame, start + i * duration, duration));
     }
     packets.AddRange(encoder.Drain());
+    CheckDrained(encoder, frame, start + count * duration, duration);
     if (packets.Count != count || packets[0].Timestamp != start || packets.Any(p => p.Data.Length == 0))
         throw new Exception("Media Foundation lost frames or shifted the first PTS.");
     var pts = packets.Select(p => p.Timestamp).ToArray();
@@ -168,6 +208,14 @@ foreach (var codec in new[] { VideoStreamCodec.H264AnnexB, VideoStreamCodec.Hevc
 #else
     throw new PlatformNotSupportedException("Use the net10.0-windows target.");
 #endif
+}
+
+static void CheckDrained(IVideoEncoder encoder, byte[] pixels, long time, long duration)
+{
+    if (encoder.Drain().Count != 0) throw new IOException("Repeated drain duplicated output.");
+    try { encoder.Encode(pixels, time, duration); }
+    catch (InvalidOperationException) { return; }
+    throw new IOException("Encoder accepted another picture after drain.");
 }
 
 void CheckStartup(string[] args, bool local, bool smoke)

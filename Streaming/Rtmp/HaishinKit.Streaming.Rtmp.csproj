@@ -3,5 +3,10 @@
   <PropertyGroup>
     <Description>RTMP, RTMPS and Enhanced RTMP publishing and playback.</Description>
     <PackageTags>HaishinKit;streaming;RTMP;RTMPS;EnhancedRTMP</PackageTags>
+    <DefineConstants>$(DefineConstants);HK_RTMP</DefineConstants>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Codecs/Av1Obu.cs" Link="Av1Obu.cs" />
+    <Compile Include="../../Codecs/LengthPrefixedNal.cs" Link="LengthPrefixedNal.cs" />
+  </ItemGroup>
 </Project>

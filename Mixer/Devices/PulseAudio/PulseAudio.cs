@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using HaishinKit.Mixer.Audio;
 
 namespace HaishinKit.Mixer.Devices;
 
@@ -47,28 +48,26 @@ internal sealed class PulseAudio : IDisposable
         }
     }
 
-    public static IReadOnlyList<MediaDevice> ListDevices()
+    internal static IReadOnlyList<MediaDevice> Discover(EndpointDiscovery scan, MediaDeviceKind[] kinds)
     {
-        try
+        var devices = new List<MediaDevice>();
+        scan.Probe("PulseAudio", () =>
         {
             using var client = new PulseAudio(default);
-            var devices = new List<MediaDevice>();
-            client.Enumerate(MediaDeviceKind.Microphone, devices);
-            client.Enumerate(MediaDeviceKind.Speaker, devices);
-            return devices;
-        }
-        catch (Exception e) when (e is IOException or TimeoutException or DllNotFoundException or EntryPointNotFoundException)
-        {
-            return [];
-        }
+            foreach (var kind in kinds)
+                scan.Probe("PulseAudio", () => client.Enumerate(kind, devices), kind);
+        }, kinds);
+        return devices;
     }
 
     private void Enumerate(MediaDeviceKind kind, List<MediaDevice> devices)
     {
         // The name, index and description form the common prefix of pa_source_info and pa_sink_info.
+        bool completed = false;
         InfoCallback callback = (_, info, end, _) =>
         {
-            if (end != 0 || info == 0) return;
+            if (end != 0) { completed = end > 0; return; }
+            if (info == 0) return;
             var head = Marshal.PtrToStructure<DeviceInfo>(info);
             string? name = Marshal.PtrToStringUTF8(head.Name);
             if (string.IsNullOrEmpty(name) || (kind == MediaDeviceKind.Microphone &&
@@ -86,6 +85,7 @@ internal sealed class PulseAudio : IDisposable
             pa_operation_unref(op);
             GC.KeepAlive(callback);
         }
+        if (!completed) throw new IOException("PulseAudio device discovery failed.");
     }
 
     private void Connect(string? name, bool recording, CancellationToken token)
@@ -102,59 +102,71 @@ internal sealed class PulseAudio : IDisposable
         WaitFor(() => pa_stream_get_state(stream) == StreamReady, token);
     }
 
-    public static void Read(string name, Action<short[]> receive, CancellationToken token)
+    public static void Read(string name, Action<short[]> receive, CancellationToken token) =>
+        Capture(name, pcm => receive(pcm.Array!), token, reuseBuffer: false);
+
+    internal static void ReadSession(string name, Action<ReadOnlySpan<short>> receive, CancellationToken token) =>
+        Capture(name, pcm => receive(pcm.AsSpan()), token, reuseBuffer: true);
+
+    private static void Capture(string name, Action<ArraySegment<short>> receive, CancellationToken token, bool reuseBuffer)
     {
         using var client = new PulseAudio(token);
         client.Connect(name, true, token);
-        while (!token.IsCancellationRequested)
+        // Pump polls libpulse and waits up to 3 ms when idle. Check the session
+        // directly because CancelAsync may still be dispatching callbacks.
+        bool timedOut = false;
+        MicrophoneTimeout.ReadCore(receive, token, deliver =>
         {
-            client.Pump(token);
-            if (pa_stream_peek(client.stream, out var data, out var bytes) < 0)
-                throw new IOException("PulseAudio input failed.");
-            if (bytes == 0) continue;
-            if (bytes % 4 != 0) throw new IOException("Unaligned PulseAudio frame.");
-            short[] pcm = new short[checked((int)(bytes / 2))];
-            if (data != 0) Marshal.Copy(data, pcm, 0, pcm.Length);
-            if (pa_stream_drop(client.stream) < 0) throw new IOException("PulseAudio input failed.");
-            receive(pcm);
-        }
+            short[] scratch = [];
+            while (!token.IsCancellationRequested && !Volatile.Read(ref timedOut))
+            {
+                client.Pump(token);
+                if (pa_stream_peek(client.stream, out var data, out var bytes) < 0)
+                    throw new IOException("PulseAudio input failed.");
+                if (bytes == 0) continue;
+                if (bytes % 4 != 0) throw new IOException("Unaligned PulseAudio frame.");
+                int count = checked((int)(bytes / sizeof(short)));
+                var samples = scratch;
+                if (samples.Length < count)
+                {
+                    samples = new short[count];
+                    if (reuseBuffer && bytes <= MicrophoneTimeout.MaximumRetainedBytes) scratch = samples;
+                }
+                var pcm = new ArraySegment<short>(samples, 0, count);
+                if (data != 0) Marshal.Copy(data, samples, 0, count);
+                else pcm.AsSpan().Clear(); // A hole is silence even after non-silent input.
+                if (pa_stream_drop(client.stream) < 0) throw new IOException("PulseAudio input failed.");
+                deliver(pcm);
+            }
+        }, () => Volatile.Write(ref timedOut, true), TimeProvider.System, static pcm => pcm.Count != 0);
     }
 
     public static unsafe void Play(string? name, Func<CancellationToken,short[]> next, CancellationToken token)
     {
         using var client = new PulseAudio(token);
         client.Connect(name, false, token);
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
-        while (!token.IsCancellationRequested)
+        // Pump already waits up to 3 ms when idle.
+        using var source = new SpeakerSource(next, token, 0, () => client.Pump(token));
+        source.Run(pcm =>
         {
-            // The producer can wait indefinitely for incoming audio. Keep servicing the
-            // PulseAudio loop on its owner thread and interrupt that wait on disconnect.
-            var request = Task.Run(() => next(stop.Token), stop.Token);
-            try
-            {
-                while (!request.IsCompleted) client.Pump(token);
-            }
-            catch
-            {
-                stop.Cancel();
-                ((Task)request).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
-                throw;
-            }
-            short[] pcm = request.GetAwaiter().GetResult();
-            if (pcm.Length == 0 || pcm.Length % 2 != 0) throw new ArgumentException("Expected stereo PCM16.", nameof(next));
-            for (int offset = 0; offset < pcm.Length;)
+            var progress = new SpeakerWriteProgress(pcm, nameof(next));
+            while (progress.HasRemaining)
             {
                 client.Pump(token);
                 nuint space = pa_stream_writable_size(client.stream);
                 if (space == nuint.MaxValue) throw new IOException("PulseAudio output unavailable.");
-                int count = (int)Math.Min((nuint)(pcm.Length - offset), space / 2) & ~1;
-                if (count == 0) continue;
-                fixed (short* samples = &pcm[offset])
-                    if (pa_stream_write(client.stream, samples, (nuint)count * 2, 0, 0, 0) < 0)
+                var chunk = progress.Writable(space / SpeakerWriteProgress.BytesPerFrame, out uint frames);
+                if (chunk.IsEmpty)
+                {
+                    progress.WaitMilliseconds("PulseAudio", token);
+                    continue;
+                }
+                fixed (short* samples = chunk)
+                    if (pa_stream_write(client.stream, samples, (nuint)frames * SpeakerWriteProgress.BytesPerFrame, 0, 0, 0) < 0)
                         throw new IOException("PulseAudio write failed.");
-                offset += count;
+                progress.Advance(frames);
             }
-        }
+        });
     }
 
     public void Dispose()

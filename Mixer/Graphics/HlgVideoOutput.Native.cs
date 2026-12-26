@@ -11,6 +11,31 @@ public sealed partial class HlgVideoOutput
     // Limit extra device storage for host images, separately from the decoder window.
     const int MaximumUploadBytes = 256 * 1024 * 1024;
     long retryUploadAt, retryCompositionAt;
+    volatile GpuVideoDiagnostic? lastGpuComposition;
+
+    /// <summary>Why the last scene evaluated for native input by <see cref="MediaSendQueue.SendHlg"/>
+    /// needed packed composition. Null initially, when <see cref="PreferGpuFrames"/> is disabled
+    /// and after native composition or direct P010 handoff succeeds. Safe to read from another thread.</summary>
+    /// <remarks>Updated before submission to a GPU sink, including for SDR conversion. Explicit packed
+    /// composition reports PackedInputRequired. Direct GPU packets, sinks without GPU input and standalone
+    /// Compose or ComposeSurface calls leave it unchanged. Output readback requests are tracked separately
+    /// by <see cref="MediaSendQueue.LastGpuReadbackDiagnostic"/>.</remarks>
+    public GpuVideoDiagnostic? LastGpuCompositionDiagnostic => lastGpuComposition;
+
+    // Reuse decisions that can recur at frame rate. Never retain the scene itself.
+    static readonly GpuVideoDiagnostic TooManyLayers = new(GpuVideoStage.Composition,
+        GpuVideoFailure.LayerLimitExceeded, "Native HLG composition accepts at most 128 layers.");
+    static readonly GpuVideoDiagnostic VulkanInput = new(GpuVideoStage.Composition,
+        GpuVideoFailure.Unsupported, "This native compositor cannot import Vulkan playback buffers.");
+    static readonly GpuVideoDiagnostic UploadBudget = new(GpuVideoStage.Upload,
+        GpuVideoFailure.UploadBudgetExceeded, "Host images and masks exceed the 256 MiB upload budget.");
+    static readonly GpuVideoDiagnostic UploadUnavailable = new(GpuVideoStage.Upload,
+        GpuVideoFailure.Unsupported, "The output has no compatible device for host uploads.");
+    static readonly GpuVideoDiagnostic UploadDeferred = new(GpuVideoStage.Upload,
+        GpuVideoFailure.RetryDeferred, "Waiting to retry host uploads after a native scene failure.");
+    static readonly GpuVideoDiagnostic CompositionDeferred = new(GpuVideoStage.Composition,
+        GpuVideoFailure.RetryDeferred, "Waiting to retry native composition after an output requested readback.");
+
 #if WINDOWS
     readonly DxgiVideoDevice? uploadDevice;
 #else
@@ -38,50 +63,44 @@ public sealed partial class HlgVideoOutput
 
     internal GpuVideoFrame? RetainInput(ReadOnlySpan<VideoLayer> scene, out bool composed)
     {
+        var (frame, diagnostic) = TryRetainInput(scene, out composed);
+        lastGpuComposition = diagnostic;
+        return frame;
+    }
+
+    (GpuVideoFrame? Frame, GpuVideoDiagnostic? Diagnostic) TryRetainInput(ReadOnlySpan<VideoLayer> scene, out bool composed)
+    {
         composed = false;
-        if (!PreferGpuFrames) return null;
+        if (!PreferGpuFrames) return default;
         if (vulkanEncoder)
         {
-            if (Environment.TickCount64 < retryCompositionAt) return null;
-            var picture = Compositor.TryComposeVulkanFrame(width, height, scene);
+            if (Environment.TickCount64 < retryCompositionAt) return (null, CompositionDeferred);
+            var picture = Compositor.TryComposeVulkanFrame(width, height, scene, out var diagnostic);
             composed = picture != null;
-            return picture;
+            return (picture, diagnostic);
         }
-        if (scene.Length is < 1 or > 128)
-        {
-#if !WINDOWS
-            ReleaseUploads();
-#endif
-            return null;
-        }
-        foreach (ref readonly var layer in scene)
-        {
-            if (!GpuPlaybackDecoderFactory.HasVulkanBuffer(layer)) continue;
-#if !WINDOWS
-            ReleaseUploads();
-#endif
-            return null;
-        }
-        ref readonly var first = ref scene[0];
-        if (scene.Length == 1 && first is { Format: VideoLayerFormat.P010HlgBt2020, X: 0, Y: 0, Opacity: 255, CornerRadius: 0 } &&
-            first.Alpha.IsEmpty && first.Width == width && first.Height == height &&
-            first.DrawWidth == width && first.DrawHeight == height && GpuPlaybackDecoderFactory.Retain(first) is { } single)
-        {
-#if !WINDOWS
-            ReleaseUploads();
-#endif
-            return single;
-        }
-        if (Compositor.Mode != VideoCompositorMode.Auto || Environment.TickCount64 < retryCompositionAt) return null;
-
-        int count = 0;
+        var stage = GpuVideoStage.Composition;
 #if !WINDOWS
         int reusable = 0;
 #endif
         try
         {
+            // Apply the input limit and validate every layer, including those covered by
+            // the last opaque canvas. Only the remaining layers need device resources.
+            if (scene.Length is < 1 or > 128) return (null, scene.IsEmpty ? null : TooManyLayers);
+            int background = Nv12Compositor.ValidateAndFindBackground(width, height, scene, default, hlg: true);
+            if (background > 0) scene = scene[background..];
+            foreach (ref readonly var layer in scene)
+                if (GpuPlaybackDecoderFactory.HasVulkanBuffer(layer)) return (null, VulkanInput);
+
+            if (scene.Length == 1 && background >= 0 && scene[0].Format == VideoLayerFormat.P010HlgBt2020 &&
+                GpuPlaybackDecoderFactory.Retain(scene[0]) is { } single)
+                return (single, null);
+            if (Compositor.Mode != VideoCompositorMode.Auto) return (null, VideoCompositor.PackedInputRequired);
+            if (Environment.TickCount64 < retryCompositionAt) return (null, CompositionDeferred);
+
 #if !WINDOWS
-            if (OperatingSystem.IsMacOS() && !AppleVideoFrame.SupportsScenes) return null;
+            if (OperatingSystem.IsMacOS() && AppleVideoFrame.SceneDiagnostic is { } failure) return (null, failure);
             bool requiresCompute = false;
             if (OperatingSystem.IsLinux())
             {
@@ -97,30 +116,29 @@ public sealed partial class HlgVideoOutput
             }
 #endif
             if (nativeLayers.Length < scene.Length) Array.Resize(ref nativeLayers, scene.Length);
-            // Retain the complete scene before allocating uploads. This also keeps a late
+            using var inputs = new OwnedGpuLayers(scene, nativeLayers);
+            // Retain the remaining scene before allocating uploads. This also keeps a late
             // decoder image from being evicted while earlier host layers are uploaded.
             int remaining = MaximumUploadBytes;
-            foreach (ref readonly var layer in scene)
+            for (int i = 0; i < scene.Length; i++)
             {
-                Nv12Compositor.ValidateLayer(layer, default, hlg: true);
+                ref readonly var layer = ref scene[i];
                 // Even a retained decoder image uploads its host alpha plane.
                 remaining -= layer.Alpha.Length;
-                if (remaining < 0) return null;
-                if (GpuPlaybackDecoderFactory.Retain(layer) is { } image)
-                    nativeLayers[count] = new(image, layer);
-                else
-                    remaining -= layer.Pixels.Length;
-                count++;
-                if (remaining < 0) return null;
+                if (remaining < 0) return (null, UploadBudget);
+                if (!inputs.TryRetain(i)) remaining -= layer.Pixels.Length;
+                if (remaining < 0) return (null, UploadBudget);
             }
             bool needsUpload = remaining < MaximumUploadBytes;
-            if (needsUpload && Environment.TickCount64 < retryUploadAt) return null;
+            if (needsUpload && Environment.TickCount64 < retryUploadAt) return (null, UploadDeferred);
 #if !WINDOWS
-            if (OperatingSystem.IsLinux() && !Compositor.PrepareLinuxComposition(width, height, requiresCompute)) return null;
+            if (OperatingSystem.IsLinux() && Compositor.PrepareLinuxComposition(width, height, requiresCompute) is { } unavailable)
+                return (null, unavailable);
 #endif
-            for (int i = 0; i < count; i++)
+            stage = GpuVideoStage.Upload;
+            for (int i = 0; i < scene.Length; i++)
             {
-                if (nativeLayers[i].Frame != null)
+                if (inputs.Layers[i].Frame != null)
                 {
 #if !WINDOWS
                     if (i < uploads.Length)
@@ -131,20 +149,21 @@ public sealed partial class HlgVideoOutput
 #endif
                     continue;
                 }
-                ref readonly var layer = ref scene[i];
-                var image = Upload(layer, i);
-                if (image == null) return null;
-                nativeLayers[i] = new(image, layer);
+                var image = Upload(scene[i], i);
+                if (image == null) return (null, UploadUnavailable);
+                inputs.Adopt(i, image);
+                GpuPlaybackDecoderFactory.CountReupload(scene[i].Pixels);
             }
-            var result = Compositor.TryComposeGpu(width, height, nativeLayers.AsSpan(0, count));
+            stage = GpuVideoStage.Composition;
+            var result = Compositor.TryComposeGpu(width, height, inputs.Layers, out var diagnostic);
             // Recoverable compute or import failures also return null. Avoid uploading
             // the same scene at full frame rate when the device cannot composite it.
             composed = result != null;
             if (!composed && needsUpload) retryUploadAt = Environment.TickCount64 + 1000;
 #if !WINDOWS
-            if (result != null) reusable = count;
+            if (result != null) reusable = scene.Length;
 #endif
-            return result;
+            return (result, diagnostic);
         }
         catch (Exception error) when (GpuVideoCapabilities.Recoverable(error))
         {
@@ -152,19 +171,11 @@ public sealed partial class HlgVideoOutput
             // can still use the compositor immediately.
             retryUploadAt = Environment.TickCount64 + 1000;
             // No submission yet. The original scene is still available for packed composition.
-            return null;
+            return (null, GpuVideoDiagnostic.From(stage, error, GpuVideoDevices.SelectedId));
         }
-        finally
-        {
-            for (int i = 0; i < count; i++)
-            {
-                nativeLayers[i].Frame?.Dispose();
-                nativeLayers[i] = default;
-            }
 #if !WINDOWS
-            ReleaseUploads(reusable);
+        finally { ReleaseUploads(reusable); }
 #endif
-        }
     }
 
     GpuVideoFrame? Upload(in VideoLayer layer, int index)

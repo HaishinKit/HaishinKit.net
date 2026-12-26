@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using HaishinKit.Mixer;
 using HaishinKit.Mixer.Screens;
 using HaishinKit.Mixer.Video;
@@ -33,7 +34,32 @@ internal static class TestSignalValidation
         Check(screen.RemoveChild(id) && screen.VideoAt(4).Length == 1 && screen.AudioAt(0, 960).IsEmpty,
             "removing a signal must stop both streams");
         Check(new TestSignal().GetVideo(0).Pixels.Span.SequenceEqual(first), "original mixer API");
+        CheckFrameLabels(signal);
         Console.WriteLine("PASS: screen test signal placement, cadence, stereo timing, visibility, mute and removal");
+    }
+
+    private static void CheckFrameLabels(TestSignalScreenObject signal)
+    {
+        // Luma rows covering the original full-size and compact labels.
+        static string LabelHash(ScreenFrame frame) =>
+            Convert.ToHexString(SHA256.HashData(frame.Pixels.Span.Slice(28 * frame.Width, 28 * frame.Width)));
+
+        var frame = signal.GetVideo(0);
+        Check(LabelHash(frame) == "91890938CC61FE756FB5EC8C9181128A29B11823A2A3B20B4F5E297BDEA7054B",
+            "first frame label");
+        var fastest = new TestSignalScreenObject(outputFrameRate: 1, patternFrameRate: 240);
+        Check(LabelHash(fastest.GetVideo(long.MaxValue)) == "CACB39C0E2F663EE40331C35930B4BF04A7C3D5CE0661B700361CB816C76712A",
+            "largest pattern index label");
+
+        // Advance by two ticks on the 60 fps timeline so every call redraws the label.
+        const int warmup = 32, frames = 256;
+        for (int i = 0; i < warmup; i++) signal.GetVideo(2 * i);
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = warmup; i < warmup + frames; i++)
+            Check(ReferenceEquals(signal.GetVideo(2 * i), frame), "frame reuse");
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Check(allocated == 0, $"labeled video allocated {allocated} bytes");
+        Console.WriteLine($"PASS: test signal labels and frame reuse, {allocated} B / {frames} frames");
     }
 
     private static void Check(bool passed, string message)

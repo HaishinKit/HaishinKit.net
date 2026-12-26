@@ -1,25 +1,24 @@
 using HaishinKit.Mixer.Screens;
 using HaishinKit.Mixer.Screens.WebView.MacOS;
-var local = new Uri("http://127.0.0.1:8012/overlay");
-var remote = new Uri("https://overlay.example/");
-bool Allowed(string value, Uri origin) => WebKitBrowserSource.IsNavigationAllowed(new Uri(value, UriKind.RelativeOrAbsolute), origin);
-if (!Allowed(local.AbsoluteUri, local) || !Allowed(remote.AbsoluteUri, remote) ||
-    Allowed("http://127.0.0.1:8013/", local) || Allowed("https://127.0.0.1:8012/", local) ||
-    Allowed("http://localhost:8012/", local) || Allowed(remote.AbsoluteUri, local) || Allowed(local.AbsoluteUri, remote) ||
-    Allowed("file:///tmp/fixture", remote) || Allowed("http://overlay.example/", remote) ||
-    Allowed("https://user@overlay.example/", remote) || Allowed("relative", remote)) throw new IOException("WebKit source origin policy changed");
+
+WebViewNavigationCheck.Run(WebKitBrowserSource.IsNavigationAllowed);
+WebViewLifetimeCheck.Run();
 if (OperatingSystem.IsMacOS())
 {
     foreach (var value in new[] { "", "file:///tmp/fixture", "http://overlay.example/" })
     {
-        var source = new WebViewScreenObject(new WebKitBrowserSource(value, "", 64, 64));
+        var webKit = new WebKitBrowserSource(value, "", 64, 64);
+        var error = webKit.Status;
+        var source = new WebViewScreenObject(webKit);
         if (!source.Completion.IsCompleted || source.Latest != null) throw new IOException("Invalid source started capture");
         source.Dispose(); source.Dispose(); await source.DisposeAsync();
+        if (webKit.Status != error || source.Status != "Inactive")
+            throw new IOException("WebKit disposal changed the input error or wrapper status");
     }
 }
 else
 {
-    try { using var source = new WebKitBrowserSource(remote.AbsoluteUri, "", 64, 64); throw new IOException("WebKit started on unsupported OS"); }
+    try { using var source = new WebKitBrowserSource("https://overlay.example/", "", 64, 64); throw new IOException("WebKit started on unsupported OS"); }
     catch (PlatformNotSupportedException) { }
 }
 Console.WriteLine("PASS: SDK WebKit origin policy, rejected source completion and repeated asynchronous disposal");

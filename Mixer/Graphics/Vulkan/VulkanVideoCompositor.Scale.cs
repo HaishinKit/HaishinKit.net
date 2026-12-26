@@ -12,7 +12,7 @@ public sealed unsafe partial class VulkanVideoCompositor
     private Picture? Scale(Picture source, int width, int height)
     {
         // Storage-buffer reads are word-sized even for tightly packed decoder images.
-        if (failed || disposed || hlg || source.Buffer.Size < ((source.ByteCount + 3) & ~3))
+        if (Unavailable || disposed || hlg || source.Buffer.Size < ((source.ByteCount + 3) & ~3))
             return null;
         int size = checked((width * height * 3 / 2 + 3) & ~3);
         if (size > maxStorageBytes || Groups(size) > maxDispatchGroups) return null;
@@ -22,12 +22,13 @@ public sealed unsafe partial class VulkanVideoCompositor
             const int budget = 128 * 1024 * 1024;
             if (scaleBytes + size > budget)
             {
-                foreach (var spare in scaleSpares.Values)
+                foreach (var (key, spare) in scaleSpares)
                 {
+                    // Leave the remaining entries and their budget intact if disposal fails.
+                    scaleSpares.Remove(key);
                     scaleBytes -= spare.Size;
-                    spare.Dispose();
+                    ReleaseBuffer(spare);
                 }
-                scaleSpares.Clear();
                 if (scaleBytes + size > budget) return null;
             }
             buffer = new VulkanBuffer(vk, device, physicalDevice, size, hostVisible: true, transfer: true);
@@ -44,7 +45,7 @@ public sealed unsafe partial class VulkanVideoCompositor
         catch
         {
             scaleBytes -= buffer.Size;
-            buffer.Dispose();
+            ReleaseBuffer(buffer);
             throw;
         }
     }
@@ -55,7 +56,7 @@ public sealed unsafe partial class VulkanVideoCompositor
         {
             if (scaleSpares.Count < 12 && scaleSpares.TryAdd(buffer.Size, buffer)) return;
             scaleBytes -= buffer.Size;
-            buffer.Dispose();
+            ReleaseBuffer(buffer, duringDispose: true);
         }
     }
 }

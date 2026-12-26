@@ -8,5 +8,6 @@
   <ItemGroup>
     <ProjectReference Include="../../HaishinKit.csharp.csproj" />
     <Compile Include="../HevcSdrFixture.cs" />
+    <Compile Include="../PlaybackPictureReuseCheck.cs" />
   </ItemGroup>
 </Project>

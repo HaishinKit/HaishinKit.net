@@ -26,7 +26,10 @@ public sealed class WindowsPipeVirtualCameraConnector : IVirtualCameraConnector
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         ArgumentNullException.ThrowIfNull(format);
-        lease.Wait(cancellationToken);
+        return VirtualCameraConnection.Open(lease, cancellationToken, () => OpenPipe(format, cancellationToken));
+    }
+    Connection OpenPipe(VirtualCameraVideoFormat format, CancellationToken cancellationToken)
+    {
         NamedPipeServerStream? pipe = null; IDisposable? activation = null;
         try
         {
@@ -40,35 +43,38 @@ public sealed class WindowsPipeVirtualCameraConnector : IVirtualCameraConnector
                 PipeOptions.Asynchronous, 0, 64 * 1024, acl);
             cancellationToken.ThrowIfCancellationRequested();
             activation = activate?.Invoke();
-            return new Connection(pipe, activation, lease, format, width, height);
+            return new Connection(pipe, activation, format, width, height);
         }
-        catch { try { activation?.Dispose(); } finally { try { pipe?.Dispose(); } finally { lease.Release(); } } throw; }
+        catch
+        {
+            try { activation?.Dispose(); }
+            finally { pipe?.Dispose(); }
+            throw;
+        }
     }
-    sealed class Connection : IVirtualCameraConnection
+    sealed class Connection : VirtualCameraConnection
     {
         readonly NamedPipeServerStream pipe;
         readonly IDisposable? activation;
-        readonly SemaphoreSlim lease;
         readonly Nv12Compositor compositor = new();
         readonly VideoLayer[] layers = new VideoLayer[1];
         readonly int width, height;
         readonly byte[]? frame;
         readonly VirtualCameraVideoFormat input;
         readonly int x, y, drawWidth, drawHeight;
-        int disposed;
-        public bool RepeatLastFrame => true;
-        public Connection(NamedPipeServerStream pipe, IDisposable? activation, SemaphoreSlim lease, VirtualCameraVideoFormat input, int width, int height)
+        public override bool RepeatLastFrame => true;
+        public Connection(NamedPipeServerStream pipe, IDisposable? activation, VirtualCameraVideoFormat input, int width, int height)
         {
-            this.pipe = pipe; this.activation = activation; this.lease = lease; this.input = input;
+            this.pipe = pipe; this.activation = activation; this.input = input;
             this.width = width; this.height = height;
             if (input.Width != width || input.Height != height) frame = new byte[width * height * 3 / 2];
             double scale = Math.Min((double)width / input.Width, (double)height / input.Height);
             drawWidth = Math.Max(2, (int)(input.Width * scale) & ~1); drawHeight = Math.Max(2, (int)(input.Height * scale) & ~1);
             x = ((width - drawWidth) / 2) & ~1; y = ((height - drawHeight) / 2) & ~1;
         }
-        public bool Write(ReadOnlyMemory<byte> nv12, CancellationToken token)
+        public override bool Write(ReadOnlyMemory<byte> nv12, CancellationToken token)
         {
-            ObjectDisposedException.ThrowIf(disposed != 0, this);
+            ThrowIfDisposed();
             if (nv12.Length != input.FrameBytes) throw new ArgumentException("Unexpected input frame.", nameof(nv12));
             ReadOnlyMemory<byte> output = nv12;
             if (frame != null)
@@ -87,10 +93,10 @@ public sealed class WindowsPipeVirtualCameraConnector : IVirtualCameraConnector
                 return false;
             }
         }
-        public void Dispose()
+        protected override void Close()
         {
-            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-            try { pipe.Dispose(); } finally { try { activation?.Dispose(); } finally { lease.Release(); } }
+            try { pipe.Dispose(); }
+            finally { activation?.Dispose(); }
         }
     }
 }

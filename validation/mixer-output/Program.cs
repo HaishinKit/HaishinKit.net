@@ -7,29 +7,40 @@ using HaishinKit.Streaming;
 
 var avc = VideoStreamCodec.H264AnnexB;
 var options = new VideoEncoderSettings(640, 360, 30, 1_800_000) { GopSize = 60 };
-var order = OperatingSystem.IsWindows() ? new[] { "media-foundation", "nvenc", "vulkan" } :
-    OperatingSystem.IsLinux() ? ["vaapi", "nvenc", "vulkan"] : OperatingSystem.IsMacOS() ? ["video-toolbox"] : [];
+// A Windows-targeted build on a non-Windows host has no native SDR encoder candidates.
+#if WINDOWS
+string[] order = OperatingSystem.IsWindows() ? ["media-foundation", "nvenc", "vulkan"] : [];
+#else
+string[] order = OperatingSystem.IsLinux() ? ["vaapi", "nvenc", "vulkan"] : OperatingSystem.IsMacOS() ? ["video-toolbox"] : [];
+#endif
 Check(CodecCapabilities.GetPublishingHardware(avc, options).SequenceEqual(order));
 Check(!CodecCapabilities.GetPublishingHardware(avc, options, hlg: true).Any());
 Check(!CodecCapabilities.GetPublishingHardware(avc, options with { MaxBFrames = 1 }).Any());
 Check(!CodecCapabilities.GetPublishingHardware(VideoStreamCodec.HevcAnnexB, options, hlg: true).Contains("x265"));
 
-if (args is ["--automatic" or "--fallback" or "--standard"])
+if (args is ["--automatic" or "--fallback" or "--standard" or "--automatic-tracks" or "--fallback-tracks"])
 {
     // Run each scenario in a fresh process. Reject only the first native lookup,
     // leaving the standard VideoToolbox route available after a hardware failure.
     if (!OperatingSystem.IsMacOS()) throw new PlatformNotSupportedException("Run with libhkvt on macOS.");
-    bool reject = args[0] == "--fallback";
+    bool reject = args[0] is "--fallback" or "--fallback-tracks";
     int faults = 0;
     if (reject)
         System.Runtime.InteropServices.NativeLibrary.SetDllImportResolver(typeof(CodecCapabilities).Assembly,
             (name, _, _) => name == "hkvt" && Interlocked.Increment(ref faults) == 1
                 ? throw new DllNotFoundException("Test hardware initialization failure") : IntPtr.Zero);
+#if !WINDOWS
+    if (args[0] is "--automatic-tracks" or "--fallback-tracks")
+    {
+        AutomaticTrackChecks.Run(reject);
+        return;
+    }
+#endif
     var source = new MediaMixer(640, 360, null, new MixerAudioFormat(48_000, 1));
     if (args[0] == "--automatic")
     {
-        Check(CodecCapabilities.ProbePublishingEncoder(avc, options, false, out var selected).Available &&
-            selected == "video-toolbox");
+        Check(CodecCapabilities.ProbePublishingEncoder(avc, options, false, out var selected, out var failures).Available &&
+            selected == "video-toolbox" && failures.Count == 0);
         Check(CodecCapabilities.ProbePublishingEncoder(VideoStreamCodec.HevcAnnexB, options, true, out selected).Available &&
             selected == "video-toolbox");
     }
@@ -46,6 +57,13 @@ if (args is ["--automatic" or "--fallback" or "--standard"])
     }, encoding, default, audioRegistry: audio))
     {
         Check(live.SelectedVideoHardware == (args[0] == "--automatic" ? "video-toolbox" : null));
+        Check(args[0] switch
+        {
+            "--automatic" => live.VideoEncoderSelection is { Backend: "video-toolbox", Hlg: false, Failures.Count: 0 },
+            "--fallback" => live.VideoEncoderSelection is { Backend: null, Failures:
+                [{ Backend: "video-toolbox", Reason: GpuVideoFailure.LibraryMissing }] },
+            _ => live.VideoEncoderSelection == null
+        });
         Check(capture.Video.Count == 0);
         if (args[0] == "--automatic")
             Check(capture.Format is { Video.DecoderConfiguration.IsEmpty: false });
@@ -245,7 +263,7 @@ void MixAudio(int samples, short value, int start)
 
 using (var output = Start())
 {
-    Check(output.SelectedVideoHardware == null); // User registration wins.
+    Check(output.SelectedVideoHardware == null && output.VideoEncoderSelection == null); // User registration wins.
     Check(session.Format is { Video: { Width: 160, Height: 96, FrameRate: 30 }, Audio: { Channels: 1 } });
     Check(videoFactory.Settings is { GopSize: 30, H264Profile: 100, H264Level: 32 });
     Check(output.Session.GetStatisticsSnapshot()?.Media?.Encoding?.EncoderVideoTargetBitrate is null);
@@ -474,6 +492,7 @@ foreach (var tracks in new[] { MediaRecordingTracks.Video, MediaRecordingTracks.
         AudioBitrate: audio ? 128_000 : 0), tracks, default, videoRegistry, audioRegistry);
     using (recording)
     {
+        Check(recording.GetVideoTrackDiagnostics(0).HasValue == video);
         mixer.MixVideo([], surface, TimeSpan.Zero);
         MixAudio(960, 1, 0);
         Check((videoFactory.Last != previousVideo) == video && (audioFactory.Last != previousAudio) == audio);
@@ -580,6 +599,12 @@ foreach (var option in args)
         Console.WriteLine("Native mixer AAC 44.1/48 kHz mono and stereo passed.");
         continue;
     }
+    if (option == "--av1")
+    {
+        CheckAv1Bitrates(hlg: false);
+        CheckAv1Bitrates(hlg: true);
+        continue;
+    }
     if (option == "--vpx")
     {
         session = new CaptureSession();
@@ -611,7 +636,7 @@ foreach (var option in args)
     {
         "--opus" => AudioStreamCodec.Opus,
         "--aac" => AudioStreamCodec.AacRaw,
-        _ => throw new ArgumentException("Expected --opus, --aac, --aac-settings, --vpx, --reorder or --timeout.")
+        _ => throw new ArgumentException("Expected --opus, --aac, --aac-settings, --av1, --vpx, --reorder or --timeout.")
     };
     var captured = new CaptureSession();
     using (var output = MediaMixerOutput.StartPublishing(mixer, () => captured, new(AudioCodec: codec)))
@@ -657,6 +682,62 @@ foreach (var option in args)
     }
     Check(captured.Video.Any(packet => packet.IsKeyFrame && !packet.Data.IsEmpty));
     Console.WriteLine($"Native mixer output H.264 + {codec}: {captured.Video.Count} video / {captured.Audio.Count} audio.");
+}
+
+void CheckAv1Bitrates(bool hlg)
+{
+    var source = new MediaMixer(320, 192, null, new MixerAudioFormat(48_000, 1));
+    using var scene = hlg ? new HlgVideoOutput(source.Width, source.Height, VideoCompositorMode.Cpu) : null;
+    var settings = new MediaMixerEncoding(VideoBitrate: 350_999)
+    {
+        VideoCodec = VideoStreamCodec.Av1, PreferHardware = false,
+        VideoRenditions = hlg ? [] : [new(1, 180_500)],
+        VideoInputs = hlg ? [] : [new(3, 160, 96, 120_001)]
+    };
+    var sink = new CaptureSession();
+    using var output = MediaMixerOutput.StartPublishing(source, () => sink, settings,
+        videoRegistry: scene?.Registry, audioRegistry: audioRegistry);
+
+    void CheckTargets(int primary, int rendition = 180_000, int input = 120_000)
+    {
+        Check(output.GetEncodingStatistics() is { VideoBitrate: 350_999 } mixerStats &&
+            mixerStats.EncoderVideoTargetBitrate == primary);
+        Check(output.Session.GetStatisticsSnapshot()?.Media?.Encoding is { VideoBitrate: 350_999 } sessionStats &&
+            sessionStats.EncoderVideoTargetBitrate == primary);
+        var tracks = output.GetTrackStatistics();
+        Check(tracks[0] is { IsVideo: true, TrackId: 0 } && tracks[0].TargetBitrate == primary);
+        if (!hlg)
+            Check(tracks is [_, { TrackId: 1 }, { TrackId: 3 }, _] &&
+                tracks[1].TargetBitrate == rendition && tracks[2].TargetBitrate == input);
+    }
+
+    void RejectSubKilobit(byte id)
+    {
+        if (hlg || OperatingSystem.IsWindows())
+            Expect<NotSupportedException>(() => output.SetTargetBitrate(id, 999));
+        else
+            Expect<ArgumentOutOfRangeException>(() => output.SetTargetBitrate(id, 999));
+    }
+
+    CheckTargets(350_000);
+    Check(output.SetTargetBitrate(350_999) == 350_000);
+    CheckTargets(350_000);
+    Check(output.SetTargetBitrate(310_892) == 310_000);
+    RejectSubKilobit(0);
+    CheckTargets(310_000);
+    if (!hlg)
+    {
+        Check(output.SetTargetBitrate(1, 185_007) == 185_000);
+        Check(output.SetTargetBitrate(3, 95_999) == 95_000);
+        RejectSubKilobit(3);
+        CheckTargets(310_000, 185_000, 95_000);
+        Check(sink.Format?.AdditionalVideoTracks is [{ Bitrate: 180_500 }, { Bitrate: 120_001 }]);
+        output.OnVideoTrack(3, default, new byte[160 * 96 * 3 / 2], 160, 96);
+    }
+    ((IMediaMixerOutput)output).OnVideo(default, scene?.Compose([]) ?? new byte[source.VideoFrameBytes],
+        source.Width, source.Height);
+    Check(sink.Video.Count == (hlg ? 1 : 3) && sink.Video.All(packet => !packet.Data.IsEmpty));
+    Console.WriteLine($"AV1 {(hlg ? "HLG" : "SDR")} requested and applied bitrates, repeated and rejected updates passed.");
 }
 
 static void Expect<T>(Action action) where T : Exception
@@ -731,7 +812,7 @@ sealed class CaptureSession : IStreamSession, IConnectionStatisticsSource
     public void Dispose() { CheckOwner(); Disposed = true; }
 }
 
-sealed class TestVideoFactory : IVideoEncoderFactory
+sealed class TestVideoFactory(bool packedOnly = false, int? packedWidth = null) : IVideoEncoderFactory
 {
     public TestVideo Last = null!;
     public readonly List<TestVideo> Created = [];
@@ -742,24 +823,30 @@ sealed class TestVideoFactory : IVideoEncoderFactory
     public IVideoEncoder Create(VideoStreamCodec codec, VideoEncoderSettings settings)
     {
         Settings = settings;
+        if (packedOnly || settings.Width == packedWidth) return new PackedVideo();
         Created.Add(Last = new());
         return Last;
     }
 }
 
-sealed class TestVideo : IVideoEncoder, IGpuVideoEncoder
+sealed class TestVideo : PackedVideo, IGpuVideoEncoder
 {
     public bool AcceptGpu;
-    public int GpuFrames;
-    public bool CanEncode(GpuVideoFrame frame) => AcceptGpu;
+    public int GpuFrames, Checks;
+    public bool CanEncode(GpuVideoFrame frame) { Checks++; return AcceptGpu; }
     public IReadOnlyList<EncodedSample> EncodeGpu(GpuVideoFrame frame, long time, long duration)
     {
         if (!AcceptGpu) throw new InvalidOperationException("Unexpected GPU input.");
         GpuFrames++;
+        if (SuppressPackets) return [];
         return [new EncodedSample([1, 2], time)];
     }
+}
+
+class PackedVideo : IVideoEncoder
+{
     public bool Disposed, Drained, KeyFrame;
-    public bool CapturePixels;
+    public bool CapturePixels, SuppressPackets;
     public byte[]? Pixels;
     public bool FailDispose, RejectKeyFrame, FailKeyFrame;
     public void Dispose()
@@ -780,6 +867,7 @@ sealed class TestVideo : IVideoEncoder, IGpuVideoEncoder
     public IReadOnlyList<EncodedSample> Encode(ReadOnlySpan<byte> nv12, long time, long duration)
     {
         OnEncode?.Invoke();
+        if (SuppressPackets) return [];
         if (CapturePixels) Pixels = nv12.ToArray();
         return [new EncodedSample([1, 2], time) { IsKeyFrame = KeyFrame, DecodeTimestamp = time - 100 }];
     }

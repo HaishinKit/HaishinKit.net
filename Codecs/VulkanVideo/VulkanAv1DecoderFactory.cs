@@ -32,13 +32,19 @@ public sealed class VulkanAv1DecoderFactory(bool hlg = false) : IVideoDecoderFac
     private sealed class Decoder : ICancellableVideoDecoder
     {
         private readonly VideoDecoderOutput output;
+        private readonly AutomaticVideoDecoder.HostOutput host;
         private readonly bool hlg;
         private readonly GpuVideoDecoderOutput? gpu;
-        private VulkanAv1Decoder decoder;
+        private VulkanAv1Decoder? decoder;
 
         public Decoder(VideoDecoderOutput output, bool hlg, GpuVideoDecoderOutput? gpu = null)
         {
-            this.output = output;
+            if (gpu != null)
+            {
+                host = new(output);
+                this.output = host.Deliver;
+            }
+            else this.output = output;
             this.hlg = hlg;
             this.gpu = gpu;
             decoder = Open();
@@ -47,28 +53,34 @@ public sealed class VulkanAv1DecoderFactory(bool hlg = false) : IVideoDecoderFac
         private VulkanAv1Decoder Open()
         {
 #if HAISHINKIT_VULKAN
-            if (gpu != null) return new VulkanAv1Decoder(hlg, DeliverPicture);
+            if (gpu != null) return new VulkanAv1Decoder(hlg, DeliverPicture, host);
 #endif
             return new VulkanAv1Decoder(hlg);
         }
 
         private void DeliverPicture(GpuVideoFrame? image, ScreenFrame? frame, TimeSpan pts)
         {
-            var duration = pts - previous.GetValueOrDefault(pts);
-            previous = pts;
-            if (duration.Ticks is <= 0 or > 2500000) duration = TimeSpan.FromSeconds(1d / 30);
-            if (image != null) gpu!(image, pts, duration);
-            else output(frame!, pts, duration);
+            var period = duration.Next(pts);
+            if (image != null) gpu!(image, pts, period);
+            else output(frame!, pts, period);
         }
 
-        private TimeSpan? previous;
+        private DecodedFrameDuration duration;
         private bool disposed;
 
-        public void Push(ReadOnlySpan<byte> data, TimeSpan presentationTime, TimeSpan? decodeTime = null) =>
+        public void Push(ReadOnlySpan<byte> data, TimeSpan presentationTime, TimeSpan? decodeTime = null)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (decoder == null) throw new InvalidOperationException("Reset the Vulkan AV1 decoder before providing input.");
             Deliver(decoder.Decode(data, presentationTime));
+        }
 
         public void Drain() => Drain(default);
-        public void Drain(CancellationToken cancellationToken) => Deliver(decoder.Drain(cancellationToken));
+        public void Drain(CancellationToken cancellationToken)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (decoder != null) Deliver(decoder.Drain(cancellationToken));
+        }
 
         private void Deliver(IReadOnlyList<VulkanAv1Frame> frames)
         {
@@ -83,15 +95,17 @@ public sealed class VulkanAv1DecoderFactory(bool hlg = false) : IVideoDecoderFac
         public void Reset()
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            decoder.Dispose();
+            // Release the GPU first. If opening fails, keep input closed until a successful retry.
+            decoder?.Dispose();
+            decoder = null;
             decoder = Open();
-            previous = null;
+            duration = default;
         }
 
         public void Dispose()
         {
             disposed = true;
-            decoder.Dispose();
+            decoder?.Dispose();
         }
     }
 }

@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using HaishinKit.Mixer.Video;
 using Silk.NET.Vulkan;
@@ -19,7 +20,7 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
     private const int LocalSize = 128;
     private const int MaximumDimension = 8192;
     private readonly bool hlg, preview;
-    private readonly Vk vk = Vk.GetApi();
+    private readonly Vk vk;
     private readonly object gate = new();
     private readonly IVulkanTarget? target;
     private uint queueFamily;
@@ -46,6 +47,18 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
     private uint maxDispatchGroups;
     private bool disposed;
     private bool failed;
+    // A picture can be returned on a consumer thread. A missing free function
+    // makes further allocations unsafe, but does not imply a timed-out dispatch.
+    private volatile ExceptionDispatchInfo? bufferFailure;
+    private bool Unavailable => failed || bufferFailure != null;
+
+    private void ReleaseBuffer(VulkanBuffer? buffer, bool duringDispose = false)
+    {
+        if (OptionalVulkan.Dispose(buffer) is not { } error) return;
+        var failure = ExceptionDispatchInfo.Capture(error);
+        bufferFailure = failure;
+        if (!duringDispose) failure.Throw();
+    }
 
     internal string? DecoderDeviceName { get; private set; }
     public string DeviceName { get; private set; } = "";
@@ -70,6 +83,8 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
 
     private VulkanVideoCompositor(IVulkanTarget? target, bool hlg, bool preview = false, SafeHandle? decoder = null, VulkanVideoCompositor? source = null)
     {
+        var selection = GpuVideoDevices.Bind();
+        vk = Vk.GetApi();
         this.target = target;
         this.hlg = hlg;
         this.preview = preview;
@@ -81,7 +96,7 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
             {
                 lock (source.gate)
                 {
-                    ObjectDisposedException.ThrowIf(source.disposed || source.failed, source);
+                    ObjectDisposedException.ThrowIf(source.disposed || source.Unavailable, source);
                     Interlocked.Increment(ref source.references);
                     PreviewSource = source;
                     gate = source.gate;
@@ -96,7 +111,7 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
                     sharedMemory = source.sharedMemory;
                 }
             }
-            else if (decoder == null) CreateDevice();
+            else if (decoder == null) CreateDevice(selection);
             else BorrowDevice(decoder);
             CreatePool();
             CreateCommands();
@@ -110,7 +125,7 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
         }
         catch
         {
-            Dispose();
+            OptionalVulkan.Dispose(this);
             throw;
         }
     }
@@ -161,6 +176,8 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
+            bufferFailure?.Throw();
+            if (target is IVulkanSurfaceTarget external) external.CleanupFailure?.Throw();
             if (failed)
                 throw new InvalidOperationException("The Vulkan compositor must be recreated after a failed dispatch.");
             int frameBytes = checked(Nv12Size.ByteCount(width, height) * (hlg ? 2 : 1));
@@ -173,22 +190,33 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
             var picturePixels = picture == null ? default : layers[pictureIndex].Pixels;
             int inputBytes = picturePixels.Length;
             int count = 0;
-            foreach (VideoLayer layer in layers)
+            int first = 0;
+            for (int i = layers.Length - 1; i > 0; i--)
             {
+                if (!layers[i].IsOpaqueCanvas(width, height)) continue;
+                first = i;
+                break;
+            }
+            for (int i = 0; i < layers.Length; i++)
+            {
+                ref readonly var layer = ref layers[i];
                 Nv12Compositor.ValidateLayer(layer, destination, hlg);
                 if (!IsVisible(layer, width, height))
                     continue;
                 if (layer.Width > MaximumDimension || layer.Height > MaximumDimension ||
                     layer.DrawWidth > MaximumDimension || layer.DrawHeight > MaximumDimension)
                     throw new ArgumentException("Vulkan layer dimensions must not exceed 8192.", nameof(layers));
+                if (i < first) continue;
                 int hostBytes = layer.Pixels.Equals(picturePixels) ? 0 : layer.Pixels.Length;
                 inputBytes = checked(inputBytes + hostBytes + layer.Alpha.Length);
                 count++;
             }
 
+            // Select the picture and recurse on the same slice so pictureIndex stays relative to it.
             DecoderDeviceName = null;
             if (target == null && decoderContext == 0 && picture == null &&
-                TryComposePicture(width, height, layers, destination, effect, mosaicScale, mapped, retainOutput, out var rendered))
+                TryComposePicture(width, height, layers[first..], destination, effect, mosaicScale, mapped,
+                    retainOutput, out var rendered))
                 return rendered;
 
             // The external R32_UINT image has whole words per row. Keep readback
@@ -212,17 +240,14 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
                     return null;
                 output ??= Interlocked.Exchange(ref renderSpare, null);
                 if (output != null && output.Size != frameBytes)
-                {
-                    output.Dispose();
-                    output = null;
-                }
+                    ReleaseBuffer(Interlocked.Exchange(ref output, null));
             }
             VulkanBuffer result = EnsureBuffer(ref output, checked(words * 4), hostVisible: target is null);
             target?.Prepare(vk, device, width, height);
             Span<ShaderLayer> layout = MemoryMarshal.Cast<byte, ShaderLayer>(descriptors.Bytes);
             int offset = picturePixels.Length;
             int index = 0;
-            for (int i = 0; i < layers.Length; i++)
+            for (int i = first; i < layers.Length; i++)
             {
                 ref readonly var layer = ref layers[i];
                 if (!IsVisible(layer, width, height))
@@ -231,7 +256,9 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
                 if (!layer.Pixels.Equals(picturePixels))
                 {
                     sourceOffset = offset;
-                    layer.Pixels.Span.CopyTo(source.Bytes[offset..]);
+                    GpuPlaybackDecoderFactory.CopyPixels(layer, source.Bytes[offset..]);
+                    Interlocked.Increment(ref GpuVideoCounters.FrameUploads);
+                    GpuPlaybackDecoderFactory.CountReupload(layer.Pixels);
                     offset += layer.Pixels.Length;
                 }
                 int alphaOffset = layer.Alpha.IsEmpty ? -1 : offset;
@@ -257,7 +284,11 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
                     output = null;
                     return frame;
                 }
-                if (!mapped) result.Bytes[..frameBytes].CopyTo(destination);
+                if (!mapped)
+                {
+                    result.Bytes[..frameBytes].CopyTo(destination);
+                    Interlocked.Increment(ref GpuVideoCounters.FrameReadbacks);
+                }
                 return null;
             }
             catch
@@ -281,6 +312,7 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
+            bufferFailure?.Throw();
             if (!preview || failed)
                 throw new InvalidOperationException("A dedicated HLG preview instance is required.");
             int bytes = Nv12Size.ByteCount(width, height);
@@ -301,6 +333,8 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
             {
                 using var borrowed = GpuPlaybackDecoderFactory.BorrowPixels(pixels);
                 borrowed.Span.CopyTo(source.Bytes);
+                Interlocked.Increment(ref GpuVideoCounters.FrameUploads);
+                GpuPlaybackDecoderFactory.CountReupload(pixels);
             }
             UpdateBindings(source, previewCurves!, result);
             try
@@ -323,6 +357,7 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
                 return converted;
             }
             result.Bytes[..bytes].CopyTo(destination);
+            Interlocked.Increment(ref GpuVideoCounters.FrameReadbacks);
             return null;
         }
     }
@@ -373,11 +408,10 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
 #endif
     }
 
-    private void CreateDevice()
+    private void CreateDevice(GpuDeviceBinding? selection)
     {
         // An explicit selection must never silently use a different adapter. Keep the
         // Vulkan 1.0 path and normal ranking when no device was requested.
-        var selection = GpuVideoDevices.Bind();
         var app = new ApplicationInfo { SType = StructureType.ApplicationInfo,
             ApiVersion = target is null && selection is null && !CanRequestExternalMemory() ? Vk.Version10 :
                 OperatingSystem.IsMacOS() ? Vk.Version12 : Vk.Version11 };
@@ -553,8 +587,8 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
         if (buffer is null || buffer.Size < aligned)
         {
             var replacement = new VulkanBuffer(vk, device, physicalDevice, aligned, hostVisible, transfer);
-            buffer?.Dispose();
-            buffer = replacement;
+            // A failed free must not expose a partially destroyed buffer to the next composition.
+            ReleaseBuffer(Interlocked.Exchange(ref buffer, replacement));
         }
         return buffer;
     }
@@ -612,6 +646,8 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
                 0, 1, &barrier, 0, null, 0, null);
         }
         SubmitAndWait();
+        if (picture != null) Interlocked.Increment(ref GpuVideoCounters.GpuCopies);
+        if (target != null) Interlocked.Increment(ref GpuVideoCounters.GpuCopies);
     }
 
     private void SubmitAndWait()
@@ -643,36 +679,60 @@ public sealed unsafe partial class VulkanVideoCompositor : IVideoCompositor, IDi
             if (disposed)
                 return;
             disposed = true;
-            if (device.Handle != 0)
+            try { DisposeResources(); }
+            finally
             {
-                if (decoderContext == 0 && (PreviewSource == null || failed)) vk.DeviceWaitIdle(device);
-                failedPreviewInput?.Dispose();
-                previewOutput?.Dispose();
-                previewCurves?.Dispose();
-                if (previewPipeline.Handle != 0) vk.DestroyPipeline(device, previewPipeline, null);
-                spare?.Dispose();
-                renderSpare?.Dispose();
-                foreach (var buffer in scaleSpares.Values) buffer.Dispose();
-                if (scalePipeline.Handle != 0) vk.DestroyPipeline(device, scalePipeline, null);
-                if (conversion.Handle != 0) vk.DestroyPipeline(device, conversion, null);
-                target?.Dispose();
-                inputs?.Dispose();
-                scene?.Dispose();
-                output?.Dispose();
-                if (pipeline.Handle != 0) vk.DestroyPipeline(device, pipeline, null);
-                if (pipelineLayout.Handle != 0) vk.DestroyPipelineLayout(device, pipelineLayout, null);
-                if (descriptorPool.Handle != 0) vk.DestroyDescriptorPool(device, descriptorPool, null);
-                if (setLayout.Handle != 0) vk.DestroyDescriptorSetLayout(device, setLayout, null);
-                if (fence.Handle != 0) vk.DestroyFence(device, fence, null);
-                if (commandPool.Handle != 0) vk.DestroyCommandPool(device, commandPool, null);
-                if (decoderContext == 0 && PreviewSource == null) vk.DestroyDevice(device, null);
+                // A missing destroy symbol must not pin a borrowed device or the loader.
+                try
+                {
+                    // If the queue could still be busy, only drop the application's
+                    // external references. The imported Vulkan resources may be in use.
+                    if (target is IVulkanSurfaceTarget external) external.ReleaseSharedHandles();
+                    if (PreviewSource != null) PreviewSource.ReleaseReference();
+                    else if (decoderContext != 0) ReleaseContext(decoderContext);
+                }
+                finally { vk.Dispose(); }
             }
-            if (instance.Handle != 0)
-                vk.DestroyInstance(instance, null);
-            if (PreviewSource != null) PreviewSource.ReleaseReference();
-            else if (decoderContext != 0) ReleaseContext(decoderContext);
-            vk.Dispose();
         }
+    }
+
+    private void DisposeResources()
+    {
+        if (device.Handle != 0)
+        {
+            // A persistent surface is created before the first submission and held
+            // until disposal. Waiting during construction rollback can mask its error.
+            if (decoderContext == 0 && (PreviewSource == null || failed) &&
+                target is not IVulkanSurfaceTarget { HasSurface: false })
+            {
+                var idle = vk.DeviceWaitIdle(device);
+                // VK_ERROR_DEVICE_LOST also completes the wait for resource lifetime purposes.
+                if (target is IVulkanSurfaceTarget && idle != Result.ErrorDeviceLost)
+                    Check(idle, "wait for external surface composition");
+            }
+            failedPreviewInput?.Dispose();
+            previewOutput?.Dispose();
+            previewCurves?.Dispose();
+            if (previewPipeline.Handle != 0) vk.DestroyPipeline(device, previewPipeline, null);
+            spare?.Dispose();
+            renderSpare?.Dispose();
+            foreach (var buffer in scaleSpares.Values) buffer.Dispose();
+            if (scalePipeline.Handle != 0) vk.DestroyPipeline(device, scalePipeline, null);
+            if (conversion.Handle != 0) vk.DestroyPipeline(device, conversion, null);
+            target?.Dispose();
+            inputs?.Dispose();
+            scene?.Dispose();
+            output?.Dispose();
+            if (pipeline.Handle != 0) vk.DestroyPipeline(device, pipeline, null);
+            if (pipelineLayout.Handle != 0) vk.DestroyPipelineLayout(device, pipelineLayout, null);
+            if (descriptorPool.Handle != 0) vk.DestroyDescriptorPool(device, descriptorPool, null);
+            if (setLayout.Handle != 0) vk.DestroyDescriptorSetLayout(device, setLayout, null);
+            if (fence.Handle != 0) vk.DestroyFence(device, fence, null);
+            if (commandPool.Handle != 0) vk.DestroyCommandPool(device, commandPool, null);
+            if (decoderContext == 0 && PreviewSource == null) vk.DestroyDevice(device, null);
+        }
+        if (instance.Handle != 0)
+            vk.DestroyInstance(instance, null);
     }
 }
 
@@ -685,4 +745,12 @@ internal interface IVulkanTarget : IDisposable
     void RecordCopy(CommandBuffer command, uint family, Silk.NET.Vulkan.Buffer composed);
     void Submit(Queue queue, SubmitInfo submit, Fence fence);
     IDisposable AcquireFrame();
+}
+
+// A persistent external surface holds references independent of the Vulkan import.
+internal interface IVulkanSurfaceTarget : IVulkanTarget
+{
+    bool HasSurface { get; }
+    ExceptionDispatchInfo? CleanupFailure { get; }
+    void ReleaseSharedHandles();
 }

@@ -285,21 +285,33 @@ public sealed class RtmpPublisher(string destination) : IRtmpPublication
     internal async Task<RtmpChunks.Message> ReadMessageAsync(CancellationToken cancellation)
     {
         var message = await chunks.ReadAsync(cancellation);
-        byte[] data = message.Payload;
-        switch (message.Type)
+        await HandleControlAsync(message.Type, message.Payload, cancellation);
+        return message;
+    }
+
+    internal async ValueTask<RtmpChunks.PlaybackMessage> ReadPlaybackAsync(CancellationToken cancellation)
+    {
+        var message = await chunks.ReadPlaybackAsync(cancellation);
+        await HandleControlAsync(message.Type, message.Payload, cancellation);
+        return message;
+    }
+
+    private async ValueTask HandleControlAsync(byte type, Memory<byte> data, CancellationToken cancellation)
+    {
+        switch (type)
         {
             case 1 when data.Length == 4:
-                chunks.SetReceiveSize(BinaryPrimitives.ReadUInt32BigEndian(data));
+                chunks.SetReceiveSize(BinaryPrimitives.ReadUInt32BigEndian(data.Span));
                 break;
             case 2 when data.Length == 4:
-                chunks.Abort(BinaryPrimitives.ReadUInt32BigEndian(data));
+                chunks.Abort(BinaryPrimitives.ReadUInt32BigEndian(data.Span));
                 break;
-            case 4 when data.Length == 6 && BinaryPrimitives.ReadUInt16BigEndian(data) == 6:
-                data[1] = 7;
+            case 4 when data.Length == 6 && BinaryPrimitives.ReadUInt16BigEndian(data.Span) == 6:
+                data.Span[1] = 7;
                 await chunks.WriteAsync(2, 4, 0, 0, data, cancellation);
                 break;
             case 5 when data.Length == 4:
-                acknowledgementWindow = BinaryPrimitives.ReadUInt32BigEndian(data);
+                acknowledgementWindow = BinaryPrimitives.ReadUInt32BigEndian(data.Span);
                 break;
         }
         if (acknowledgementWindow > 0 && chunks.BytesReceived - lastAcknowledgement >= acknowledgementWindow)
@@ -309,7 +321,6 @@ public sealed class RtmpPublisher(string destination) : IRtmpPublication
             await chunks.WriteAsync(2, 3, 0, 0, acknowledgement, cancellation);
             lastAcknowledgement = chunks.BytesReceived;
         }
-        return message;
     }
 
     internal bool IsMediaStream(uint id) => streamId == id;

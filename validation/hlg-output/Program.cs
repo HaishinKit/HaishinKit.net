@@ -56,6 +56,8 @@ foreach (var route in new[] { VideoStreamCodec.HevcAnnexB, VideoStreamCodec.Av1 
     }
 }
 var rejected = CodecCapabilities.ProbeHlgVideoProviders(settings with { MaxBFrames = 1 });
+var small = new VideoLayer(new byte[16 * 16 * 3 / 2], 16, 16, 0, 0, 16, 16);
+var crowded = Enumerable.Repeat(small, 129).ToArray();
 var routes = new HashSet<(string Backend, VideoStreamCodec Codec)>();
 foreach (var format in new[] { VideoStreamCodec.HevcAnnexB, VideoStreamCodec.Av1 })
 {
@@ -65,7 +67,13 @@ foreach (var format in new[] { VideoStreamCodec.HevcAnnexB, VideoStreamCodec.Av1
 if (OperatingSystem.IsLinux() || OperatingSystem.IsWindows())
 {
     routes.Add(("vulkan", VideoStreamCodec.HevcAnnexB));
-    using var required = new HlgVideoOutput(width, height, VideoStreamCodec.HevcAnnexB, VideoCompositorMode.Cpu, "vulkan");
+    using var required = new HlgVideoOutput(width, height, VideoStreamCodec.HevcAnnexB, VideoCompositorMode.Cpu, "vulkan")
+        { PreferGpuFrames = true };
+    // Force packed input without a GPU. The native surface layer limit does not apply to the Vulkan path.
+    if (CheckPacked(required, [small], crowded) is not
+        [{ Stage: GpuVideoStage.Composition, Reason: GpuVideoFailure.PackedInputRequired },
+         { Stage: GpuVideoStage.Composition, Reason: GpuVideoFailure.PackedInputRequired }])
+        throw new InvalidDataException("Lost the Vulkan encoder's packed composition decision.");
     try
     {
         using var wrong = required.Registry.CreateEncoder(VideoStreamCodec.HevcAnnexB, settings with { Width = 8 });
@@ -121,6 +129,25 @@ using (var hevcOutput = new HlgVideoOutput(width, height, VideoStreamCodec.HevcA
 if (HlgVideoOutput.ProbeEncoder(codec, settings with { Width = width + 1 }).Available)
     throw new InvalidDataException("An odd P010 width is not supported.");
 
+try
+{
+    using var invalid = new HlgVideoOutput(17, 16, VideoCompositorMode.Cpu);
+    throw new InvalidDataException("HLG output deferred dimension validation.");
+}
+catch (ArgumentException) { }
+try
+{
+    // The packed NV12 length fits in an int, but doubling it for P010 overflows.
+    using var invalid = new HlgVideoOutput(32768, 32768, VideoCompositorMode.Cpu);
+    throw new InvalidDataException("HLG output deferred P010 size validation.");
+}
+catch (OverflowException) { }
+
+long before = GC.GetAllocatedBytesForCurrentThread();
+using (var unused = new HlgVideoOutput(1920, 1080, VideoCompositorMode.Cpu) { PreferGpuFrames = true })
+    if (GC.GetAllocatedBytesForCurrentThread() - before >= 1920 * 1080 * 3)
+        throw new InvalidDataException("An unused HLG output allocated a packed P010 frame.");
+
 var nv12 = new byte[size * 3 / 2];
 Array.Fill(nv12, (byte)128);
 VideoLayer[] layers = [new(nv12, width, height, 0, 0, width, height)];
@@ -136,6 +163,14 @@ if (legacy.Codec != VideoStreamCodec.Av1 || legacy.Compositor.Mode != VideoCompo
     throw new InvalidOperationException("Expected independent CPU and automatic HLG destinations.");
 
 var reference = cpu.Compose(layers);
+cpu.ComposeSurface(layers, reference, static (buffer, surface) =>
+{
+    if (surface.Pixels != buffer.AsSpan())
+        throw new InvalidDataException("The CPU surface did not reuse the packed P010 buffer.");
+});
+if (!ReferenceEquals(reference, cpu.Compose(layers)))
+    throw new InvalidDataException("Repeated composition replaced the packed P010 buffer.");
+Console.WriteLine("PASS: HLG validates dimensions at construction and allocates one packed buffer on demand");
 var pixels = automatic.Compose(layers);
 if (ReferenceEquals(reference, pixels) || pixels.Length != size * 3)
     throw new InvalidDataException("HLG destinations must retain separate P010 buffers.");
@@ -149,6 +184,45 @@ for (int i = 0; i < actual.Length; i++)
 if (automatic.Compositor.ActiveMode == VideoCompositorMode.Cpu && !pixels.AsSpan().SequenceEqual(reference))
     throw new InvalidDataException("Automatic CPU fallback differed from forced CPU.");
 Console.WriteLine($"PASS: independent {codec} HLG outputs, CPU and Auto ({automatic.Compositor.ActiveMode})");
+
+// Exercise the encoder worker without opening a codec or requiring any native bridge.
+static List<GpuVideoDiagnostic?> CheckPacked(HlgVideoOutput output, params VideoLayer[][] scenes)
+{
+    using var queue = new MediaSendQueue(16, 16);
+    using var cancel = new CancellationTokenSource();
+    var sink = new DecliningSink();
+    List<GpuVideoDiagnostic?> reasons = [];
+    for (int i = 0; i < scenes.Length; i++) queue.VideoHlg(TimeSpan.FromTicks(i * (TimeSpan.TicksPerSecond / 30)), scenes[i]);
+    queue.Drain();
+    queue.SendHlg(sink, new TaskCompletionSource().Task, new(48000, 2), cancel, TimeSpan.FromSeconds(5),
+        _ => reasons.Add(output.LastGpuCompositionDiagnostic), output);
+    if (sink.Host != scenes.Length || sink.Attempts.Count != 0 || queue.LastGpuReadbackDiagnostic != null)
+        throw new InvalidDataException("Packed HLG composition reported a GPU submission.");
+    return reasons;
+}
+
+using (var disabled = new HlgVideoOutput(16, 16, VideoCompositorMode.Cpu))
+using (var native = new HlgVideoOutput(16, 16, codec, VideoCompositorMode.Auto, null, enableVulkan: false)
+    { PreferGpuFrames = true })
+{
+    if (native.LastGpuCompositionDiagnostic != null || CheckPacked(disabled, crowded) is not [null])
+        throw new InvalidDataException("Disabled native composition reported a failure.");
+    var repeated = CheckPacked(native, crowded, crowded, []);
+    if (repeated is not [{ Stage: GpuVideoStage.Composition, Reason: GpuVideoFailure.LayerLimitExceeded }, _, null] ||
+        !ReferenceEquals(repeated[0], repeated[1]))
+        throw new InvalidDataException("Lost, reallocated or stale HLG layer-limit diagnostic.");
+    if (args is ["--missing"] && (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux()) &&
+        CheckPacked(native, [small]) is not [{ Reason: GpuVideoFailure.LibraryMissing, Error: not null }])
+        throw new InvalidDataException("Missing HLG bridge did not retain its exception.");
+    try
+    {
+        CheckPacked(native, [small with { Alpha = new byte[1] }, small]);
+        throw new InvalidDataException("Accepted an invalid mask behind an opaque canvas.");
+    }
+    catch (ArgumentException) when (native.LastGpuCompositionDiagnostic is
+        { Stage: GpuVideoStage.Composition, Error: ArgumentException }) { }
+}
+Console.WriteLine("PASS: disabled GPU input, per-scene layer limit, cached diagnostic, empty-scene reset and hidden mask validation");
 
 if (args is ["--missing"])
 {
@@ -174,6 +248,15 @@ if (args is ["--missing"])
     if (OperatingSystem.IsMacOS() &&
         CodecCapabilities.ProbeHlgDecoder(codec, "video-toolbox").Status != CodecProbeStatus.LibraryMissing)
         throw new InvalidDataException("Expected a missing VideoToolbox HEVC HLG decoder bridge.");
+    if (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
+    {
+        const VideoStreamCodec hlgCodec = VideoStreamCodec.HevcAnnexB;
+        var probe = CodecCapabilities.ProbePublishingEncoder(hlgCodec, settings, true, out var chosen, out var failures);
+        if (probe.Available || chosen != null || !failures.Select(f => f.Backend)
+                .SequenceEqual(CodecCapabilities.GetPublishingHardware(hlgCodec, settings, true)) ||
+            failures.Any(f => f.Reason != GpuVideoFailure.LibraryMissing))
+            throw new InvalidDataException("Lost a rejected HLG publishing candidate or fell through to SDR.");
+    }
     Console.WriteLine("PASS: missing bridges and no SDR fallback");
 }
 
@@ -253,24 +336,25 @@ if (args is [_, var path])
         var sink = new NativeSink((IGpuVideoEncoder)second);
         using var queue = new MediaSendQueue(width, height);
         using var timeout = new CancellationTokenSource();
-        queue.VideoHlg(TimeSpan.Zero, [last]);
-        queue.VideoHlg(TimeSpan.FromTicks(duration), [last with { CornerRadius = 8 }]);
-        queue.VideoHlg(TimeSpan.FromTicks(duration * 2), [last with { Opacity = 128 }]);
-        queue.VideoHlg(TimeSpan.FromTicks(duration * 3), [last with { DrawWidth = width / 2 }]);
+        var background = new VideoLayer(nv12, width, height, 0, 0, width, height);
+        queue.VideoHlg(TimeSpan.Zero, [background, last]);
+        queue.VideoHlg(TimeSpan.FromTicks(duration), [background, last with { CornerRadius = 8 }]);
+        queue.VideoHlg(TimeSpan.FromTicks(duration * 2), [background, last with { Opacity = 128 }]);
+        queue.VideoHlg(TimeSpan.FromTicks(duration * 3), [background, last with { DrawWidth = width / 2 }]);
         byte[] mask = new byte[width * height];
         Array.Fill(mask, (byte)192);
         var overlay = new VideoLayer(nv12, width, height, 0, 0, width / 2, height / 2, Alpha: mask)
             { Format = VideoLayerFormat.Nv12SrgbBt601, CornerRadius = 8 };
         queue.VideoHlg(TimeSpan.FromTicks(duration * 4), [last, overlay]);
-        queue.VideoHlg(TimeSpan.FromTicks(duration * 5), [last]); // Declining the original image must not suppress composition.
-        queue.VideoHlg(TimeSpan.FromTicks(duration * 6), [last, overlay]); // Skipped by sink.
+        queue.VideoHlg(TimeSpan.FromTicks(duration * 5), [background, last]); // Declining the original image must not suppress composition.
         // Ninety references to the same 3 MiB host buffer exceed the upload budget
         // without requiring 270 MiB of CPU memory or allocating any native surfaces.
         var large = new VideoLayer(new byte[1024 * 1024 * 3], 1024, 1024, 0, 0, 2, 2)
             { Format = VideoLayerFormat.P010HlgBt2020 };
-        queue.VideoHlg(TimeSpan.FromTicks(duration * 7), [last, .. Enumerable.Repeat(large, 90)]);
-        // Just 195 MiB of P010, but another 65 MiB of per-layer masks.
+        // The 195 MiB of P010 and 65 MiB of masks count only in front of the opaque canvas.
         var masked = large with { Alpha = new byte[1024 * 1024] };
+        queue.VideoHlg(TimeSpan.FromTicks(duration * 6), [.. Enumerable.Repeat(masked, 65), last, overlay]); // Skipped by sink.
+        queue.VideoHlg(TimeSpan.FromTicks(duration * 7), [last, .. Enumerable.Repeat(large, 90)]);
         queue.VideoHlg(TimeSpan.FromTicks(duration * 8), [last, .. Enumerable.Repeat(masked, 65)]);
         // Outside Metal's allowed origin, so the compositor declines after upload.
         // The next host layer backs off, while a retained image is still delivered.
@@ -279,11 +363,30 @@ if (args is [_, var path])
         queue.VideoHlg(TimeSpan.FromTicks(duration * 11), [last with { Alpha = mask }]);
         queue.VideoHlg(TimeSpan.FromTicks(duration * 12), [last]);
         queue.Drain();
+        List<GpuVideoDiagnostic?> diagnostics = [];
+        var previous = GpuVideoStatistics.Capture();
         queue.SendHlg(sink, new TaskCompletionSource().Task, new MixerAudioFormat(48000, 2),
-            timeout, TimeSpan.FromSeconds(5), static _ => { }, output);
+            timeout, TimeSpan.FromSeconds(5), _ =>
+            {
+                int index = diagnostics.Count;
+                var current = GpuVideoStatistics.Capture();
+                if (index <= 6 && current.FrameUploads - previous.FrameUploads != (index is 0 or 5 ? 0 : 1))
+                    throw new InvalidDataException($"Unexpected {current.FrameUploads - previous.FrameUploads} host uploads at HLG frame {index}.");
+                if (index < 5 && current.FrameReadbacks != previous.FrameReadbacks)
+                    throw new InvalidDataException("Unexpected readback during native HLG submission.");
+                previous = current;
+                diagnostics.Add(output.LastGpuCompositionDiagnostic);
+            }, output);
         if (sink.Submissions != 8 || sink.Host != 6 || sink.Packets + second.Drain().Count != 6)
             throw new InvalidDataException("P010 direct, transformed, readback or skipped frame was lost or sent twice.");
-        Console.WriteLine("PASS: native HEVC P010 input, transforms, masked SDR overlay, declined frame, skip, upload budget and retry backoff.");
+        if (diagnostics is not [null, null, null, null, null, null, null,
+            { Stage: GpuVideoStage.Upload, Reason: GpuVideoFailure.UploadBudgetExceeded },
+            { Stage: GpuVideoStage.Upload, Reason: GpuVideoFailure.UploadBudgetExceeded },
+            { Stage: GpuVideoStage.Composition, Reason: GpuVideoFailure.Unsupported },
+            { Stage: GpuVideoStage.Upload, Reason: GpuVideoFailure.RetryDeferred },
+            { Stage: GpuVideoStage.Upload, Reason: GpuVideoFailure.RetryDeferred }, null])
+            throw new InvalidDataException("Incorrect HLG upload budget, composition or retry diagnostic.");
+        Console.WriteLine("PASS: native HEVC P010 input, covered layers, transforms, masked SDR overlay, declined frame, skip, upload budget and retry backoff.");
 
         using var retry = new HlgVideoOutput(width, height, codec, VideoCompositorMode.Auto, selected, enableVulkan: false)
             { PreferGpuFrames = true };
@@ -293,15 +396,29 @@ if (args is [_, var path])
         for (int i = 0; i < 6; i++)
         {
             var pts = TimeSpan.FromTicks(duration * i);
-            if (i == 2) rejectedQueue.VideoHlg(pts, [last]); // Still attempt unchanged decoder input.
+            if (i == 2) rejectedQueue.VideoHlg(pts, [background, last]); // Still attempt unchanged decoder input.
             else rejectedQueue.VideoHlg(pts, [last, overlay]);
         }
         rejectedQueue.Drain();
+        diagnostics.Clear();
         rejectedQueue.SendHlg(declining, new TaskCompletionSource().Task, new MixerAudioFormat(48000, 2),
-            cancel, TimeSpan.FromSeconds(10), static _ => { }, retry);
+            cancel, TimeSpan.FromSeconds(10), _ => diagnostics.Add(retry.LastGpuCompositionDiagnostic), retry);
         if (declining.Host != 6 || !declining.Attempts.SequenceEqual(new[] { 0, 2, 4 }))
             throw new InvalidDataException("Repeated native composition after rejection or missing retry.");
+        if (diagnostics is not [null, { Stage: GpuVideoStage.Composition, Reason: GpuVideoFailure.RetryDeferred },
+            null, { Reason: GpuVideoFailure.RetryDeferred }, null, { Reason: GpuVideoFailure.RetryDeferred }] ||
+            rejectedQueue.LastGpuReadbackDiagnostic?.Reason != GpuVideoFailure.OutputRequestedReadback)
+            throw new InvalidDataException("Output rejection, deferred composition and successful retries were conflated.");
         Console.WriteLine("PASS: declined HLG composites back off and retry while unchanged frames remain eligible.");
+
+        // CPU geometry can sample this host image, but Metal uploads are limited to 8192 pixels.
+        var wide = new VideoLayer(new byte[8194 * 3], 8194, 2, 0, 0, 16, 16);
+        using var uploader = new HlgVideoOutput(16, 16, codec, VideoCompositorMode.Auto, selected, enableVulkan: false)
+            { PreferGpuFrames = true };
+        if (CheckPacked(uploader, [wide], [small]) is not
+            [{ Stage: GpuVideoStage.Upload, Reason: GpuVideoFailure.Unsupported, Error: ArgumentException },
+             { Stage: GpuVideoStage.Upload, Reason: GpuVideoFailure.RetryDeferred }])
+            throw new InvalidDataException("Recoverable upload failure lost its exception or retry decision.");
     }
     if (written != 12) throw new InvalidDataException($"Expected 12 encoded pictures, got {written}.");
     Console.WriteLine($"PASS: {selected ?? "default"} {codec} Main10 first keyframe and 12 HLG frames through CPU fallback");

@@ -8,20 +8,35 @@ internal interface IBufferedGpuVideoEncoder
     void EncodeGpuInto(GpuVideoFrame frame, long time, long duration, ref EncodedPacketWriter writer);
 }
 
+// Some GPU-capable wrappers also support a packed-only backend. Inspect the selected
+// encoder after a rejection without repeating CanEncode, which can import an image.
+internal interface IVideoEncoderWrapper
+{
+    IVideoEncoder InnerEncoder { get; }
+}
+
 /// <summary>A video encoding or decoding session that owns its selected backend.</summary>
 /// <remarks>
 /// Create, use and dispose the session on one processing thread.
 /// The Windows Media Foundation backend requires an MTA thread.
 /// </remarks>
-public sealed class VideoCodec : IVideoDecoder, IVideoEncoder, IGpuVideoEncoder
+public sealed class VideoCodec : IVideoDecoder, IVideoEncoder, IGpuVideoEncoder, IVideoEncoderWrapper
 {
     private IVideoDecoder? decoder;
     private IVideoEncoder? encoder;
+    IVideoEncoder IVideoEncoderWrapper.InnerEncoder => Encoder;
     internal IBufferedGpuVideoEncoder? BufferedGpuEncoder => Encoder as IBufferedGpuVideoEncoder;
     public bool CanEncode(GpuVideoFrame frame) => Encoder is IGpuVideoEncoder gpu && gpu.CanEncode(frame);
-    public IReadOnlyList<EncodedSample> EncodeGpu(GpuVideoFrame frame, long time, long duration) =>
-        Encoder is IGpuVideoEncoder gpu && gpu.CanEncode(frame) ? gpu.EncodeGpu(frame, time, duration)
-            : throw new NotSupportedException("The selected encoder cannot accept this GPU frame.");
+    public IReadOnlyList<EncodedSample> EncodeGpu(GpuVideoFrame frame, long time, long duration)
+    {
+        var active = Encoder;
+        if (active is IGpuVideoEncoder gpu && gpu.CanEncode(frame))
+            return gpu.EncodeGpu(frame, time, duration);
+        // CanEncode is also false once the native encoder has ended input.
+        while (active is IVideoEncoderWrapper wrapper) active = wrapper.InnerEncoder;
+        if (active is INativeHardwareEncoder native and IGpuVideoEncoder) native.Check();
+        throw new NotSupportedException("The selected encoder cannot accept this GPU frame.");
+    }
 
     internal IBufferedVideoEncoder? BufferedEncoder => Encoder as IBufferedVideoEncoder;
     private bool disposed;

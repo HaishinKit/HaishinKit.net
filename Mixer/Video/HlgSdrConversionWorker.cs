@@ -1,8 +1,5 @@
 using HaishinKit.Mixer.Screens;
 using HaishinKit.Mixer.Graphics;
-#if HAISHINKIT_VULKAN
-using Silk.NET.Core.Loader;
-#endif
 
 namespace HaishinKit.Mixer.Video;
 
@@ -14,7 +11,11 @@ public sealed class HlgSdrConversionWorker : IAsyncDisposable
     readonly object gate = new();
     readonly CancellationTokenSource stop = new();
     ScreenFrame? requested, pending, converted;
-    IDisposable? completedLease, borrowedLease;
+    PreviewLease? completedLease, borrowedLease;
+    // One result can still be borrowed while a newer result is ready and a third is being written.
+    const int MaxBuffers = 3;
+    readonly Stack<PreviewLease> available = new(MaxBuffers);
+    int nv12Bytes;
     bool requestBorrowed;
     Task? worker, disposal;
     int generation, workerGeneration;
@@ -60,13 +61,16 @@ public sealed class HlgSdrConversionWorker : IAsyncDisposable
     public int Generation => Volatile.Read(ref generation);
     public Exception? LastError { get { lock (gate) return lastError; } }
 
-    /// <summary>Queues the newest frame and returns the latest completed frame, or null.
+    /// <summary>Queues the newest frame and returns the latest completed owned frame, or null.
+    /// A borrowed result is never returned while switching to owned output.
     /// Disposed workers and requests from older generations return null.</summary>
     public ScreenFrame? Request(ScreenFrame frame, int inputGeneration) => RequestCore(frame, inputGeneration, false);
 
     /// <summary>Single-consumer preview. The result is borrowed until the next request, reset
-    /// or disposal. Use GpuPlaybackDecoderFactory.Retain on its layer for longer GPU use.
-    /// Accessing Pixels.Span requests a host copy. Serialize calls with use of the result.</summary>
+    /// or disposal. Both paths reuse alpha storage. The CPU path also reuses NV12 storage.
+    /// For longer GPU use, call GpuPlaybackDecoderFactory.Retain on its layer and copy any
+    /// needed alpha separately. Accessing GPU Pixels.Span requests a host copy.
+    /// Serialize calls with use of the result.</summary>
     public ScreenFrame? RequestBorrowed(ScreenFrame frame, int inputGeneration) => RequestCore(frame, inputGeneration, true);
 
     ScreenFrame? RequestCore(ScreenFrame frame, int inputGeneration, bool borrow)
@@ -79,6 +83,12 @@ public sealed class HlgSdrConversionWorker : IAsyncDisposable
             borrowedLease = null;
             if (!ReferenceEquals(requested, frame) || requestBorrowed != borrow)
             {
+                int bytes = borrow ? frame.Pixels.Length / 2 : 0;
+                if (nv12Bytes != bytes)
+                {
+                    available.Clear();
+                    nv12Bytes = bytes;
+                }
                 requestBorrowed = borrow;
                 requested = pending = frame;
                 worker ??= Task.Run(ConvertPending);
@@ -95,6 +105,8 @@ public sealed class HlgSdrConversionWorker : IAsyncDisposable
         if (borrowedLease != completedLease) borrowedLease?.Dispose();
         completedLease?.Dispose();
         completedLease = borrowedLease = null;
+        available.Clear();
+        nv12Bytes = 0;
     }
 
     public void Reset()
@@ -120,13 +132,15 @@ public sealed class HlgSdrConversionWorker : IAsyncDisposable
         {
             ScreenFrame? frame;
             int inputGeneration;
-            bool borrow, reset;
+            PreviewLease? lease;
+            bool reset;
             lock (gate)
             {
                 reset = workerGeneration != generation;
                 if (disposed || pending is null && !reset) { worker = null; return; }
                 frame = pending;
-                borrow = requestBorrowed;
+                lease = frame == null || !requestBorrowed ? null :
+                    available.TryPop(out var buffer) ? buffer : new PreviewLease(this, generation, nv12Bytes);
                 pending = null;
                 workerGeneration = inputGeneration = generation;
             }
@@ -134,25 +148,23 @@ public sealed class HlgSdrConversionWorker : IAsyncDisposable
             // Drop the worker's reference outside the lock. Retained pictures
             // keep the old decoder device alive until their consumers finish.
             if (reset && gpu?.PreviewSource != null)
-            {
-                VideoCompositor.ReleaseGpu(gpu);
-                gpu = null;
-            }
+                OptionalVulkan.Release(ref gpu);
 #endif
             if (frame == null) continue;
             try
             {
-                var result = ConvertFrame(frame, stop.Token, borrow, out var lease);
+                var result = ConvertFrame(frame, stop.Token, lease);
+                // Copy before publishing and outside the GPU fallback filters. A failed
+                // source read must release the picture without disabling the backend.
+                if (lease != null && !frame.Alpha.IsEmpty) frame.Alpha.CopyTo(lease.Alpha);
                 lock (gate)
                 {
-                    if (disposed || inputGeneration != generation) lease?.Dispose();
-                    else
-                    {
-                        if (completedLease != borrowedLease) completedLease?.Dispose();
-                        completedLease = lease;
-                        converted = result;
-                        lastError = null;
-                    }
+                    if (disposed || inputGeneration != generation) continue;
+                    if (completedLease != borrowedLease) completedLease?.Dispose();
+                    completedLease = lease;
+                    lease = null;
+                    converted = result;
+                    lastError = null;
                 }
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
@@ -161,16 +173,52 @@ public sealed class HlgSdrConversionWorker : IAsyncDisposable
                 lock (gate)
                     if (!disposed && inputGeneration == generation) lastError = error;
             }
+            finally
+            {
+                if (lease != null) lock (gate) lease.Dispose();
+            }
         }
     }
 
-    static ScreenFrame Borrow(GpuVideoFrame result, ScreenFrame input, out IDisposable? lease)
+    sealed class PreviewLease(HlgSdrConversionWorker owner, int generation, int bytes) : IDisposable
     {
-        using (result)
+        byte[]? pixels;
+        IDisposable? picture;
+        public Memory<byte> Alpha { get; private set; }
+
+        // Exact NV12 length fixes the length of a validated alpha plane. Allocate
+        // planes only as needed, outside gate. ConvertPending fills Alpha before use.
+        public void PrepareAlpha(int length)
         {
-            lease = GpuPlaybackDecoderFactory.BorrowFrame(result,
-                input.Alpha.IsEmpty ? default : input.Alpha.ToArray(), out var frame);
-            return frame;
+            if (length == 0) Alpha = default;
+            else if (Alpha.IsEmpty) Alpha = GC.AllocateUninitializedArray<byte>(length);
+        }
+
+        public ScreenFrame Convert(ScreenFrame frame, CancellationToken cancellation)
+        {
+            pixels ??= GC.AllocateUninitializedArray<byte>(bytes);
+            HlgSdrConverter.ConvertValidatedPixels(frame, pixels, cancellation);
+            return new ScreenFrame(pixels, frame.Width, frame.Height, Alpha);
+        }
+
+        public ScreenFrame Borrow(GpuVideoFrame result)
+        {
+            using (result)
+            {
+                pixels = null;
+                picture = GpuPlaybackDecoderFactory.BorrowFrame(result, Alpha, out var frame);
+                return frame;
+            }
+        }
+
+        // Release under gate only after both completed and borrowed references end.
+        public void Dispose()
+        {
+            picture?.Dispose();
+            picture = null;
+            if (!owner.disposed && owner.generation == generation && owner.nv12Bytes == bytes &&
+                owner.available.Count < MaxBuffers)
+                owner.available.Push(this);
         }
     }
 
@@ -185,8 +233,7 @@ public sealed class HlgSdrConversionWorker : IAsyncDisposable
         {
             if (dmaSize != (input.Width, input.Height))
             {
-                VideoCompositor.ReleaseGpu(dma);
-                dma = null;
+                OptionalVulkan.Release(ref dma);
                 dmaSize = (input.Width, input.Height);
             }
             dma ??= VulkanVideoCompositor.CreateDmaBuf(input.Width, input.Height, hlg: false, preview: true);
@@ -198,17 +245,11 @@ public sealed class HlgSdrConversionWorker : IAsyncDisposable
         return null;
     }
 
-    static bool Recoverable(Exception error) => GpuVideoCapabilities.Recoverable(error) || error is TypeInitializationException
-#if HAISHINKIT_VULKAN
-        or SymbolLoadingException
-#endif
-        ;
-
-    ScreenFrame ConvertFrame(ScreenFrame frame, CancellationToken cancellation, bool borrow, out IDisposable? lease)
+    ScreenFrame ConvertFrame(ScreenFrame frame, CancellationToken cancellation, PreviewLease? lease)
     {
-        lease = null;
         cancellation.ThrowIfCancellationRequested();
-        using var input = preferGpu && borrow ? GpuPlaybackDecoderFactory.Retain(
+        lease?.PrepareAlpha(frame.Alpha.Length);
+        using var input = preferGpu && lease != null ? GpuPlaybackDecoderFactory.Retain(
             new VideoLayer(frame.Pixels, frame.Width, frame.Height, 0, 0, frame.Width, frame.Height) { Format = frame.Format }) : null;
         if (input != null && nativeFallbackReason == null)
         {
@@ -217,15 +258,14 @@ public sealed class HlgSdrConversionWorker : IAsyncDisposable
                 if (ConvertNative(input) is { } converted)
                 {
                     usingGpu = true;
-                    return Borrow(converted, frame, out lease);
+                    return lease!.Borrow(converted);
                 }
             }
-            catch (Exception error) when (Recoverable(error))
+            catch (Exception error) when (OptionalVulkan.Recoverable(error))
             {
                 nativeFallbackReason = error.Message;
 #if HAISHINKIT_VULKAN && !WINDOWS
-                VideoCompositor.ReleaseGpu(dma);
-                dma = null;
+                OptionalVulkan.Release(ref dma);
 #endif
             }
         }
@@ -237,36 +277,34 @@ public sealed class HlgSdrConversionWorker : IAsyncDisposable
                 cancellation.ThrowIfCancellationRequested();
                 var picture = input as VulkanVideoCompositor.Picture;
                 if (gpu?.PreviewSource != picture?.Owner)
-                {
-                    VideoCompositor.ReleaseGpu(gpu);
-                    gpu = null;
-                }
+                    OptionalVulkan.Release(ref gpu);
                 gpu ??= VulkanVideoCompositor.CreateHlgPreview(picture?.Owner);
                 cancellation.ThrowIfCancellationRequested();
-                byte[]? target = borrow ? null : GC.AllocateUninitializedArray<byte>(frame.Pixels.Length / 2);
+                byte[]? target = lease != null ? null : GC.AllocateUninitializedArray<byte>(frame.Pixels.Length / 2);
                 var image = gpu.ConvertHlgPreview(frame.Width, frame.Height, frame.Pixels, target, picture);
                 usingGpu = true;
-                if (image != null) return Borrow(image, frame, out lease);
+                if (image != null) return lease!.Borrow(image);
                 return new ScreenFrame(target!, frame.Width, frame.Height,
                     frame.Alpha.IsEmpty ? default : frame.Alpha.ToArray());
             }
-            catch (Exception error) when (Recoverable(error))
+            catch (Exception error) when (OptionalVulkan.Recoverable(error))
             {
                 usingGpu = false;
                 gpuFallbackReason = error.Message;
-                var current = gpu;
-                gpu = null;
                 // Cleanup of a timed-out dispatch can block in DeviceWaitIdle.
                 // Keep in-flight buffers alive without delaying the CPU retry.
-                if (current is { PreviewDispatchFailed: true })
-                    _ = Task.Run(() => VideoCompositor.ReleaseGpu(current));
+                if (gpu is { PreviewDispatchFailed: true } current)
+                {
+                    gpu = null;
+                    _ = Task.Run(current.ReleaseReference);
+                }
                 else
-                    VideoCompositor.ReleaseGpu(current);
+                    OptionalVulkan.Release(ref gpu);
             }
         }
 #endif
         usingGpu = false;
-        return HlgSdrConverter.Convert(frame, cancellation);
+        return lease?.Convert(frame, cancellation) ?? HlgSdrConverter.Convert(frame, cancellation);
     }
 
     public ValueTask DisposeAsync()
@@ -293,11 +331,10 @@ public sealed class HlgSdrConversionWorker : IAsyncDisposable
             usingGpu = false;
 #if HAISHINKIT_VULKAN
 #if !WINDOWS
-            VideoCompositor.ReleaseGpu(dma);
-            dma = null;
+            try { OptionalVulkan.Release(ref dma); }
+            finally
 #endif
-            VideoCompositor.ReleaseGpu(gpu);
-            gpu = null;
+            { OptionalVulkan.Release(ref gpu); }
 #endif
         }
     }

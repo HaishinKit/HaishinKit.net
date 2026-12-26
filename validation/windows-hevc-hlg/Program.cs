@@ -74,6 +74,8 @@ if (allocated != 0) throw new Exception($"Buffered HLG processing allocated {all
 Console.WriteLine($"PASS: 4096 HLG batches including header-only samples, IRAP and dependent pictures, {allocated} B");
 Console.WriteLine("PASS: Windows HEVC HLG parameter sets, IRAP, timestamps, profile and VUI checks");
 
+if (args.Contains("--rtmp")) await HevcHlgLoopback.RunAsync(key);
+
 void CheckKey(EncodedSample? sample)
 {
     if (sample is not { IsKeyFrame: true, Timestamp: 42, DecodeTimestamp: 38 } ||

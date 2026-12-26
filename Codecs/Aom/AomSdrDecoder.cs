@@ -1,6 +1,4 @@
-using System.Runtime.InteropServices;
 using HaishinKit.Streaming;
-using HaishinKit.Mixer.Video;
 using static HaishinKit.Codecs.Aom.AomDecoderNative;
 
 namespace HaishinKit.Codecs.Aom;
@@ -9,7 +7,10 @@ namespace HaishinKit.Codecs.Aom;
 // the displayable images before libaom invalidates their planar storage.
 internal sealed unsafe class AomSdrDecoder(VideoDecoderOutput output) : IVideoDecoder
 {
+    private readonly SoftwareSdrOutput sdr = new(output);
     private nint decoder = Open();
+    private SoftwareDecoderInput input;
+    private DecodedFrameDuration duration;
 
     private static nint Open()
     {
@@ -19,7 +20,7 @@ internal sealed unsafe class AomSdrDecoder(VideoDecoderOutput output) : IVideoDe
 
     public void Push(ReadOnlySpan<byte> data, TimeSpan pts, TimeSpan? decodeTime = null)
     {
-        ObjectDisposedException.ThrowIf(decoder == 0, this);
+        input.EnsureActive(this);
         fixed (byte* packet = data)
             if (data.IsEmpty || hkaom_decoder_push(decoder, packet, (uint)data.Length) != 0)
                 throw new InvalidDataException("Invalid AV1 access unit.");
@@ -34,24 +35,27 @@ internal sealed unsafe class AomSdrDecoder(VideoDecoderOutput output) : IVideoDe
             if (result == 0) return;
             if (result < 0 || width < 1 || height < 1)
                 throw new NotSupportedException("AV1 playback requires 8-bit 4:2:0 with BT.601, BT.709 or unspecified matrix.");
-            output(Nv12Color.Pack420(width, height, planes, strides, fullRange != 0, matrix == 1),
-                pts, TimeSpan.FromTicks(333333));
+            sdr.Deliver(sdr.Pack420(width, height, planes, strides, fullRange != 0, matrix == 1),
+                pts, duration.Next(pts));
         }
     }
 
-    public void Drain() => ObjectDisposedException.ThrowIf(decoder == 0, this);
+    public void Drain() => input.BeginDrain(this);
 
     public void Reset()
     {
-        ObjectDisposedException.ThrowIf(decoder == 0, this);
+        input.EnsureOpen(this);
         var replacement = Open();
         hkaom_decoder_destroy(decoder);
         decoder = replacement;
+        duration = default;
+        input = default;
     }
 
     public void Dispose()
     {
-        if (decoder != 0) hkaom_decoder_destroy(decoder);
+        if (!input.TryDispose()) return;
+        hkaom_decoder_destroy(decoder);
         decoder = 0;
     }
 }
@@ -64,12 +68,9 @@ internal sealed class AomSdrDecoderFactory : IVideoDecoderFactory
     // Let P/Invoke honor an application resolver when opening the actual decoder.
     public bool IsAvailable(VideoStreamCodec codec) => OperatingSystem.IsWindows() && codec == VideoStreamCodec.Av1;
 
-    internal static bool CanAdvertiseSdr()
-    {
-        if (!OperatingSystem.IsWindows() || !NativeLibrary.TryLoad(NativeLibraryNames.Aom, typeof(AomSdrDecoder).Assembly, null, out var library)) return false;
-        try { return NativeLibrary.TryGetExport(library, nameof(hkaom_decoder_next_frame), out _); }
-        finally { NativeLibrary.Free(library); }
-    }
+    internal static bool CanAdvertiseSdr() => OperatingSystem.IsWindows() &&
+        NativeBridgeProbe.Inspect(NativeLibraryNames.Aom, typeof(AomSdrDecoder).Assembly,
+            static bridge => bridge.HasExports(nameof(hkaom_decoder_next_frame)));
 
     public IVideoDecoder Create(VideoStreamCodec codec, VideoDecoderOutput output) =>
         IsAvailable(codec) ? new AomSdrDecoder(output) : throw new NotSupportedException("AV1 playback requires hkaom.");

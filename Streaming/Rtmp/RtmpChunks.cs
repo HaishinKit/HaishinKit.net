@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO;
+using System.Numerics;
 
 namespace HaishinKit.Streaming.Rtmp;
 
@@ -13,6 +14,7 @@ internal sealed class RtmpChunks
     private readonly byte[] outputHeader = new byte[16]; // Protected by writeLock through the final chunk.
     private readonly byte[] inputHeader = new byte[12];
     private readonly SemaphoreSlim writeLock = new(1);
+    private PlaybackBuffer? audioBuffer, videoBuffer;
     private int receiveSize = 128;
     private int sendSize = 128;
 
@@ -31,6 +33,15 @@ internal sealed class RtmpChunks
 
     internal sealed record Message(byte Type, uint StreamId, uint Timestamp, byte[] Payload);
 
+    // Only RtmpInput consumes a message before the next read. Queued messages always own their arrays.
+    internal readonly record struct PlaybackMessage(byte Type, uint StreamId, uint Timestamp, Memory<byte> Payload);
+
+    private sealed class PlaybackBuffer
+    {
+        public byte[] Bytes = [];
+        public bool InUse;
+    }
+
     private sealed class IncomingChunk
     {
         public bool Extended;
@@ -40,7 +51,15 @@ internal sealed class RtmpChunks
         public byte Type;
         public uint StreamId;
         public byte[]? Payload;
+        public PlaybackBuffer? Borrowed;
         public int Offset;
+
+        public void ClearPayload()
+        {
+            if (Borrowed != null) Borrowed.InUse = false;
+            Borrowed = null;
+            Payload = null;
+        }
     }
 
     public void SetReceiveSize(uint size)
@@ -53,7 +72,7 @@ internal sealed class RtmpChunks
     public void Abort(uint chunkId)
     {
         if (chunkId <= int.MaxValue && incoming.TryGetValue((int)chunkId, out var chunk))
-            chunk.Payload = null;
+            chunk.ClearPayload();
     }
 
     public async Task SetSendSizeAsync(int size, CancellationToken cancellation)
@@ -64,7 +83,36 @@ internal sealed class RtmpChunks
         sendSize = size;
     }
 
-    public async Task<Message> ReadAsync(CancellationToken cancellation)
+    public Task<Message> ReadAsync(CancellationToken cancellation) =>
+        ReadMessageAsync(cancellation, playback: false, static chunk =>
+            // An interleaved message may have started during a playback read.
+            new Message(chunk.Type, chunk.StreamId, chunk.Timestamp,
+                chunk.Borrowed == null ? chunk.Payload! : chunk.Payload![..chunk.Length])).AsTask();
+
+    // Payload is valid only until the next read on this connection.
+    internal ValueTask<PlaybackMessage> ReadPlaybackAsync(CancellationToken cancellation) =>
+        ReadMessageAsync(cancellation, playback: true, static chunk =>
+            new PlaybackMessage(chunk.Type, chunk.StreamId, chunk.Timestamp, chunk.Payload.AsMemory(0, chunk.Length)));
+
+    private byte[] StartPlaybackPayload(IncomingChunk chunk)
+    {
+        // Bound storage per connection, not per CSID. Another CSID can overlap
+        // a partial message of the same kind and must then use its own array.
+        var slot = chunk.Type switch
+        {
+            8 when chunk.Length <= 16 * 1024 => audioBuffer ??= new(),
+            9 or 22 when chunk.Length <= 256 * 1024 => videoBuffer ??= new(),
+            _ => null
+        };
+        if (slot == null || slot.InUse) return new byte[chunk.Length];
+        if (slot.Bytes.Length < chunk.Length)
+            slot.Bytes = new byte[BitOperations.RoundUpToPowerOf2((uint)chunk.Length)];
+        slot.InUse = true;
+        chunk.Borrowed = slot;
+        return slot.Bytes;
+    }
+
+    private async ValueTask<T> ReadMessageAsync<T>(CancellationToken cancellation, bool playback, Func<IncomingChunk, T> finish)
     {
         while (true)
         {
@@ -116,7 +164,7 @@ internal sealed class RtmpChunks
                 chunk.Timestamp = format == 0 ? time : unchecked(chunk.Timestamp + chunk.Delta);
                 if (chunk.Length > MaximumServerMessage)
                     throw new InvalidDataException("RTMP server message is too large.");
-                chunk.Payload = new byte[chunk.Length];
+                chunk.Payload = playback ? StartPlaybackPayload(chunk) : new byte[chunk.Length];
                 chunk.Offset = 0;
             }
             int count = Math.Min(receiveSize, chunk.Length - chunk.Offset);
@@ -124,8 +172,8 @@ internal sealed class RtmpChunks
             chunk.Offset += count;
             if (chunk.Offset == chunk.Length)
             {
-                var message = new Message(chunk.Type, chunk.StreamId, chunk.Timestamp, chunk.Payload);
-                chunk.Payload = null;
+                var message = finish(chunk);
+                chunk.ClearPayload();
                 return message;
             }
         }

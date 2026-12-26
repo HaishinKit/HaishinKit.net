@@ -91,7 +91,7 @@ public static class MediaMixerInputs
                 throw new ArgumentException("The microphone output rate must match the mixer.", nameof(sampleRate));
         }
         mixer.AttachAudio(track, microphone == null ? null : () => OpenMicrophone(microphone, sampleRate,
-            sessionFactory ?? MediaDeviceSession.Microphone), gain, muted);
+            sessionFactory), gain, muted);
     }
 
     private static (ScreenVideoSource, IDisposable) OpenVideo(MediaDevice device,
@@ -112,22 +112,25 @@ public static class MediaMixerInputs
     }
 
     private static (ScreenAudioSource, IDisposable) OpenMicrophone(MediaDevice device, int sampleRate,
-        Func<Action<short[]>, MediaDeviceSession> create)
+        Func<Action<short[]>, MediaDeviceSession>? create)
     {
         var capture = new MicrophoneCapture(sampleRate);
-        capture.Start(device, create(samples =>
+        void Receive(ReadOnlySpan<short> samples)
         {
             if (samples.Length == 0) return;
             if ((samples.Length & 1) != 0) throw new IOException("Expected complete stereo PCM frames.");
             bool available = capture.Buffer.Append(samples);
             capture.Received(false, checked(samples.Length * sizeof(short)), available);
+        }
+        capture.Start(device, create == null ? MediaDeviceSession.MixerMicrophone(Receive) : create(samples =>
+        {
+            ArgumentNullException.ThrowIfNull(samples);
+            Receive(samples);
         }));
         return ((_, count) =>
         {
             capture.CheckHealth();
-            var pcm = new short[checked(count * 2)];
-            capture.Buffer.Pcm.Read(pcm);
-            return new ScreenAudioFrame(pcm, 2);
+            return capture.Buffer.Read(count);
         }, capture);
     }
 
@@ -144,18 +147,33 @@ public static class MediaMixerInputs
     // overlapping resampler windows, and render block sizes need not align with the device.
     private sealed class MicrophoneBuffer(int sampleRate)
     {
-        public PcmInputBuffer Pcm { get; } = new(sampleRate);
+        private readonly PcmInputBuffer fifo = new(sampleRate);
         private readonly MixerAudioBlockConverter? converter = sampleRate == 48_000 ? null : new(new(sampleRate, 2));
         private readonly short[] block = sampleRate == 48_000 ? [] : new short[960 * 2];
         private int written;
+        private short[] render = [];
 
-        public bool Append(short[] samples)
+        // ManagedMediaMixer requires serialized renders. Each pull finishes mixing before the next.
+        // Keep up to 2048 frames per microphone, enough for a 20 ms block at 96 kHz.
+        public ScreenAudioFrame Read(int frames)
+        {
+            int length = checked(frames * 2);
+            var samples = render;
+            if (samples.Length < length)
+            {
+                samples = new short[length];
+                if (frames <= 2048) render = samples;
+            }
+            fifo.Read(samples.AsSpan(0, length));
+            return new ScreenAudioFrame(samples.AsMemory(0, length), 2);
+        }
+
+        public bool Append(ReadOnlySpan<short> pcm)
         {
             bool available = converter == null;
-            if (converter == null) Pcm.Append(samples);
+            if (converter == null) fifo.Append(pcm);
             else
             {
-                var pcm = samples.AsSpan();
                 while (!pcm.IsEmpty)
                 {
                     int count = Math.Min(block.Length - written, pcm.Length);
@@ -163,7 +181,7 @@ public static class MediaMixerInputs
                     written += count;
                     pcm = pcm[count..];
                     if (written != block.Length) continue;
-                    Pcm.Append(converter.Convert(block));
+                    fifo.Append(converter.Convert(block));
                     written = 0;
                     available = true;
                 }
@@ -187,7 +205,11 @@ public static class MediaMixerInputs
                 Task.WhenAny(ready.Task, session.Completion).WaitAsync(TimeSpan.FromSeconds(8)).GetAwaiter().GetResult();
                 CheckHealth();
             }
-            catch { Dispose(); throw; }
+            catch (Exception startupFailure)
+            {
+                ManagedMediaMixer.Rollback(startupFailure, Dispose);
+                throw;
+            }
         }
 
         public void Received(bool video, int bytes, bool available = true)

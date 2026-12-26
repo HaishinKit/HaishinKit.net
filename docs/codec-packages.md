@@ -24,6 +24,24 @@ Registration is process-wide, thread-safe and idempotent. It affects future look
 | HaishinKit.Codecs.FdkAac | `FdkAacCodec.Register()` | FDK-AAC 2.x for Linux AAC and additional platform-specific sample rates |
 | HaishinKit.Codecs | `SoftwareCodecs.RegisterAll()` | All six managed providers. Native requirements depend on the selected routes |
 
+## Finishing software video encoding
+
+Call `IVideoEncoder.Drain()` after the last picture and forward any returned packets.
+For VP8, VP9, AV1 (SDR or HLG) and OpenH264, repeated calls return an empty list.
+After the first drain, encoding another picture, requesting a keyframe or changing
+the bitrate throws `InvalidOperationException`. Dispose the encoder and create a
+new one to resume. Read any required sequence header before draining.
+
+The desktop check registers the providers and exercises them directly through
+`VideoCodecRegistry`, including the AV1 HLG registry from `HlgVideoOutput`.
+Put `hkvpx` and an HLG-capable `hkaom` on the native library search path.
+Linux and macOS also need `hkvideo_av1` for SDR. Linux additionally checks
+`hkopenh264`. Use `net10.0-windows` on Windows.
+
+```sh
+dotnet run --project validation/desktop-codecs -c Release -f net10.0 -- --software-drain
+```
+
 ## Migrating source references
 
 Rebuild applications that previously referenced only `HaishinKit.csharp.csproj`. Add a project reference such as `Codecs/Opus/HaishinKit.Codecs.Opus.csproj` for each required provider. For the complete set, reference `Codecs/All/HaishinKit.Codecs.csproj` and register all providers. Update audio and video Media Foundation imports to `HaishinKit.Codecs.MediaFoundation`. A native import resolver is scoped to its assembly. The Aom assembly installs a bridge resolver on macOS.

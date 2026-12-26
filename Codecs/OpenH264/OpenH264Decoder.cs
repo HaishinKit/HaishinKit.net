@@ -11,7 +11,8 @@ internal sealed unsafe class OpenH264Decoder(HaishinKit.Playback.DecodedMediaPla
     private const string Library = "hkopenh264";
     private const int MaximumDimension = 4096;
     private DecoderHandle? decoder;
-    private byte[] sps = [], pps = [];
+    private AvcParameterSets avc;
+    private bool drained, disposed;
 
     // Use the same P/Invoke resolver as playback, including application-provided libraries.
     internal static bool IsAvailable()
@@ -27,13 +28,13 @@ internal sealed unsafe class OpenH264Decoder(HaishinKit.Playback.DecodedMediaPla
 
     public (ScreenFrame Frame, TimeSpan Position)? Decode(ReadOnlySpan<byte> data, TimeSpan position)
     {
-        bool idr = ReadParameterSets(data, out bool hasSps, out bool hasPps);
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (drained) throw new InvalidOperationException("Reset the drained decoder before providing input.");
+        var unit = avc.Observe(data, scanToEnd: true);
         if (decoder is null)
         {
-            if (!idr || sps.Length == 0 || pps.Length == 0)
-                return null;
-            if (!hasSps || !hasPps)
-                data = (byte[])[.. sps, .. pps, .. data];
+            if (!unit.HasIdr || !avc.HasBothFor(unit)) return null;
+            data = avc.Restore(data, unit);
         }
 
         var active = decoder ??= Create();
@@ -46,10 +47,15 @@ internal sealed unsafe class OpenH264Decoder(HaishinKit.Playback.DecodedMediaPla
 
     internal void Drain(Action<ScreenFrame, TimeSpan> output)
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (drained) return;
+        // End input before native calls or callbacks, even while waiting for an IDR.
+        drained = true;
         if (decoder is not { } active)
             return;
         bool first = true;
-        while (true)
+        // A synchronous output callback can reset or dispose this decoder.
+        while (!active.IsClosed)
         {
             int result = DrainNative(active, first ? 1 : 0, out NativeFrame frame);
             if (CopyFrame(active, result, frame) is not { } decoded)
@@ -57,37 +63,6 @@ internal sealed unsafe class OpenH264Decoder(HaishinKit.Playback.DecodedMediaPla
             first = false;
             output(decoded.Frame, decoded.Position);
         }
-    }
-
-    private bool ReadParameterSets(ReadOnlySpan<byte> data, out bool hasSps, out bool hasPps)
-    {
-        hasSps = hasPps = false;
-        bool idr = false;
-        int start = AnnexB.FindStartCode(data, 0, out int prefix);
-        while (start + prefix < data.Length)
-        {
-            int nal = start + prefix;
-            int next = AnnexB.FindStartCode(data, nal + 1, out int nextPrefix);
-            switch (data[nal] & 31)
-            {
-                case 5:
-                    idr = true;
-                    break;
-                case 7:
-                    if (!data[start..next].SequenceEqual(sps))
-                        sps = data[start..next].ToArray();
-                    hasSps = true;
-                    break;
-                case 8:
-                    if (!data[start..next].SequenceEqual(pps))
-                        pps = data[start..next].ToArray();
-                    hasPps = true;
-                    break;
-            }
-            start = next;
-            prefix = nextPrefix;
-        }
-        return idr;
     }
 
     private (ScreenFrame Frame, TimeSpan Position)? CopyFrame(DecoderHandle active, int result, NativeFrame frame)
@@ -133,11 +108,25 @@ internal sealed unsafe class OpenH264Decoder(HaishinKit.Playback.DecodedMediaPla
 
     internal void Reset()
     {
-        decoder?.Dispose();
-        decoder = null;
+        ObjectDisposedException.ThrowIf(disposed, this);
+        ReleaseDecoder();
+        drained = false;
     }
 
-    public void Dispose() => Reset();
+    private void ReleaseDecoder()
+    {
+        var active = decoder;
+        decoder = null;
+        active?.Dispose();
+    }
+
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        avc = default;
+        ReleaseDecoder();
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private readonly struct NativeFrame

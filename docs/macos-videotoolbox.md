@@ -72,9 +72,10 @@ Create, use and dispose a codec on one processing thread. Native callbacks copy 
 synchronized queue; managed output callbacks run on the owning thread during `Push` or `Drain`.
 `Reset` discards buffered output and parameter sets; provide parameter sets with the next keyframe.
 `Drain` emits delayed frames and prevents further input until reset. Format changes through the
-codec API drain the old native session before replacement. The existing RTMP receiver replaces
-HEVC SequenceStart configurations without draining its old decoder, so delayed frames can be
-lost at that transport boundary. Direct codec format-change tests do not cover this receiver issue.
+codec API drain the old native session before replacement. If `SequenceStart` changes the
+configuration without a `SequenceEnd`, the RTMP receiver drains delayed HEVC pictures only
+when the next keyframe's DTS continues the previous timeline.
+See the [HLG loopback check](video-surfaces.md#hlg-configuration-changes-during-playback).
 
 B-frame output is ordered by PTS: HEVC uses the SPS reorder depth; H.264 Baseline uses zero
 buffering, and Main/High use the SPS VUI restriction when present. Without that restriction,

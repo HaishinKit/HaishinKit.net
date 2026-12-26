@@ -5,24 +5,24 @@ namespace HaishinKit.Mixer.Devices;
 /// <summary>Shares one capture per selected device. Selection and reads must be serialized on the consuming worker.</summary>
 public sealed class VideoInputPool : IDisposable
 {
-    readonly Dictionary<MediaDevice, DeviceVideoSource?> inputs = [];
+    readonly Dictionary<MediaDevice, DeviceVideoSource?> inputs = new(VideoInputIdentity.Instance);
     readonly Func<VideoInputTrack> create;
-    HashSet<MediaDevice> selected = [];
-    MediaDevice? primary;
+    HashSet<MediaDevice> selected = new(VideoInputIdentity.Instance);
     bool disposed;
     public VideoInputPool(Func<VideoInputTrack>? create = null) => this.create = create ?? (() => new());
 
     /// <summary>Snapshots selection and releases removed or primary devices before primary capture opens.</summary>
+    /// <remarks>The first selection for a given kind and ordinal ID supplies the device for new captures.
+    /// Window choices must also refer to the same registered target and owning process.</remarks>
     public void Select(IEnumerable<MediaDevice> devices, MediaDevice? primary = null)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(devices);
-        var next = devices.ToHashSet();
+        var next = devices.ToHashSet(VideoInputIdentity.Instance);
         if (next.Any(d => d is null || d.Kind is not (MediaDeviceKind.Camera or MediaDeviceKind.Screen)))
             throw new ArgumentException("Choose camera or screen devices.", nameof(devices));
-        next.Remove(primary!);
+        if (primary != null) next.Remove(primary);
         selected = next;
-        this.primary = primary;
         Release(inputs.Keys.Where(device => !next.Contains(device)).ToArray());
     }
 
@@ -30,11 +30,13 @@ public sealed class VideoInputPool : IDisposable
     public bool TryRead(MediaDevice device, out ScreenFrame? frame, out Exception? error)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
-        if (device == primary || !selected.Contains(device)) throw new ArgumentException("Select an additional input first.", nameof(device));
+        if (!selected.TryGetValue(device, out var selection))
+            throw new ArgumentException("Select an additional input first.", nameof(device));
         frame = null; error = null;
         try
         {
-            if (!inputs.TryGetValue(device, out var input)) inputs[device] = input = new DeviceVideoSource(device,create());
+            if (!inputs.TryGetValue(selection, out var input))
+                inputs[selection] = input = new DeviceVideoSource(selection, create());
             if (input is null) return false;
             frame = input.GetVideo(0);
             return true;
@@ -42,9 +44,9 @@ public sealed class VideoInputPool : IDisposable
         catch (Exception failure)
         {
             error = failure;
-            try { inputs.GetValueOrDefault(device)?.Dispose(); }
+            try { inputs.GetValueOrDefault(selection)?.Dispose(); }
             catch (Exception cleanup) { error = new AggregateException(failure, cleanup); }
-            finally { inputs[device] = null; }
+            finally { inputs[selection] = null; }
             return false;
         }
     }
@@ -67,7 +69,7 @@ public sealed class VideoInputPool : IDisposable
     public void Clear()
     {
         ObjectDisposedException.ThrowIf(disposed, this);
-        selected.Clear(); primary = null;
+        selected.Clear();
         Release(inputs.Keys.ToArray());
     }
     void Release(MediaDevice[] devices)

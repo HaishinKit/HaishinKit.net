@@ -6,13 +6,32 @@ The macOS device backend enumerates CoreAudio microphone and speaker endpoints, 
 the current system default within each kind. Selecting a device affects only the app's stream;
 the backend does not change system default devices, volume or mute settings.
 
+Offer `MediaDevices.GetDefaultSpeaker(devices)` alongside the individual speakers.
+Every time playback starts with this choice, the SDK queries CoreAudio's default
+output UID and matches it to a fresh speaker list. An unavailable, blank or
+unlisted UID faults `MediaDeviceSession.Completion` with an `IOException` before
+any output opens. The SDK never substitutes the first listed speaker.
+Choosing an individual speaker bypasses the default lookup.
+
+Rebuild `libhkmacaudio.dylib` for the `hk_mac_audio_default_output` export.
+Older bridges still support enumeration and explicit selections. With an older
+bridge, default playback fails with an `IOException` containing the missing
+entry point error. See [discovery diagnostics](media-device-diagnostics.md#provider-behavior)
+for how to present the available choices.
+
 Microphone capture uses AVFoundation and converts the selected endpoint to owned, interleaved
 48 kHz stereo PCM16 blocks of 960 frames. Mono is duplicated to both channels; multichannel
 inputs use their first two channels. Playback uses an AVAudioEngine source node with the
-same PCM format and a bounded 100 ms queue. A stalled capture consumer drops stale samples;
+same PCM format and a bounded 100 ms queue. The speaker accepts variable-length blocks
+and submits at most 960 frames per native write. A stalled capture consumer drops stale samples;
 playback applies backpressure. Cancellation interrupts waiting transfers and closes the native
 session before managed callback delegates can be released. Device removal or engine configuration
 changes end the attempt, allowing the existing sample to report the failure and select again.
+
+Rebuild `libhkmacaudio.dylib` for the timed `hk_mac_audio_write` entry point.
+The [speaker write deadline](audio-monitor-microphones.md#device-failures)
+restarts as the output callback consumes frames. Older bridges retain
+untimed playback for explicitly selected speakers.
 
 ## 🔧 Build and test
 
@@ -27,10 +46,12 @@ dotnet "$out/MacOSAudioValidation.dll"
 dotnet "$out/MacOSAudioValidation.dll" --silent-output
 ```
 
-The first C# check only enumerates endpoints, validates IDs and checks cancellation before opening.
-The silent output check opens, renders zeros, cancels and reopens the default output. Neither
-changes system volume or mute state. A one-second quiet stereo test signal can be explicitly
-requested with `--tone-output` (left 440 Hz, right 880 Hz); it is not run by the default check.
+The first C# check enumerates endpoints, verifies the current default UID when
+speakers are present and checks cancellation before opening.
+The silent output check plays 960-frame blocks on a selected speaker, cancels playback
+and opens the default output with 1920-frame blocks. Neither check changes system volume
+or mute state. To play a one-second quiet stereo test signal, pass `--tone-output`
+(left 440 Hz, right 880 Hz).
 
 An optional input check requires microphone permission to have already been granted; it never
 requests permission itself:

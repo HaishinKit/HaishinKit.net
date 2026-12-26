@@ -8,7 +8,14 @@ public sealed record ScreenFrame(ReadOnlyMemory<byte> Pixels, int Width, int Hei
     public VideoLayerFormat Format { get; init; }
 
     /// <summary>Converts straight BGRA32 to limited-range BT.601 NV12 with optional alpha.</summary>
-    public static ScreenFrame FromBgra32(ReadOnlySpan<byte> bgra, int width, int height, int stride)
+    public static ScreenFrame FromBgra32(ReadOnlySpan<byte> bgra, int width, int height, int stride) =>
+        ConvertBgra32(bgra, width, height, stride, premultiplied: false);
+
+    /// <summary>Reads premultiplied BGRA32 synchronously. The returned planes never alias the source.</summary>
+    internal static ScreenFrame FromPremultipliedBgra32(ReadOnlySpan<byte> bgra, int width, int height, int stride) =>
+        ConvertBgra32(bgra, width, height, stride, premultiplied: true);
+
+    private static ScreenFrame ConvertBgra32(ReadOnlySpan<byte> bgra, int width, int height, int stride, bool premultiplied)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
@@ -19,8 +26,8 @@ public sealed record ScreenFrame(ReadOnlyMemory<byte> Pixels, int Width, int Hei
         int paddedHeight = checked(height + (height & 1));
         byte[] pixels = new byte[Nv12Size.ByteCount(paddedWidth, paddedHeight)];
         int lumaSize = paddedWidth * paddedHeight;
-        byte[] alpha = new byte[lumaSize];
-        bool transparent = paddedWidth != width || paddedHeight != height;
+        // Padding is transparent. Unpadded opaque frames need no alpha allocation.
+        byte[]? alpha = paddedWidth != width || paddedHeight != height ? new byte[lumaSize] : null;
         for (int row = 0; row < paddedHeight; row += 2)
         {
             for (int column = 0; column < paddedWidth; column += 2)
@@ -39,9 +46,20 @@ public sealed record ScreenFrame(ReadOnlyMemory<byte> Pixels, int Width, int Hei
                         }
                         int offset = y * stride + x * 4;
                         int b = bgra[offset], g = bgra[offset + 1], r = bgra[offset + 2], a = bgra[offset + 3];
+                        if (premultiplied && a is > 0 and < 255)
+                        {
+                            b = Unpremultiply(b, a);
+                            g = Unpremultiply(g, a);
+                            r = Unpremultiply(r, a);
+                        }
                         pixels[address] = Luma(r, g, b);
-                        alpha[address] = (byte)a;
-                        transparent |= a != 255;
+                        if (alpha == null && a != 255)
+                        {
+                            alpha = new byte[lumaSize];
+                            // Earlier 2x2 blocks include pixels on both rows of this pair.
+                            alpha.AsSpan(0, (row + 2) * paddedWidth).Fill(255);
+                        }
+                        if (alpha != null) alpha[address] = (byte)a;
                         red += r * a;
                         green += g * a;
                         blue += b * a;
@@ -59,7 +77,7 @@ public sealed record ScreenFrame(ReadOnlyMemory<byte> Pixels, int Width, int Hei
                 pixels[uv + 1] = (byte)(((112 * meanR - 94 * meanG - 18 * meanB + 128) >> 8) + 128);
             }
         }
-        return new ScreenFrame(pixels, paddedWidth, paddedHeight, transparent ? alpha : default)
+        return new ScreenFrame(pixels, paddedWidth, paddedHeight, alpha)
         {
             Format = VideoLayerFormat.Nv12SrgbBt601
         };
@@ -74,6 +92,14 @@ public sealed record ScreenFrame(ReadOnlyMemory<byte> Pixels, int Width, int Hei
         if (destination.Length < size || bgra.Overlaps(destination))
             throw new ArgumentException("The NV12 buffer must be large enough and separate from the source.", nameof(destination));
 
+        CopyOpaqueBgra32ToNv12Core(bgra, width, height, stride, destination);
+    }
+
+    // Callers validate both buffers and the absolute stride. Bottom-up RGB32 starts
+    // at the last stored row and advances toward offset zero with a negative stride.
+    internal static void CopyOpaqueBgra32ToNv12Core(ReadOnlySpan<byte> bgra, int width, int height, int stride, Span<byte> destination)
+    {
+        int firstRow = stride < 0 ? (height - 1) * -stride : 0;
         int chroma = width * height;
         for (int y = 0; y < height; y += 2)
         {
@@ -82,9 +108,10 @@ public sealed record ScreenFrame(ReadOnlyMemory<byte> Pixels, int Width, int Hei
                 int r = 0, g = 0, b = 0;
                 for (int dy = 0; dy < 2; dy++)
                 {
+                    int row = firstRow + (y + dy) * stride;
                     for (int dx = 0; dx < 2; dx++)
                     {
-                        int source = (y + dy) * stride + (x + dx) * 4;
+                        int source = row + (x + dx) * 4;
                         int pixelB = bgra[source], pixelG = bgra[source + 1], pixelR = bgra[source + 2];
                         destination[(y + dy) * width + x + dx] = Luma(pixelR, pixelG, pixelB);
                         r += pixelR;
@@ -98,6 +125,8 @@ public sealed record ScreenFrame(ReadOnlyMemory<byte> Pixels, int Width, int Hei
             }
         }
     }
+
+    private static int Unpremultiply(int channel, int alpha) => Math.Min(255, (channel * 255 + alpha / 2) / alpha);
 
     private static byte Luma(int r, int g, int b) => (byte)(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
 }

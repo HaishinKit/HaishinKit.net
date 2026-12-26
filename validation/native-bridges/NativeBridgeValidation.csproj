@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework Condition="'$(OS)' == 'Windows_NT'">net10.0-windows</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- Install the host's resolver before provider registration, without the validation module initializer. -->
+    <HaishinKitPackageConsumer>true</HaishinKitPackageConsumer>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../NativeBridgeProbe.cs" Link="NativeBridgeProbe.cs" />
+    <ProjectReference Include="../../Codecs/Aom/HaishinKit.Codecs.Aom.csproj" />
+  </ItemGroup>
+</Project>

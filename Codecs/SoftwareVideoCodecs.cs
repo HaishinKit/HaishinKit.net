@@ -10,6 +10,10 @@ internal interface IEncoderTargetBitrate
 internal interface IRtmpPlaybackDecoder
 {
     bool RtmpPlayback { set; }
+
+    // New RTMP receivers offer their queue only to the built-in provider.
+    // Older providers continue to use the original color-converting callback.
+    void BindRtmpOutput(Playback.DecodedMediaPlayback playback, (bool FullRange, bool Bt709)? vp8Color) { }
 }
 
 // Providers join the SDK defaults, after application registrations and automatic hardware

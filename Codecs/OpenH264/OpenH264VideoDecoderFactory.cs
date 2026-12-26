@@ -16,9 +16,8 @@ internal sealed class OpenH264VideoDecoderFactory : IVideoDecoderFactory
 
     private sealed class Decoder(VideoDecoderOutput output, HaishinKit.Playback.DecodedMediaPlayback? receiver) : IVideoDecoder
     {
-        private static readonly TimeSpan FallbackDuration = TimeSpan.FromSeconds(1.0 / 30);
         private readonly OpenH264Decoder decoder = new(receiver);
-        private TimeSpan? previousPosition;
+        private DecodedFrameDuration duration;
 
         public void Push(ReadOnlySpan<byte> data, TimeSpan presentationTime, TimeSpan? decodeTime = null)
         {
@@ -28,18 +27,15 @@ internal sealed class OpenH264VideoDecoderFactory : IVideoDecoderFactory
 
         private void Queue(ScreenFrame frame, TimeSpan position)
         {
-            var duration = position - previousPosition.GetValueOrDefault(position);
-            previousPosition = position;
-            if (duration <= TimeSpan.Zero || duration > TimeSpan.FromMilliseconds(250))
-                duration = FallbackDuration;
-            if (receiver != null) receiver.AddOwnedVideo(frame, position, duration);
-            else output(frame, position, duration);
+            var period = duration.Next(position);
+            if (receiver != null) receiver.AddOwnedVideo(frame, position, period);
+            else output(frame, position, period);
         }
 
         public void Reset()
         {
             decoder.Reset();
-            previousPosition = null;
+            duration = default;
         }
 
         public void Drain() => decoder.Drain(Queue);

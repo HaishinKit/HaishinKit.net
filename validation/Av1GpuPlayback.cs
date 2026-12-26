@@ -6,6 +6,12 @@ using HaishinKit.Streaming;
 
 internal static class Av1GpuPlayback
 {
+    sealed class Decisions : IProgress<VideoCodecSelection>
+    {
+        internal readonly List<VideoCodecSelection> Items = [];
+        public void Report(VideoCodecSelection selection) => Items.Add(selection);
+    }
+
     // 160x96 Main key frames produced by validation/macos-video and validation/hlg-output.
     internal static readonly byte[] Sdr = Convert.FromBase64String("EgAKCgAAAAO0/fNr5AEyHxAAgCAAAIAAILRKKCMC+KFUnUX8tz0MGlmSJlZ4JWA=");
     internal static readonly byte[] Hlg = Convert.FromBase64String("EgAKDQAAAAO0/fNr5UJEgkEyFhAAgSAAAIAAILRKKB8aw8v6fX2/sI4=");
@@ -16,7 +22,9 @@ internal static class Av1GpuPlayback
         bool apple = OperatingSystem.IsMacOS();
         string backend = apple ? "video-toolbox" : "vaapi";
         var storage = apple ? VideoSurfaceStorage.IOSurface : VideoSurfaceStorage.DmaBuf;
-        bool available = !apple || VideoToolboxAv1Decoder.IsHardwareSupported && AppleVideoFrame.IsSupported;
+        bool supported = !apple || VideoToolboxAv1Decoder.IsHardwareSupported;
+        bool available = supported && (!apple || AppleVideoFrame.IsSupported);
+        bool hardware = supported && !refuseSession;
         bool native = available && !refuseSession;
         var factory = new GpuPlaybackDecoderFactory(codec);
         bool registered = factory.IsAvailable(codec);
@@ -27,8 +35,17 @@ internal static class Av1GpuPlayback
         var automatic = new VideoCodecRegistry();
         automatic.Register(factory);
         CheckPlayback(output => automatic.CreateDecoder(codec, output), hlg: false, native);
-        var defaults = new VideoCodecRegistry { Av1MaximumRetainedBytes = GpuPlaybackDecoderFactory.DefaultMaximumRetainedBytes };
+        var decisions = new Decisions();
+        var defaults = new VideoCodecRegistry
+        {
+            Av1MaximumRetainedBytes = GpuPlaybackDecoderFactory.DefaultMaximumRetainedBytes,
+            DecoderSelectionProgress = decisions
+        };
         CheckPlayback(output => defaults.CreateDecoder(codec, output), hlg: false, native);
+        if (apple && (decisions.Items is not [{ Codec: codec, Hlg: false } choice] ||
+            choice.Backend != (hardware ? backend : null) ||
+            (hardware ? choice.Failures.Count != 0 : choice.Failures is not [{ Backend: "video-toolbox" }])))
+            throw new IOException("Incorrect AV1 hardware or libaom decision.");
         foreach (bool hlg in new[] { false, true })
         {
             var registry = hlg

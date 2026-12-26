@@ -24,10 +24,10 @@ internal sealed class AomHlgEncoderFactory : IVideoEncoderFactory
         return probe.GetRtmpVideoFormat(key).DecoderConfiguration.ToArray();
     }
 
-    sealed class Av1Encoder : IVideoEncoder, IBufferedVideoEncoder
+    sealed class Av1Encoder : IVideoEncoder, IBufferedVideoEncoder, IEncoderTargetBitrate
     {
         readonly Av1HlgVideoEncoder encoder;
-        readonly byte[] header;
+        byte[]? header;
 
         public Av1Encoder(VideoEncoderSettings settings)
         {
@@ -37,15 +37,20 @@ internal sealed class AomHlgEncoderFactory : IVideoEncoderFactory
             encoder = CreateAv1(settings);
         }
 
-        public byte[] ReadSequenceHeader() => header;
+        public byte[] ReadSequenceHeader() => header ?? throw new ObjectDisposedException(nameof(Av1Encoder));
         public IReadOnlyList<EncodedSample> Encode(ReadOnlySpan<byte> pixels, long time, long duration) =>
             encoder.Encode(pixels, time, duration);
 
         public void EncodeInto(ReadOnlySpan<byte> pixels, long time, long duration, ref EncodedPacketWriter writer) =>
             encoder.EncodeInto(pixels, time, duration, ref writer);
-        public IReadOnlyList<EncodedSample> Drain() => [];
+        public IReadOnlyList<EncodedSample> Drain() => encoder.Drain();
         public void RequestKeyFrame() => encoder.RequestKeyFrame();
+        public int TargetBitrate => encoder.TargetBitrate;
         public int SetTargetBitrate(int bitrate) => encoder.SetTargetBitrate(bitrate);
-        public void Dispose() => encoder.Dispose();
+        public void Dispose()
+        {
+            header = null;
+            encoder.Dispose();
+        }
     }
 }

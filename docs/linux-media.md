@@ -35,6 +35,33 @@ dotnet build validation/linux-audio -c Release
 bash validation/linux-audio/virtual.sh dotnet "$PWD/validation/linux-audio/bin/Release/net10.0/LinuxAudio.dll"
 ```
 
+Rebuild `libhkaudio.so` for the timed `hk_audio_write` entry point. Older
+bridges use the untimed transfer. Exercise a full queue and cancellation
+with the PipeWire thread loop alone, without a running sound server.
+
+```sh
+mkdir -p validation/linux-audio/bin
+cc -std=gnu11 -pthread validation/linux-audio/chunks.c $(pkg-config --cflags --libs libpipewire-0.3) -o validation/linux-audio/bin/chunks
+timeout 5 validation/linux-audio/bin/chunks
+```
+
+Test discovery and playback without a running sound server or an audio
+device. The fixture checks which PulseAudio queries run for each combination
+of PipeWire inputs and outputs. It also checks partial results and diagnostics
+when one query fails. On Linux it exercises both `MediaDevices.ListDevices()`
+and `MediaDevices.DiscoverEndpoints()`.
+
+The playback checks interrupt the [speaker monitor](audio-monitor-microphones.md#device-failures)
+while it waits for input, both before the first block and after silent PCM.
+The check distinguishes write stalls, cancellation and disconnection, and verifies that
+the provider exits and the event loop is released on its owning thread.
+
+```sh
+mkdir -p validation/linux-audio/bin
+cc -std=c11 -pthread -shared -fPIC validation/linux-audio/pulse-stub.c -o validation/linux-audio/bin/pulse-stub.so
+dotnet run --project validation/linux-audio -c Release -- --pulse-stub "$PWD/validation/linux-audio/bin/pulse-stub.so"
+```
+
 ## Desktop input
 
 ```csharp
@@ -56,15 +83,25 @@ if (source != null)
 
 The common device list checks module availability and session environment variables. Opening the source requires `libhkscreen.so` and a working display. X11 requires a 32-bit BGRx visual. The desktop choice captures the entire root window. For individual displays, install `libxcb-randr0-dev` before building the desktop bridge and call `MediaDevices.ListScreensAsync()` on an X server supporting RandR 1.5. See [video inputs](video-inputs.md) for the selection API. On Wayland, install an XDG ScreenCast portal backend matching your compositor. PipeWire sources must provide CPU-readable BGRx or BGRA. WSLg may lack the portal backend. A declined request or a disconnect ends the worker.
 
+Rebuild `libhkscreen.so` to enable the [first-frame wait](video-inputs.md#first-screen-frame)
+after PipeWire accepts the selected streams. The user can take time to
+choose sources in the portal before this ten-second wait begins.
+
 - `portal` requests one screen or window. Older bridges keep this picker and never consume restore tokens.
 - `portal:multiple` requests up to eight monitors as one NV12 frame. The portal controls which monitors can be selected. The bridge uses compositor coordinates where available, falling back to portal order in a single row for missing or overlapping positions. The combined logical source area and the canvas each have a limit of 33,177,600 pixels.
 - `DesktopCapture.SupportsPortalRestore` detects the new Wayland bridge. To remember a choice with the user's consent, set `DesktopCapture.PortalRestoreStore` to a factory providing an `IPortalRestoreStore` per request. The default is null. Store tokens privately per device ID. `Take` removes a single-use token before opening the session. `Save` receives a replacement only if issued by the portal. The portal may still prompt. For fresh selection, forget the saved choice before reopening the device. A declined session does not retry automatically.
 
 The example requests 1280×720. For another fixed output size use `MediaDeviceSession.Screen(receive, width: 640, height: 360, frameRate: 30)`. To keep the previous Linux behavior, use `MediaDeviceSession.ScreenAtSourceSize(receive, frameRate: 30)` for source-sized frames with odd edges cropped. The SDK fits the source into the requested even dimensions with black borders. Resizing an XComposite window or changing the portal source does not change those output dimensions.
 
-Only start capture after the user selects a source. Frames are owned NV12 buffers with sRGB transfer. Preserve the frame format when creating a VideoLayer. A stalled X11 setup times out after five seconds. Cancellation releases the caller immediately.
-Until the X server responds or disconnects, one native connection attempt may remain pending.
+Only start capture after the user selects a source. Frames are owned NV12 buffers with sRGB transfer. Preserve the frame format when creating a VideoLayer.
 The rate is an upper bound. An odd last row or column is cropped.
+
+For the X11 desktop and individual displays, the connection attempt has a
+five-second timeout. One native connection attempt can remain pending until
+the server responds or disconnects. For XComposite windows, the
+[ten-second first-frame wait](video-inputs.md#first-screen-frame) includes
+the connection attempt. A stalled window reader keeps its slot until the
+native call returns, even after cancellation or timeout.
 
 ## Virtual camera
 

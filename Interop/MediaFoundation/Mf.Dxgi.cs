@@ -150,23 +150,14 @@ internal static unsafe partial class Mf
         Check(((delegate* unmanaged[Stdcall]<nint, uint, nuint, int>)Slot(transform, 23))(transform, 2, (nuint)manager));
     }
 
-    internal static DxgiNv12Frame? PullDxgi(nint transform, DxgiVideoDevice device,
-        (int Left, int Top, int Width, int Height) crop, bool allowHost, out byte[]? host,
-        out long timestamp, out long duration) =>
-        (DxgiNv12Frame?)PullTexture(transform, device, crop, allowHost, false, out host, out timestamp, out duration);
-
-    internal static DxgiP010Frame? PullP010(nint transform, DxgiVideoDevice device, int width, int height,
-        bool allowHost, out byte[]? host, out long timestamp, out long duration) =>
-        (DxgiP010Frame?)PullTexture(transform, device, (0, 0, width, height), allowHost, true,
-            out host, out timestamp, out duration);
-
-    private static DxgiVideoFrame? PullTexture(nint transform, DxgiVideoDevice device,
-        (int Left, int Top, int Width, int Height) crop, bool allowHost, bool p010, out byte[]? host,
-        out long timestamp, out long duration)
+    // Use the same host path for a software MFT, caller-supplied system memory
+    // and a decoder-provided sample that failed texture export.
+    internal static DxgiVideoFrame? PullVideo(nint transform, DxgiVideoDevice? device,
+        in MfVideoDecoderOutput layout, out byte[]? host, out long timestamp, out long duration)
     {
         host = null;
         timestamp = duration = 0;
-        using var requested = allowHost ? PrepareOutputSample(transform) : default;
+        using var requested = device == null || layout.Host.HasValue ? PrepareOutputSample(transform) : default;
         var output = new OutputBuffer { Sample = requested.Pointer };
         uint status;
         int hr = ((delegate* unmanaged[Stdcall]<nint, uint, uint, OutputBuffer*, uint*, int>)Slot(transform, 25))(
@@ -175,30 +166,34 @@ internal static unsafe partial class Mf
         using var provided = new ScopedReference(output.Sample != requested.Pointer ? output.Sample : 0);
         if (hr == unchecked((int)0xC00D6D72)) return null;
         Check(hr);
-        if (output.Sample == 0) throw new InvalidDataException("The decoder did not supply a texture.");
+        if (output.Sample == 0) throw new InvalidDataException("The decoder did not supply a sample.");
         long time, period;
         Check(((delegate* unmanaged[Stdcall]<nint, long*, int>)Slot(output.Sample, 35))(output.Sample, &time));
         timestamp = time;
-        duration = ((delegate* unmanaged[Stdcall]<nint, long*, int>)Slot(output.Sample, 37))(output.Sample, &period) < 0 ||
-            period <= 0 ? 333333 : period;
-        if (output.Sample == requested.Pointer)
+        // Leave host-only timing and missing durations based on output PTS.
+        if (device != null && ((delegate* unmanaged[Stdcall]<nint, long*, int>)Slot(output.Sample, 37))(output.Sample, &period) >= 0 && period > 0)
+            duration = period;
+        if (device != null && output.Sample != requested.Pointer)
         {
-            host = ReadPacket(output.Sample).Data;
-            return null;
+            nint buffer;
+            Check(((delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)Slot(output.Sample, 40))(output.Sample, 0, &buffer));
+            using var reference = new ScopedReference(buffer);
+            try { return CopyDxgiBuffer(device, buffer, layout.Crop, layout.IsP010); }
+            catch (Exception error) when (layout.Host.HasValue && error is InvalidCastException or NotSupportedException
+                or COMException or ArgumentException or UnauthorizedAccessException)
+            {
+                // Read this same sample before releasing it, without pulling another picture.
+            }
         }
-        nint buffer;
-        Check(((delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)Slot(output.Sample, 40))(output.Sample, 0, &buffer));
-        using var reference = new ScopedReference(buffer);
-        try { return CopyDxgiBuffer(device, buffer, crop, p010); }
-        catch (Exception error) when (allowHost && error is InvalidCastException or NotSupportedException
-            or COMException or ArgumentException or UnauthorizedAccessException)
-        {
-            // A D3D-aware transform can still provide system-memory samples, or
-            // the device can decline encoder-bound texture copies. Read this sample
-            // before releasing it instead of pulling a second picture.
-            host = ReadPacket(output.Sample).Data;
-            return null;
-        }
+        nint pointer;
+        Check(((delegate* unmanaged[Stdcall]<nint, nint*, int>)Slot(output.Sample, 41))(output.Sample, &pointer));
+        using var contiguous = new ScopedReference(pointer);
+        byte* bytes;
+        uint length;
+        Check(((delegate* unmanaged[Stdcall]<nint, byte**, uint*, uint*, int>)Slot(pointer, 3))(pointer, &bytes, null, &length));
+        try { host = layout.Pack(new ReadOnlySpan<byte>(bytes, checked((int)length)), device != null); }
+        finally { Check(((delegate* unmanaged[Stdcall]<nint, int>)Slot(pointer, 4))(pointer)); }
+        return null;
     }
 
     private static DxgiVideoFrame CopyDxgiBuffer(DxgiVideoDevice device, nint buffer,

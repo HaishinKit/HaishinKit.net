@@ -57,6 +57,8 @@ for (int index = 0; index < rates.Length; index++)
             }
             if (peak < 1000) throw new InvalidDataException("Decoded AAC was silent.");
         }
+        if (rate == 64000) AacPcmReuseCheck.Run(decoder, asc, packets[^1], channels);
+        if (rate <= 48000) AacPlaybackCheck.Run(asc, packets[^1], rate, channels);
         Console.WriteLine($"AAC-LC {rate} Hz {channels} ch, delay {encoder.Lookahead}, ASC {Convert.ToHexString(asc)} passed.");
     }
 }

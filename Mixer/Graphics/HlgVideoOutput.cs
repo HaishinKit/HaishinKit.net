@@ -11,7 +11,8 @@ namespace HaishinKit.Mixer.Graphics;
 public sealed partial class HlgVideoOutput : IDisposable
 {
     readonly int width, height;
-    readonly byte[] p010;
+    readonly int p010ByteCount;
+    byte[]? p010;
     public VideoStreamCodec Codec { get; }
 
     /// <summary>Pass this registry to MediaMixerOutput with the matching codec and dimensions.</summary>
@@ -34,7 +35,7 @@ public sealed partial class HlgVideoOutput : IDisposable
     /// <summary>Creates a P010 output with an explicit encoder. See CodecCapabilities.HlgEncoders for explicit choices.
     /// A null selector allows GPU preference at publication startup. Explicit choices never fall back to another encoder.</summary>
     public HlgVideoOutput(int width, int height, VideoStreamCodec codec, VideoCompositorMode mode, string? hardware)
-        : this(SelectFactory(codec, hardware), width, height, codec, mode)
+        : this(VideoHardware.Current.BindHlgEncoder(codec, hardware), width, height, codec, mode)
     {
         if (hardware == null) Registry.AutomaticHlgOutput = this;
     }
@@ -42,7 +43,7 @@ public sealed partial class HlgVideoOutput : IDisposable
     /// <summary>Use automatic native composition with CPU fallback on hosts without a Vulkan loader.
     /// Disabling Vulkan is only valid for Auto or CPU mode.</summary>
     public HlgVideoOutput(int width, int height, VideoStreamCodec codec, VideoCompositorMode mode, string? hardware, bool enableVulkan)
-        : this(SelectFactory(codec, hardware), width, height, codec, mode, enableVulkan)
+        : this(VideoHardware.Current.BindHlgEncoder(codec, hardware), width, height, codec, mode, enableVulkan)
     {
         if (hardware == null) Registry.AutomaticHlgOutput = this;
     }
@@ -55,15 +56,8 @@ public sealed partial class HlgVideoOutput : IDisposable
     /// The caller owns the device and must keep it alive for the life of the encoder.</summary>
     public HlgVideoOutput(int width, int height, VideoStreamCodec codec, VideoCompositorMode mode,
         string? hardware, DxgiVideoDevice device)
-        : this((hardware, codec) switch
-        {
-            (null, _) => SelectFactory(codec, null),
-            ("media-foundation", VideoStreamCodec.HevcAnnexB) =>
-                new Codecs.MediaFoundation.MediaFoundationHlgEncoderFactory(device) { RequireHardwareMft = true },
-            ("nvenc", VideoStreamCodec.HevcAnnexB or VideoStreamCodec.Av1) =>
-                new HardwareHlgEncoderFactory(hardware, codec) { Device = device ?? throw new ArgumentNullException(nameof(device)) },
-            _ => throw new NotSupportedException($"Unsupported DXGI HLG encoder: {hardware}/{codec}.")
-        }, width, height, codec, mode)
+        : this(hardware == null ? VideoHardware.Current.BindHlgEncoder(codec, null)
+            : VideoHardware.BindDxgiHlgEncoder(hardware, codec, device), width, height, codec, mode)
     {
         uploadDevice = device ?? throw new ArgumentNullException(nameof(device));
         if (hardware == null) Registry.AutomaticHlgOutput = this;
@@ -72,8 +66,7 @@ public sealed partial class HlgVideoOutput : IDisposable
     /// <summary>Use the receiver's shared device for HEVC Main10. A host-only MFT
     /// can still consume the original packed P010 frames when direct input is unavailable.</summary>
     public HlgVideoOutput(int width, int height, VideoCompositorMode mode, DxgiVideoDevice device)
-        : this(new Codecs.MediaFoundation.MediaFoundationHlgEncoderFactory(device, allowHostFallback: true),
-            width, height, VideoStreamCodec.HevcAnnexB, mode)
+        : this(VideoHardware.BindReceiverHlgEncoder(device), width, height, VideoStreamCodec.HevcAnnexB, mode)
     {
         uploadDevice = device;
         Registry.AutomaticHlgOutput = this;
@@ -93,15 +86,19 @@ public sealed partial class HlgVideoOutput : IDisposable
         else Registry.DeferredHlgCodec = codec;
         this.width = width;
         this.height = height;
-        p010 = new byte[checked(Nv12Size.ByteCount(width, height) * 2)];
+        p010ByteCount = checked(Nv12Size.ByteCount(width, height) * 2);
         Compositor = new VideoCompositor(mode, hlg: true, enableVulkan);
     }
+
+    // Direct GPU submissions can bypass packed composition for the entire session.
+    byte[] PackedBuffer => p010 ??= new byte[p010ByteCount];
 
     /// <summary>Returns the output's reusable P010 buffer. Consume or copy it before the next call.</summary>
     public byte[] Compose(ReadOnlySpan<VideoLayer> layers)
     {
-        Compositor.ComposeHlg(width, height, layers, p010);
-        return p010;
+        var buffer = PackedBuffer;
+        Compositor.ComposeHlg(width, height, layers, buffer);
+        return buffer;
     }
 
     /// <summary>Let SendHlg forward a native P010 image, including native scene
@@ -113,7 +110,7 @@ public sealed partial class HlgVideoOutput : IDisposable
 
     /// <summary>Uses the completed P010 surface on this output worker without staging a mapped GPU frame.</summary>
     public void ComposeSurface<T>(ReadOnlySpan<VideoLayer> layers, T state, Action<T, VideoSurface> consume) =>
-        Compositor.ComposeSurface(width, height, layers, p010, state, consume);
+        Compositor.ComposeSurface(width, height, layers, PackedBuffer, state, consume);
 
     public void Dispose()
     {
@@ -122,39 +119,6 @@ public sealed partial class HlgVideoOutput : IDisposable
         ReleaseUploads();
 #endif
     }
-
-    static IVideoEncoderFactory? SelectFactory(VideoStreamCodec codec, string? hardware)
-    {
-        var factory = FindFactory(codec, hardware);
-        if (factory == null && (hardware != null || !CodecCapabilities.HlgEncoders.Any(route => route.Codec == codec)))
-            throw new NotSupportedException($"HLG output is unavailable for {codec} on this platform.");
-        return factory;
-    }
-
-    internal static IVideoEncoderFactory? FindFactory(VideoStreamCodec codec, string? hardware = null) => codec switch
-    {
-#if WINDOWS
-        VideoStreamCodec.HevcAnnexB when OperatingSystem.IsWindows() && hardware == "media-foundation" =>
-            new Codecs.MediaFoundation.MediaFoundationHlgEncoderFactory { RequireHardwareMft = true },
-        VideoStreamCodec.HevcAnnexB or VideoStreamCodec.Av1 when OperatingSystem.IsWindows() && hardware == "nvenc" =>
-            new HardwareHlgEncoderFactory(hardware, codec),
-#else
-        VideoStreamCodec.HevcAnnexB or VideoStreamCodec.Av1 when OperatingSystem.IsLinux() && hardware is "nvenc" or "vaapi" =>
-            new HardwareHlgEncoderFactory(hardware, codec),
-        VideoStreamCodec.HevcAnnexB when OperatingSystem.IsMacOS() && hardware == "video-toolbox" =>
-            new Codecs.VideoToolbox.VideoToolboxHlgEncoderFactory(requireHardware: true),
-#endif
-        VideoStreamCodec.HevcAnnexB when hardware == "vulkan" && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) =>
-            Codecs.VulkanVideo.VulkanVideoEncoderFactory.HevcHlg,
-        _ when hardware != null => null,
-        VideoStreamCodec.Av1 => SoftwareVideoCodecs.HlgEncoder(codec),
-#if WINDOWS
-        VideoStreamCodec.HevcAnnexB when OperatingSystem.IsWindows() => new Codecs.MediaFoundation.MediaFoundationHlgEncoderFactory(),
-#else
-        VideoStreamCodec.HevcAnnexB when OperatingSystem.IsMacOS() => new Codecs.VideoToolbox.VideoToolboxHlgEncoderFactory(),
-#endif
-        _ => null
-    };
 
     /// <summary>Tests one black P010 keyframe on a worker thread, independently of the compositor.</summary>
     public static CodecProbeResult ProbeEncoder(VideoStreamCodec codec, VideoEncoderSettings settings) =>
@@ -167,17 +131,14 @@ public sealed partial class HlgVideoOutput : IDisposable
             ArgumentNullException.ThrowIfNull(settings);
             if (CodecCapabilities.GetHlgVideoEncoderOptions(codec, hardware)?.SupportsOverrides(settings) != true)
                 throw new NotSupportedException("Unsupported HLG codec or encoder overrides.");
-            var factory = FindFactory(codec, hardware)!;
+            var factory = VideoHardware.Current.FindHlgEncoder(codec, hardware)!;
             if (factory is HardwareHlgEncoderFactory gpu && codec == VideoStreamCodec.Av1)
             {
                 gpu.ProbeAv1(settings);
                 return;
             }
             using var probe = factory.Create(codec, settings);
-            // Asynchronous Media Foundation transforms may buffer the first frame until drain.
-            var packets = probe.Encode(BlackFrame(settings), 0, TimeSpan.TicksPerSecond / settings.FrameRate);
-            if (!packets.Concat(probe.Drain()).Any(packet => packet.IsKeyFrame == true && packet.Data.Length > 0))
-                throw new InvalidOperationException("Missing HLG keyframe.");
+            CodecCapabilities.CheckFirstPicture(probe, settings, hlg: true);
         });
 
     internal static byte[] BlackFrame(VideoEncoderSettings settings)

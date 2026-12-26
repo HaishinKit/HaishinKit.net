@@ -9,6 +9,9 @@ if (args is ["--window-low-fps"]) { await WindowFixture.RunAsync(1); return; }
 if (args is ["--window"]) { await WindowFixture.RunAsync(); return; }
 #endif
 
+await WgcDeadlineChecks.RunAsync();
+if (args is ["--wgc-deadline"]) return;
+
 var choices = new[]
 {
     ("win:desktop", ScreenTargetKind.Desktop), ("x11", ScreenTargetKind.Desktop),
@@ -54,25 +57,12 @@ foreach (var (w, h, limit, outW, outH) in new[]
         throw new Exception("Screen fit did not preserve bounds, pixels or format.");
 }
 
-var merge = typeof(MediaDevices).GetMethod("MergeScreenChoices", BindingFlags.NonPublic | BindingFlags.Static)!
-    .CreateDelegate<Func<IReadOnlyList<MediaDevice>, MediaDevice[], IReadOnlyList<MediaDevice>?, IReadOnlyList<MediaDevice>?, ScreenRefreshResult>>();
-var desktop = new MediaDevice("x11", "Desktop", MediaDeviceKind.Screen);
-var display = new MediaDevice("x11:display:DP-1", "Display", MediaDeviceKind.Screen);
-var window = new MediaDevice("window:id", "Window", MediaDeviceKind.Screen);
-MediaDevice[] prior = [desktop, display, window];
-foreach (var failed in new[] { ScreenTargetKind.None, ScreenTargetKind.Display, ScreenTargetKind.Window,
-    ScreenTargetKind.Display | ScreenTargetKind.Window })
-{
-    var result = merge([desktop], prior, failed.HasFlag(ScreenTargetKind.Display) ? null : [],
-        failed.HasFlag(ScreenTargetKind.Window) ? null : []);
-    if (result.FailedTargets != failed || result.Screens == null ||
-        !result.Screens.SequenceEqual(prior.Where(d => d == desktop || failed.HasFlag(d.ScreenTarget)), ReferenceEqualityComparer.Instance))
-        throw new Exception("Failed optional scans must retain only their own previous choices.");
-}
+await ScreenDiscoveryChecks.Synthetic();
 var screens = await MediaDevices.ListScreensAsync();
 var refreshed = await MediaDevices.RefreshScreensAsync(screens);
-if (refreshed.Screens == null || refreshed.Screens.Any(d => d.Kind != MediaDeviceKind.Screen))
-    throw new Exception("Screen refresh failed.");
+ScreenDiscoveryChecks.Snapshot(refreshed, screens);
+foreach (var diagnostic in refreshed.Diagnostics)
+    Console.WriteLine($"{diagnostic.Targets}: {diagnostic.Backend} / {diagnostic.Reason}");
 bool macScreen = OperatingSystem.IsMacOS() && (args is ["--display"] or ["--desktop"]);
 if (macScreen &&
     MediaDevices.TryRefreshScreens()?.Any(d => d.ScreenTarget == ScreenTargetKind.Display) != true)

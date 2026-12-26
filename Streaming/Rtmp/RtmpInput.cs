@@ -1,8 +1,4 @@
 using System.Runtime.InteropServices;
-#if WINDOWS
-using VulkanAv1Decoder = HaishinKit.Codecs.VulkanVideo.VulkanAv1Decoder;
-using HaishinKit.Interop.MediaFoundation;
-#endif
 using HaishinKit.Codecs;
 using System.Buffers.Binary;
 using System.Net;
@@ -60,7 +56,7 @@ public sealed class RtmpInput : IStreamPlayback, IBufferedPlayback, IConnectionS
         set => playback.GetObserver = value;
     }
 
-    private readonly DecodedMediaPlayback playback = new(48000, 2, TimeProvider.System);
+    private readonly DecodedMediaPlayback playback = new(48000, 2, TimeProvider.System) { AllowVideoOnly = true };
     private readonly RtmpMediaEvents mediaEvents = new();
 
     /// <summary>Latest color information on the active input, or null before metadata or after reset.</summary>
@@ -108,7 +104,9 @@ public sealed class RtmpInput : IStreamPlayback, IBufferedPlayback, IConnectionS
     /// <remarks>
     /// Automatic playback tries native Main10 hardware first, then the host decoder on startup failure.
     /// An explicit HLG or Vulkan AV1 selection requires that backend.
-    /// Enhanced RTMP SequenceEnd drains the HEVC decoder while the RTMP connection stays active.
+    /// A changed HEVC SequenceStart drains the previous decoder even without SequenceEnd.
+    /// Playback resumes on the next keyframe with the original timeline. Repeated headers are ignored.
+    /// SequenceEnd drains the decoder while the RTMP connection stays active.
     /// A stream stop or connection close ends live playback immediately and clears queued frames.
     /// </remarks>
     public bool HlgPlayback { get; init; }
@@ -223,7 +221,7 @@ public sealed class RtmpInput : IStreamPlayback, IBufferedPlayback, IConnectionS
                 state = RtmpInputState.Connected;
                 ready?.TrySetResult();
             }
-            ReadMedia(player.ReadMessageAsync, player.IsMediaStream, token, counters.Media,
+            ReadMedia(player.ReadPlaybackAsync, player.IsMediaStream, token, counters.Media,
                 ready: ready, startup: connect.Token);
         }, ready, startup);
     }
@@ -259,7 +257,7 @@ public sealed class RtmpInput : IStreamPlayback, IBufferedPlayback, IConnectionS
                         await AcceptPublish(chunks, pending.Token).ConfigureAwait(false);
                         playback.NotifyInputStarted();
                         state = RtmpInputState.Connected;
-                        ReadMedia(chunks.ReadAsync, id => id == 1, token, counters.Media, chunks);
+                        ReadMedia(chunks.ReadPlaybackAsync, id => id == 1, token, counters.Media, chunks);
                     }
                     catch (Exception error) when (IsInputError(error)) { }
                     finally
@@ -352,40 +350,14 @@ public sealed class RtmpInput : IStreamPlayback, IBufferedPlayback, IConnectionS
         }
         else
         {
-            if (registry.HasRegisteredDecoder(VideoStreamCodec.H264AnnexB) ||
-#if WINDOWS
-                OperatingSystem.IsWindows() ||
-#else
-                SoftwareVideoCodecs.CanDecode(VideoStreamCodec.H264AnnexB) ||
-                Codecs.VideoToolbox.VideoToolboxDecoderFactory.IsLibraryAvailable() ||
-#endif
-                registry.HasAutomaticAvcHardware())
-                codecs.Add("avc1");
-            if (registry.HasRegisteredDecoder(VideoStreamCodec.HevcAnnexB) ||
-#if WINDOWS
-                (OperatingSystem.IsWindows() && Mf.HasHevcDecoder()) ||
-#else
-                SoftwareVideoCodecs.CanDecode(VideoStreamCodec.HevcAnnexB) ||
-                Codecs.VideoToolbox.VideoToolboxDecoderFactory.IsLibraryAvailable() ||
-#endif
-                registry.HasAutomaticHevcHardware())
-                codecs.Add("hvc1");
-#if WINDOWS
-            av1Available = useVulkanAv1 ? VulkanAv1Decoder.IsLibraryAvailable() :
-                SoftwareVideoCodecs.CanDecode(VideoStreamCodec.Av1);
-#else
-            av1Available = useVulkanAv1 || Codecs.VideoToolbox.VideoToolboxAv1Decoder.IsHardwareSupported ||
-                SoftwareVideoCodecs.CanDecode(VideoStreamCodec.Av1);
-#endif
-            bool vpxAvailable = SoftwareVideoCodecs.CanDecode(VideoStreamCodec.Vp9);
-            if (registry.HasRegisteredDecoder(VideoStreamCodec.Vp8) || vpxAvailable)
-                codecs.Add("vp08");
-            if (registry.HasRegisteredDecoder(VideoStreamCodec.Vp9) || vpxAvailable)
-                codecs.Add("vp09");
+            var sdr = registry.ProbeSdrDecoders(useVulkanAv1);
+            if (sdr.Avc) codecs.Add("avc1");
+            if (sdr.Hevc) codecs.Add("hvc1");
+            if (sdr.Vp8) codecs.Add("vp08");
+            if (sdr.Vp9) codecs.Add("vp09");
+            av1Available = sdr.Av1;
         }
-        if (av1Available || (!hlg && !useVulkanAv1 && (registry.HasRegisteredDecoder(VideoStreamCodec.Av1) ||
-            registry.HasAutomaticAv1Hardware())))
-            codecs.Add("av01");
+        if (av1Available) codecs.Add("av01");
         if (AudioCodecRegistry.Shared.HasRegisteredDecoder(AudioStreamCodec.Opus) ||
             AudioCodecRegistry.IsOpusDecoderAvailable)
             codecs.Add("Opus");
@@ -396,7 +368,7 @@ public sealed class RtmpInput : IStreamPlayback, IBufferedPlayback, IConnectionS
         return codecs.ToArray();
     }
 
-    private void ReadMedia(Func<CancellationToken, Task<RtmpChunks.Message>> read, Func<uint, bool> stream,
+    private void ReadMedia(Func<CancellationToken, ValueTask<RtmpChunks.PlaybackMessage>> read, Func<uint, bool> stream,
         CancellationToken token, MediaTrafficCounter media, RtmpChunks? server = null,
         TaskCompletionSource? ready = null, CancellationToken startup = default)
     {
@@ -423,19 +395,20 @@ public sealed class RtmpInput : IStreamPlayback, IBufferedPlayback, IConnectionS
         bool inputStarted = server is not null;
         while (!token.IsCancellationRequested)
         {
-            RtmpChunks.Message message;
+            RtmpChunks.PlaybackMessage message;
             try
             {
-                message = read(ready is { Task.IsCompleted: false } ? startup : token).GetAwaiter().GetResult();
+                var pending = read(ready is { Task.IsCompleted: false } ? startup : token);
+                message = pending.IsCompletedSuccessfully ? pending.Result : pending.AsTask().GetAwaiter().GetResult();
             }
             catch (EndOfStreamException) when (!token.IsCancellationRequested)
             {
-                decoder.Drain(token);
+                FinishInput();
                 throw;
             }
             if (server is not null)
             {
-                ApplyChunkControl(server, message);
+                ApplyChunkControl(server, message.Type, message.Payload.Span);
                 if (server.BytesReceived - acknowledged >= AckWindow)
                 {
                     acknowledged = server.BytesReceived;
@@ -446,26 +419,39 @@ public sealed class RtmpInput : IStreamPlayback, IBufferedPlayback, IConnectionS
             }
             if (message.Type is 20 or 17)
             {
-                var command = DecodeCommand(message);
-                string? status = command.OfType<Dictionary<string, object?>>().LastOrDefault()?.GetValueOrDefault("code") as string;
-                if (command.FirstOrDefault() is "closeStream" or "deleteStream" ||
-                    status is "NetStream.Play.Stop" or "NetStream.Play.Complete")
+                if (message.StreamId != 0 && !stream(message.StreamId))
+                    continue;
+                var command = DecodeCommand(message.Type, message.Payload.Span);
+                // deleteStream identifies the stream in the command on the connection (ID 0).
+                if (message.StreamId == 0 && command is ["deleteStream", _, _, double id, ..] &&
+                    (id is not (> 0 and <= uint.MaxValue) || id != Math.Truncate(id) || !stream((uint)id)))
+                    continue;
+                switch (RtmpStatusEventArgs.ClassifyStreamCommand(command, playing: true, out _))
                 {
-                    decoder.Drain(token);
-                    return;
+                    case RtmpStreamAction.Start:
+                        MarkReady();
+                        break;
+                    case RtmpStreamAction.Fail:
+                        throw new IOException("RTMP playback failed.");
+                    case RtmpStreamAction.Stop:
+                        FinishInput();
+                        return;
                 }
-                if (command.FirstOrDefault() is "_error" ||
-                    status is "NetStream.Play.StreamNotFound" or "NetStream.Play.Failed")
-                    throw new IOException("RTMP playback failed.");
-                if (status == "NetStream.Play.Start")
-                    MarkReady();
             }
             else if (stream(message.StreamId))
             {
                 if (message.Type is 8 or 9 or 22)
                     NotifyInputStarted();
-                decoder.Push(message);
+                decoder.PushPlayback(message);
             }
+        }
+
+        void FinishInput()
+        {
+            decoder.Drain(token);
+            // Unlike a sequence change, both exits discard this publisher's queue.
+            // Release it before decoder disposal snapshots unseen GPU pictures.
+            playback.Clear();
         }
 
         void NotifyInputStarted()
@@ -510,10 +496,10 @@ public sealed class RtmpInput : IStreamPlayback, IBufferedPlayback, IConnectionS
         while (true)
         {
             var message = await chunks.ReadAsync(token).ConfigureAwait(false);
-            ApplyChunkControl(chunks, message);
+            ApplyChunkControl(chunks, message.Type, message.Payload);
             if (message.Type is not (20 or 17))
                 continue;
-            var fields = DecodeCommand(message);
+            var fields = DecodeCommand(message.Type, message.Payload);
             if (fields.Count < 2 || fields[1] is not double transaction)
                 continue;
             switch (fields[0])
@@ -567,17 +553,16 @@ public sealed class RtmpInput : IStreamPlayback, IBufferedPlayback, IConnectionS
             chunks.WriteAsync(3, 20, streamId, 0, RtmpAmf0.Encode(fields), token);
     }
 
-    private static void ApplyChunkControl(RtmpChunks chunks, RtmpChunks.Message message)
+    private static void ApplyChunkControl(RtmpChunks chunks, byte type, ReadOnlySpan<byte> data)
     {
-        if (message.Type == 1 && message.Payload.Length == 4)
-            chunks.SetReceiveSize(BinaryPrimitives.ReadUInt32BigEndian(message.Payload));
-        if (message.Type == 2 && message.Payload.Length == 4)
-            chunks.Abort(BinaryPrimitives.ReadUInt32BigEndian(message.Payload));
+        if (type == 1 && data.Length == 4)
+            chunks.SetReceiveSize(BinaryPrimitives.ReadUInt32BigEndian(data));
+        if (type == 2 && data.Length == 4)
+            chunks.Abort(BinaryPrimitives.ReadUInt32BigEndian(data));
     }
 
-    private static List<object?> DecodeCommand(RtmpChunks.Message message) =>
-        message.Type == 20 ? RtmpAmf0.Decode(message.Payload) :
-        message.Payload is [0, ..] ? RtmpAmf0.Decode(message.Payload.AsSpan(1)) : [];
+    private static List<object?> DecodeCommand(byte type, ReadOnlySpan<byte> data) =>
+        type == 20 ? RtmpAmf0.Decode(data) : data is [0, ..] ? RtmpAmf0.Decode(data[1..]) : [];
 
     public ScreenFrame? GetVideo() => playback.ReadVideo();
     ScreenFrame? IBufferedPlayback.ReadVideo(PlaybackVideoReader reader) => playback.ReadVideo(reader);

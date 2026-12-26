@@ -5,6 +5,7 @@
     <TargetFramework Condition="'$(OS)' == 'Windows_NT'">net10.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <DefineConstants Condition="'$(TargetFramework)' == 'net10.0-windows' or '$(HaishinKitEnableVulkan)' == 'true'">$(DefineConstants);HAISHINKIT_VULKAN</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../HaishinKit.csharp.csproj" />

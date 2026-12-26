@@ -18,29 +18,38 @@ public sealed unsafe class VulkanAv1Decoder : IDisposable
 #if HAISHINKIT_VULKAN
     private VulkanVideoCompositor? transfer;
     private readonly Action<GpuVideoFrame?, ScreenFrame?, TimeSpan>? receive;
+    private readonly AutomaticVideoDecoder.HostOutput host;
 
-    internal VulkanAv1Decoder(bool hlg, Action<GpuVideoFrame?, ScreenFrame?, TimeSpan> receive) : this(hlg)
+    internal VulkanAv1Decoder(bool hlg, Action<GpuVideoFrame?, ScreenFrame?, TimeSpan> receive,
+        AutomaticVideoDecoder.HostOutput host) : this(hlg)
     {
         this.receive = receive;
+        this.host = host;
         try { transfer = VulkanVideoCompositor.ForDecoder(handle, hlg); }
-        catch (Exception error) when (error is Silk.NET.Core.Loader.SymbolLoadingException || GpuVideoCapabilities.Recoverable(error))
+        catch (Exception error) when (OptionalVulkan.Recoverable(error))
         {
             Trace.TraceWarning("Vulkan AV1 device handoff unavailable: {0}", error.Message);
         }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    private void DisableTransfer(Exception error)
+    {
+        OptionalVulkan.Release(ref transfer);
+        Trace.TraceWarning("Vulkan AV1 copy unavailable: {0}", error.Message);
     }
 #endif
     private bool finished;
     private bool failed;
 
     /// <summary>Checks whether the optional native AV1 backend is installed.</summary>
-    public static bool IsLibraryAvailable()
-    {
-        if (!(OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) ||
-            !NativeLibrary.TryLoad(Library, typeof(VulkanAv1Decoder).Assembly, DllImportSearchPath.AssemblyDirectory, out nint native))
-            return false;
-        NativeLibrary.Free(native);
-        return true;
-    }
+    public static bool IsLibraryAvailable() => (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) &&
+        NativeBridgeProbe.Inspect(Library, typeof(VulkanAv1Decoder).Assembly,
+            static bridge => bridge.IsLoaded, DllImportSearchPath.AssemblyDirectory);
 
     /// <summary>Checks whether the Vulkan Video AV1 backend can initialize on this host.</summary>
     /// <remarks>Session creation occurs at the first picture. The driver must support its profile,
@@ -90,6 +99,9 @@ public sealed unsafe class VulkanAv1Decoder : IDisposable
         }
     }
 
+    /// <summary>Ends input and reads delayed pictures. Repeated calls return no pictures.</summary>
+    /// <remarks>Cancellation before finishing starts leaves the session open. Once finishing starts,
+    /// even an error or cancellation ends input. Create a new decoder for further input.</remarks>
     public IReadOnlyList<VulkanAv1Frame> Drain(CancellationToken cancellationToken = default)
     {
         lock (gate)
@@ -99,10 +111,10 @@ public sealed unsafe class VulkanAv1Decoder : IDisposable
                 return [];
             CheckActive();
             cancellationToken.ThrowIfCancellationRequested();
+            finished = true;
             byte* error = stackalloc byte[512];
             if (Finish(handle, error, 512) < 0)
                 throw NativeError(error);
-            finished = true;
             return ReadFrames(flush: true, cancellationToken);
         }
     }
@@ -118,8 +130,19 @@ public sealed unsafe class VulkanAv1Decoder : IDisposable
             NativeFrame frame;
 #if HAISHINKIT_VULKAN
             NativeImage image = default;
-            int status = transfer != null ? NextImage(handle, out frame, out image, error, 512) :
-                Next(handle, out frame, error, 512);
+            int status;
+            if (transfer != null)
+            {
+                try { status = NextImage(handle, out frame, out image, error, 512); }
+                catch (EntryPointNotFoundException missing)
+                {
+                    // An older bridge has not consumed a picture yet. After NextImage
+                    // succeeds, only Download may retrieve that same picture.
+                    DisableTransfer(missing);
+                    status = Next(handle, out frame, error, 512);
+                }
+            }
+            else status = Next(handle, out frame, error, 512);
 #else
             int status = Next(handle, out frame, error, 512);
 #endif
@@ -143,16 +166,14 @@ public sealed unsafe class VulkanAv1Decoder : IDisposable
                                 gpu = transfer.CopyPicture(image.Handle, image.Layout, image.Layer,
                                     (int)frame.Width, (int)frame.Height);
                             }
-                            catch (Exception error2) when (error2 is Silk.NET.Core.Loader.SymbolLoadingException || GpuVideoCapabilities.Recoverable(error2))
+                            catch (Exception error2) when (OptionalVulkan.Recoverable(error2))
                             {
-                                Trace.TraceWarning("Vulkan AV1 copy unavailable: {0}", error2.Message);
-                                transfer.ReleaseReference();
-                                transfer = null;
+                                DisableTransfer(error2);
                             }
                         }
                         if (gpu == null && Download(handle, ref frame, error, 512) < 0) throw NativeError(error);
                     }
-                    using (gpu) receive(gpu, gpu == null ? Pack(frame) : null, pts);
+                    using (gpu) receive(gpu, gpu == null ? Pack(frame, host) : null, pts);
                     if (handle.IsClosed) return [];
                     continue;
                 }
@@ -169,7 +190,7 @@ public sealed unsafe class VulkanAv1Decoder : IDisposable
         }
     }
 
-    private ScreenFrame Pack(NativeFrame source)
+    private ScreenFrame Pack(NativeFrame source, AutomaticVideoDecoder.HostOutput output = default)
     {
         if (source.Width is < 1 or > 8192 || source.Height is < 1 or > 8192 || source.BitDepth is not (8 or 10))
             throw new NotSupportedException("Vulkan AV1 requires 8-bit or 10-bit 4:2:0 video within 8192 × 8192.");
@@ -185,7 +206,7 @@ public sealed unsafe class VulkanAv1Decoder : IDisposable
         int luma = width * height;
         int inputBytes = source.BitDepth == 10 ? 2 : 1;
         int outputBytes = hlg ? 2 : 1;
-        byte[] pixels = new byte[(luma + luma / 2) * outputBytes];
+        byte[] pixels = output.Rent((luma + luma / 2) * outputBytes);
         for (int y = 0; y < height; y++)
         {
             var row = pixels.AsSpan(y * width * outputBytes, width * outputBytes);
@@ -230,10 +251,11 @@ public sealed unsafe class VulkanAv1Decoder : IDisposable
         lock (gate)
         {
 #if HAISHINKIT_VULKAN
-            transfer?.ReleaseReference();
-            transfer = null;
-#endif
+            try { OptionalVulkan.Release(ref transfer); }
+            finally { handle.Dispose(); }
+#else
             handle.Dispose();
+#endif
         }
     }
 

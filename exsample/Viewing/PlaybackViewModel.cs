@@ -91,12 +91,29 @@ internal sealed class PlaybackViewModel : ObservableObject
     {
         if (!HasSpeakerPicker || Scanning) return;
         Scanning = true;
-        try { ApplySpeakers(await Task.Run(MediaDevices.ListDevices)); }
+        try
+        {
+            if (OperatingSystem.IsMacOS())
+                ApplySpeakerScan(await Task.Run(MediaDevices.DiscoverEndpoints));
+            else
+                ApplySpeakers(await Task.Run(MediaDevices.ListDevices));
+        }
         catch (Exception) { report("音声出力を取得できません。"); }
         finally { Scanning = false; }
     }
 
     internal int SpeakerLossVersion { get; private set; }
+
+    internal void ApplySpeakerScan(MediaDeviceDiscoveryResult scan)
+    {
+        // A failed CoreAudio query does not establish that the selected output disappeared.
+        if (scan.GetStatus(MediaDeviceKind.Speaker) == MediaDeviceDiscoveryStatus.Unavailable)
+        {
+            report("音声出力を取得できません。");
+            return;
+        }
+        ApplySpeakers(scan.Devices);
+    }
 
     internal void ApplySpeakers(IReadOnlyList<MediaDevice> devices)
     {

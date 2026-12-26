@@ -240,7 +240,8 @@ public sealed class SrtListener : IStreamPlayback, IBufferedPlayback, IConnectio
         ready?.TrySetResult();
         try
         {
-            using var decoder = new SrtPlaybackDecoder(playback, videoCodecs, VideoTrackId, AudioTrackId);
+            using var decoder = new SrtPlaybackDecoder(playback, videoCodecs, VideoTrackId, AudioTrackId)
+                { Cancellation = cancellation };
             byte[] message = new byte[SrtSocket.PayloadBytes];
             while (!cancellation.IsCancellationRequested)
             {

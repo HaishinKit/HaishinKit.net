@@ -4,10 +4,11 @@ using Microsoft.Win32.SafeHandles;
 namespace HaishinKit.Codecs.Aac;
 
 // Matches the portable AAC playback contract: original coded PCM plus stereo playback PCM.
-internal sealed unsafe class AVAudioConverterDecoder : IAudioDecoder
+internal sealed unsafe class AVAudioConverterDecoder : IAudioDecoder, IBorrowedAacDecoder
 {
     private const string Library = "hkaac";
     private readonly int channels;
+    private short[]? scratch;
     private DecoderHandle handle;
     public int SampleRate { get; }
     public int PlaybackChannels => 2;
@@ -25,6 +26,7 @@ internal sealed unsafe class AVAudioConverterDecoder : IAudioDecoder
     internal AVAudioConverterDecoder(ReadOnlySpan<byte> asc)
     {
         (SampleRate, channels) = AacLc.Parse(asc);
+        if (channels == 1) scratch = new short[1024];
         handle = Create();
     }
 
@@ -42,19 +44,30 @@ internal sealed unsafe class AVAudioConverterDecoder : IAudioDecoder
 
     public short[]? Decode(ReadOnlySpan<byte> packet, out ReadOnlySpan<short> codedPcm, out int codedChannels)
     {
-        ObjectDisposedException.ThrowIf(handle.IsClosed, this);
-        codedPcm = default;
+        var pcm = DecodePcm(packet, borrow: false);
+        codedPcm = pcm;
         codedChannels = channels;
+        return pcm is null ? null : AacLc.Playback(pcm, channels);
+    }
+
+    public ReadOnlySpan<short> DecodeBorrowed(ReadOnlySpan<byte> packet, out int codedChannels)
+    {
+        codedChannels = channels;
+        return DecodePcm(packet, borrow: true);
+    }
+
+    private short[]? DecodePcm(ReadOnlySpan<byte> packet, bool borrow)
+    {
+        ObjectDisposedException.ThrowIf(handle.IsClosed, this);
         if (packet.IsEmpty) return null;
-        short[] pcm = new short[1024 * channels];
+        short[] pcm = AacLc.DecodeBuffer(channels, borrow, ref scratch);
         fixed (byte* input = packet)
         fixed (short* output = pcm)
         {
             if (DecodeNative(handle, input, packet.Length, output, pcm.Length, out int count) != 0) return null;
             if (count != pcm.Length) throw new InvalidDataException("Decoded AAC does not match its configured PCM format.");
         }
-        codedPcm = pcm;
-        return AacLc.Playback(pcm, channels);
+        return pcm;
     }
 
     public void Reset()

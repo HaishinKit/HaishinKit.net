@@ -1,4 +1,5 @@
 using HaishinKit.Mixer.Screens;
+using HaishinKit.Mixer.Graphics;
 using System.Buffers;
 using HaishinKit.Mixer.Audio;
 using HaishinKit.Mixer.Video;
@@ -150,8 +151,19 @@ public sealed partial class MediaMixer
 
     /// <summary>Pulls registered video at a frame index, mixes it, and delivers the result to registered outputs.</summary>
     /// <returns>False when stopped or when the delivery check observes a different run. In-flight rendering can still update destination.</returns>
-    public bool TryMixAttachedVideo(long frameIndex, Span<byte> destination, TimeSpan presentationTime)
+    public bool TryMixAttachedVideo(long frameIndex, Span<byte> destination, TimeSpan presentationTime) =>
+        PullVideo(frameIndex, destination, presentationTime, false, out _);
+
+    /// <summary>Delivers attached SDR inputs and transfers a native preview to the caller when available.</summary>
+    /// <remarks>Dispose a non-null preview. Only read fallback when this returns true and preview is null.
+    /// Host inputs use the normal compositor. Inputs are resolved once even on GPU fallback.</remarks>
+    public bool TryMixAttachedGpuVideo(long frameIndex, Span<byte> fallback, TimeSpan presentationTime,
+        out GpuVideoFrame? preview) => PullVideo(frameIndex, fallback, presentationTime, true, out preview);
+
+    private bool PullVideo(long frameIndex, Span<byte> destination, TimeSpan presentationTime,
+        bool preferNative, out GpuVideoFrame? preview)
     {
+        preview = null;
         ArgumentOutOfRangeException.ThrowIfNegative(frameIndex);
         ScreenObject[] inputs;
         object? generation;
@@ -175,7 +187,28 @@ public sealed partial class MediaMixer
                     layers[count++] = layer;
             }
 
-            MixVideo(layers.AsSpan(0, count), destination);
+            var scene = layers.AsSpan(0, count);
+            // Validate before dropping covered inputs for both native composition and packed fallback.
+            // An explicitly supplied NV12 compositor must still receive the original multi-layer scene.
+            if (preferNative && count > 1 &&
+                (useDefaultCompositor || videoCompositor is VideoCompositor { IsHlg: false, Mode: VideoCompositorMode.Auto }))
+            {
+                int background = Nv12Compositor.ValidateAndFindBackground(Width, Height, scene, destination, hlg: false);
+                if (background > 0) scene = scene[background..];
+            }
+            if (preferNative && TryNativePreview(scene) is { } image)
+            {
+                try
+                {
+                    if (!ReferenceEquals(Volatile.Read(ref run), generation)) return false;
+                    DeliverGpuVideo(image, presentationTime, destination, frameIndex,
+                        count > 1 && scene.Length == 1 ? scene : default);
+                    preview = image;
+                    return true;
+                }
+                finally { if (preview == null) image.Dispose(); }
+            }
+            MixVideo(scene, destination);
             if (!ReferenceEquals(Volatile.Read(ref run), generation))
                 return false;
             DeliverVideo(destination, presentationTime, frameIndex);

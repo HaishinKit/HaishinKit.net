@@ -1,6 +1,6 @@
 # HaishinKit
 
-.NET 10 と Avalonia 12 の共通アプリです。HaishinKit.csharp のルートで起動します。
+.NET 10 と Avalonia 12 の共通アプリです。`HaishinKit.net` リポジトリのルートで起動します。
 
 | OS | 起動 | 録画 |
 | --- | --- | --- |

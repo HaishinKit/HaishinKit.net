@@ -1,7 +1,6 @@
 using HaishinKit.Mixer.Screens;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
-using System.Text;
 using HaishinKit.Mixer.Video;
 using Microsoft.Win32.SafeHandles;
 
@@ -11,35 +10,27 @@ namespace HaishinKit.Mixer.Devices;
 public static class V4L2Camera
 {
     private const string Library = "hkv4l2";
-    private const string Prefix = "/dev/video";
 
     /// <summary>Lists accessible capture nodes without starting a video stream.</summary>
     public static IReadOnlyList<MediaDevice> ListDevices()
     {
         RequireLinux();
-        var devices = new List<MediaDevice>();
-        var card = new byte[33];
-        foreach (string path in Directory.EnumerateFiles("/dev", "video*").Order(StringComparer.Ordinal))
-        {
-            if (!IsDevicePath(path) || Probe(path, card, card.Length) < 0)
-                continue;
-            string name = Encoding.UTF8.GetString(card, 0, Array.IndexOf(card, (byte)0)).Trim();
-            devices.Add(new MediaDevice(path, name.Length == 0 ? path : name, MediaDeviceKind.Camera));
-        }
-        return devices;
+        return V4L2Devices.Linux.ListCameras();
     }
 
     /// <summary>Reads independently owned limited-range NV12 frames on the calling thread.</summary>
     /// <remarks>Use a dedicated worker. Size and rate are requests. The driver may choose a different
     /// mode, so use each frame's dimensions. Cancel and wait for this call to end before reopening
     /// the device. The callback runs synchronously after returning the native buffer to the driver.</remarks>
+    /// <exception cref="TimeoutException">No frame arrived within ten seconds after opening
+    /// the camera or five seconds after the previous callback returned.</exception>
     public static void Read(string id, int width, int height, int frameRate, Action<ScreenFrame> receive,
         CancellationToken cancellation)
     {
         RequireLinux();
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         ArgumentNullException.ThrowIfNull(receive);
-        if (!IsDevicePath(id)) throw new ArgumentException("Expected a /dev/videoN device.", nameof(id));
+        if (!V4L2Devices.IsDevicePath(id)) throw new ArgumentException("Expected a /dev/videoN device.", nameof(id));
         if (width is < 2 or > 8192 || (width & 1) != 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height is < 2 or > 8192 || (height & 1) != 0) throw new ArgumentOutOfRangeException(nameof(height));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(frameRate);
@@ -49,25 +40,36 @@ public static class V4L2Camera
         using (handle)
         {
             if (result < 0) throw Failure("open", id, result);
-            int length = Nv12Size.ByteCount(width, height);
-            while (true)
-            {
-                byte[] pixels = GC.AllocateUninitializedArray<byte>(length);
-                do
-                {
-                    cancellation.ThrowIfCancellationRequested();
-                    result = ReadFrame(handle, pixels, pixels.Length);
-                } while (result == 0);
-                cancellation.ThrowIfCancellationRequested();
-                if (result < 0) throw Failure("read", id, result);
-                if (bt709 != 0) Nv12Color.ToLimitedBt601(pixels, width, width * height, false, true);
-                receive(new ScreenFrame(pixels, width, height));
-            }
+            ReadFrames(id, width, height, bt709 != 0, pixels => ReadFrame(handle, pixels, pixels.Length),
+                receive, cancellation, TimeProvider.System);
         }
     }
 
-    private static bool IsDevicePath(string path) => path.StartsWith(Prefix, StringComparison.Ordinal) &&
-        path.Length > Prefix.Length && !path.AsSpan(Prefix.Length).ContainsAnyExceptInRange('0', '9');
+    private static void ReadFrames(string id, int width, int height, bool bt709, Func<byte[], int> read,
+        Action<ScreenFrame> receive, CancellationToken cancellation, TimeProvider clock)
+    {
+        int length = Nv12Size.ByteCount(width, height);
+        long started = clock.GetTimestamp();
+        bool received = false;
+        while (true)
+        {
+            byte[] pixels = GC.AllocateUninitializedArray<byte>(length);
+            int result;
+            do
+            {
+                cancellation.ThrowIfCancellationRequested();
+                result = read(pixels);
+                cancellation.ThrowIfCancellationRequested();
+                if (result < 0) throw Failure("read", id, result);
+                CameraFrameTimeout.Check(received, clock.GetElapsedTime(started));
+            } while (result == 0);
+            if (bt709) Nv12Color.ToLimitedBt601(pixels, width, width * height, false, true);
+            cancellation.ThrowIfCancellationRequested();
+            receive(new ScreenFrame(pixels, width, height));
+            received = true;
+            started = clock.GetTimestamp();
+        }
+    }
 
     private static IOException Failure(string operation, string path, int result) =>
         new($"V4L2 {operation} failed for {path}: {new Win32Exception(-result).Message} (errno {-result}).");
@@ -86,9 +88,6 @@ public static class V4L2Camera
             return true;
         }
     }
-
-    [DllImport(Library, EntryPoint = "hk_v4l2_probe")]
-    private static extern int Probe(string path, [Out] byte[] name, int capacity);
 
     [DllImport(Library, EntryPoint = "hk_v4l2_open")]
     private static extern int Open(string path, ref int width, ref int height, int fps, out int bt709, out CameraHandle handle);

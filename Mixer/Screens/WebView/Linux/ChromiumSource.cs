@@ -14,13 +14,9 @@ public sealed class ChromiumSource : IScreenRenderer
     [DllImport("libc", EntryPoint = "geteuid")]
     public static extern uint EffectiveUser();
 
-    // Rapid reloads must also respect the four-source limit while older processes exit.
-    static readonly SemaphoreSlim slots = new(4);
-    readonly CancellationTokenSource stop = new();
-    volatile ScreenFrame? latest;
-    volatile string status = "Loading…";
-    public ScreenFrame? Latest => latest;
-    public string Status => status;
+    readonly WebViewLifetime<ChromiumSource> lifetime = new();
+    public ScreenFrame? Latest => lifetime.Latest;
+    public string Status => lifetime.Status;
     public Task Completion { get; } = Task.CompletedTask;
 
     public ChromiumSource(string? url, string? css, int width, int height)
@@ -28,35 +24,23 @@ public sealed class ChromiumSource : IScreenRenderer
 
     internal ChromiumSource(string? url, string? css, int width, int height, WebViewCaptureOptions capture)
     {
-        if (string.IsNullOrWhiteSpace(url))
+        if (!WebViewOpenSettings.TryCreate(url, css, width, height, out var settings, out var error))
         {
-            status = "Enter a URL and reload.";
-            return;
-        }
-        if (url.Length > 4096 || css?.Length > 16384 ||
-            !Uri.TryCreate(url.Trim(), UriKind.Absolute, out var address) || !Allowed(address, address))
-        {
-            status = "Check the browser URL and CSS.";
+            lifetime.Publish(null, error);
             return;
         }
         if (EffectiveUser() == 0)
         {
-            status = "Run as a regular user. Chromium cannot start as root.";
+            lifetime.Publish(null, "Run as a regular user. Chromium cannot start as root.");
             return;
         }
-        var viewport = new ViewportSize
-        {
-            Width = Math.Clamp(width, 32, 1280),
-            Height = Math.Clamp(height > 0 ? height : 360, 32, 720)
-        };
-        Completion = Task.Run(() => RunAsync(address, css ?? "", viewport, capture, stop.Token));
+        var viewport = new ViewportSize { Width = settings.Width, Height = settings.Height };
+        Completion = Task.Run(() => lifetime.RunAsync(
+            token => RunAsync(settings.Address, settings.Css, viewport, capture, token)));
     }
 
-    public static bool Allowed(Uri target, Uri origin) =>
-        target.IsAbsoluteUri && origin.IsAbsoluteUri && target.Scheme is "http" or "https" && target.UserInfo.Length == 0 &&
-        (origin.IsLoopback
-            ? target.IsLoopback && target.Scheme == origin.Scheme && target.Host == origin.Host && target.Port == origin.Port
-            : target.Scheme == "https" && !target.IsLoopback);
+    /// <summary>Allows credential-free HTTPS between remote sites or HTTP(S) within one loopback origin.</summary>
+    public static bool Allowed(Uri target, Uri origin) => WebViewNavigationPolicy.IsAllowed(target, origin);
 
     public static string? SystemBrowser() =>
         new[] { "/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/usr/bin/chromium",
@@ -101,11 +85,9 @@ public sealed class ChromiumSource : IScreenRenderer
 
     async Task RunAsync(Uri address, string css, ViewportSize viewport, WebViewCaptureOptions capture, CancellationToken cancellation)
     {
-        bool acquired = false, launched = false;
+        bool launched = false;
         try
         {
-            await slots.WaitAsync(cancellation);
-            acquired = true;
             using var playwright = await Playwright.CreateAsync();
             cancellation.ThrowIfCancellationRequested();
             await using var browser = capture.PersistentProfileId.HasValue ? null : await LaunchAsync(playwright);
@@ -130,6 +112,7 @@ public sealed class ChromiumSource : IScreenRenderer
             page.SetDefaultTimeout(5000);
             await page.GotoAsync(address.AbsoluteUri, new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 15000 })
                 .WaitAsync(cancellation);
+            byte[]? previousPng = null;
             while (!cancellation.IsCancellationRequested)
             {
                 long start = Stopwatch.GetTimestamp();
@@ -137,12 +120,17 @@ public sealed class ChromiumSource : IScreenRenderer
                 byte[] png = await page.ScreenshotAsync(new() { OmitBackground = true, Type = ScreenshotType.Png })
                     .WaitAsync(cancellation);
                 if (!Allows(page.Url) || png.Length > 6 * 1024 * 1024) throw new InvalidDataException();
-                using var bitmap = SKBitmap.Decode(png, new SKImageInfo(viewport.Width, viewport.Height,
-                    SKColorType.Bgra8888, SKAlphaType.Unpremul));
-                if (bitmap == null || bitmap.Width != viewport.Width || bitmap.Height != viewport.Height)
-                    throw new InvalidDataException();
-                latest = ScreenFrame.FromBgra32(bitmap.Bytes, bitmap.Width, bitmap.Height, bitmap.RowBytes);
-                status = "Receiving";
+                // Playwright returns an owned PNG. Compare before allocating decoded pixels.
+                if (previousPng == null || !png.AsSpan().SequenceEqual(previousPng))
+                {
+                    using var bitmap = SKBitmap.Decode(png, new SKImageInfo(viewport.Width, viewport.Height,
+                        SKColorType.Bgra8888, SKAlphaType.Unpremul));
+                    if (bitmap == null || bitmap.Width != viewport.Width || bitmap.Height != viewport.Height)
+                        throw new InvalidDataException();
+                    var frame = ScreenFrame.FromBgra32(bitmap.GetPixelSpan(), bitmap.Width, bitmap.Height, bitmap.RowBytes);
+                    lifetime.Publish(frame, "Receiving");
+                    previousPng = png;
+                }
                 var delay = TimeSpan.FromMilliseconds(capture.CaptureIntervalMs) - Stopwatch.GetElapsedTime(start);
                 if (delay > TimeSpan.Zero) await Task.Delay(delay, cancellation);
             }
@@ -150,20 +138,13 @@ public sealed class ChromiumSource : IScreenRenderer
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             // Diagnostics from the browser may contain the private page URL.
-            status = launched ? "Browser capture failed. Reload to retry."
-                : !OperatingSystem.IsLinux() ? "Chromium could not start. Check the browser installation and sandbox."
-                : "Chromium could not start. Check the browser installation and sandbox.";
-        }
-        finally
-        {
-            latest = null;
-            if (cancellation.IsCancellationRequested) status = "Inactive";
-            if (acquired) slots.Release();
+            lifetime.Publish(null, launched ? "Browser capture failed. Reload to retry."
+                : "Chromium could not start. Check the browser installation and sandbox.");
         }
     }
 
-    int disposed;
-    public void Dispose() { if (Interlocked.Exchange(ref disposed, 1) != 0) return; stop.Cancel(); latest = null; _ = Completion.ContinueWith(_ => stop.Dispose(), TaskScheduler.Default); }
+    public void Dispose() => lifetime.RequestStop(Completion, preserveCompletedStatus: true);
+
     public async ValueTask DisposeAsync() { Dispose(); await Completion.ConfigureAwait(false); }
 }
 #endif

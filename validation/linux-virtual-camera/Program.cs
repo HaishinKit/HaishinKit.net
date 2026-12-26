@@ -21,11 +21,12 @@ var format = new VirtualCameraVideoFormat(4, 2, 60);
 var timeout = TimeSpan.FromSeconds(5);
 if (!OperatingSystem.IsLinux())
 {
-    await using var unsupported = new VirtualCameraOutput(format, new V4L2VirtualCameraConnector(device));
+    using var unavailable = new SemaphoreSlim(0, 1);
+    await using var unsupported = new VirtualCameraOutput(format, new V4L2VirtualCameraConnector(device, unavailable));
     try { await unsupported.Ready.WaitAsync(timeout); throw new InvalidOperationException("Expected Linux only."); }
     catch (PlatformNotSupportedException) { }
     await unsupported.Completion.WaitAsync(timeout);
-    Check(!unsupported.IsConnected && unsupported.LastError is PlatformNotSupportedException);
+    Check(!unsupported.IsConnected && unsupported.LastError is PlatformNotSupportedException && unavailable.CurrentCount == 0);
     Console.WriteLine("PASS: invalid V4L2 devices and unsupported platform. Native loopback requires Linux.");
     return;
 }
@@ -117,6 +118,23 @@ await next.DisposeAsync();
 await first.Completion.WaitAsync(timeout);
 Check(Writes() == 9 && Closes() == 8 && lease.CurrentCount == 1);
 Console.WriteLine("PASS: shared V4L2 output, failed open, backpressure, worker failure, cancellation and restart");
+
+using (var deadline = new CancellationTokenSource(timeout))
+{
+    var previous = connector.Open(format, deadline.Token);
+    previous.Dispose();
+    using var replacement = connector.Open(format, deadline.Token);
+    previous.Dispose();
+    Check(lease.CurrentCount == 0 && Closes() == 9);
+    try { previous.Write(pixels, deadline.Token); throw new InvalidOperationException("Write after close succeeded."); }
+    catch (ObjectDisposedException) { }
+}
+Check(lease.CurrentCount == 1 && Closes() == 10);
+// The synchronous API can open a valid NV12 mode wider than VirtualCameraVideoFormat permits.
+using (var wide = VirtualCamera.Start(new MediaMixer(4098, 2), device with { Id = "/dev/video3" }))
+    Check(Closes() == 10);
+Check(Closes() == 11);
+Console.WriteLine("PASS: V4L2 direct lease reuse and synchronous wide frames");
 
 async Task Wait(Func<bool> condition)
 {

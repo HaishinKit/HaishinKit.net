@@ -24,9 +24,16 @@ Use matching versions and register transports and software codecs before creatin
 | HaishinKit.Streaming.WebRtc | WHIP, WHEP and WebRTC with libdatachannel | `StreamSessionRegistry.Default.UseWebRtc()` |
 | HaishinKit.Streaming | All transports | `StreamingProtocols.RegisterAll()` |
 | HaishinKit.Codecs | All software codecs or choose a provider such as HaishinKit.Codecs.Opus | `SoftwareCodecs.RegisterAll()` or `OpusCodec.Register()` |
-| HaishinKit.VisualSources | Text, image, Lottie and browser layers | No registration required |
+| HaishinKit.ScreenObjects.Pag | `PagScreenObject` and `PagDecoder` with host-provided libpag | No registration required |
+| HaishinKit.ScreenObjects.Lottie | `LottieScreenObject.Open` with Skottie, without a browser | No registration required |
+| HaishinKit.ScreenObjects.All | Both animation packages plus text, image and browser layers | No registration required |
 
 Import `HaishinKit.Streaming` for transports and `HaishinKit.Codecs` for codecs.
+
+The `0.1.0-preview.2` release predates the screen object packages. To upgrade,
+replace `HaishinKit.VisualSources` with `HaishinKit.ScreenObjects.All`. If you used
+animation types from the base package alone, add the matching PAG or Lottie
+package. Rebuild the app. Type names and namespaces are unchanged.
 
 ## Native setup
 

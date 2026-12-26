@@ -38,7 +38,7 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...)
         auto format = va_arg(args, v4l2_format*);
         assert(format->type == V4L2_BUF_TYPE_VIDEO_OUTPUT);
         auto& layout = format->fmt.pix;
-        assert(layout.width == 4 && layout.height == 2 && layout.pixelformat == V4L2_PIX_FMT_NV12);
+        assert(layout.width == (mode == 3 ? 4098u : 4u) && layout.height == 2 && layout.pixelformat == V4L2_PIX_FMT_NV12);
         if (mode == 2) layout.bytesperline += 4;
     }
     va_end(args);

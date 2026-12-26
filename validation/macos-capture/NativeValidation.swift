@@ -6,6 +6,16 @@ import ScreenCaptureKit
 @main
 struct NativeValidation {
     static func main() throws {
+        let window = WindowTarget("window:21:42")!
+        precondition(window.matches(21, owner: 42))
+        precondition(!window.matches(21, owner: 43) && !window.matches(21, owner: nil))
+        precondition(!window.matches(22, owner: 42))
+        precondition(WindowTarget("window:21")!.matches(21, owner: 42))
+        for invalid in ["window:", "window:21:", "window:21:0", "window:21:-1", "window:21:42:43", "window:21:2147483648"] {
+            precondition(WindowTarget(invalid) == nil)
+        }
+        print("PASS macOS window owner validation, ID reuse and legacy open IDs")
+
         // Simulate a resize, a move to a display with another backing scale, and
         // a surface that has already been scaled into a smaller capture canvas.
         var info: [SCStreamFrameInfo: Any] = [.scaleFactor: 2, .screenRect: CGRect(x: -80, y: 10, width: 800, height: 450).dictionaryRepresentation]
@@ -50,6 +60,7 @@ struct NativeValidation {
         }
         do { _ = try layout.compose([left]); fatalError("Partial desktop accepted") } catch { }
         print("PASS macOS combined desktop origin, scaling, NV12 planes, padding and incomplete display set")
+        try desktopDeadlines(left, right)
 
         for format in [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange] {
             var pixel: CVPixelBuffer?
@@ -98,5 +109,116 @@ struct NativeValidation {
         }
         precondition(hasCameraUsageDescription("Camera capture"))
         print("PASS native capture status/permission guard, NV12 stride/copy ownership/range/matrix/HDR boundary")
+    }
+
+    private final class Stream: DesktopStream {
+        var read: () throws -> CapturedFrame? = { nil }
+        var stopped = false
+
+        func next() throws -> CapturedFrame? {
+            precondition(!stopped)
+            defer { read = { nil } }
+            return try read()
+        }
+
+        func stop() { precondition(!stopped); stopped = true }
+    }
+
+    private static func desktopDeadlines(_ left: CapturedFrame, _ right: CapturedFrame) throws {
+        enum Poll { case frame, empty, refresh, rebuild, disconnected, expired }
+        let cases: [(Poll, Int)] = [
+            (.frame, 9_999), (.frame, 10_000), (.frame, 10_001), (.empty, 10_000),
+            (.refresh, 10_000), (.rebuild, 10_000), (.disconnected, 10_000), (.expired, 10_000)
+        ]
+        for fixed in [false, true] {
+            for (poll, arrival) in cases {
+                var time = 0
+                var onOpen = { time += 500 }
+                var id: CGDirectDisplayID = 2
+                var streams: [Stream] = []
+                let desktop = try DesktopCapture(fps: 30, width: fixed ? 8 : nil, height: fixed ? 4 : nil,
+                    now: { DispatchTime(uptimeNanoseconds: 1) + .milliseconds(time) },
+                    displays: {
+                        [.init(id: 1, bounds: CGRect(x: 0, y: 0, width: 4, height: 4), scale: 1),
+                         .init(id: id, bounds: CGRect(x: 4, y: 0, width: 4, height: 4), scale: 1)]
+                    }, open: { monitors, _, _ in
+                        precondition(streams.allSatisfy(\.stopped))
+                        streams = monitors.map { _ in Stream() }
+                        onOpen()
+                        return streams
+                    })
+                defer { desktop.stop(); precondition(streams.allSatisfy(\.stopped)) }
+                func pending() throws {
+                    let frame = try desktop.next()
+                    precondition(frame == nil)
+                }
+                func expect(_ reason: CaptureError) throws {
+                    do { _ = try desktop.next(); fatalError("Missing \(reason) for \(poll) at \(arrival) ms") }
+                    catch let error as CaptureError { precondition(error == reason) }
+                }
+
+                // Startup ends only when both displays contribute. A static desktop can stay idle.
+                streams[0].read = { left }
+                try pending()
+                time += 9_999
+                streams[1].read = { right }
+                let first = try desktop.next()
+                precondition(first != nil)
+                time += 60_000
+                try pending()
+
+                // A new layout gets a fresh wait after setup. Subsequent changes share it,
+                // but must discard the previous display samples.
+                id += 1
+                time += 500
+                try pending()
+                let start = time
+                streams[0].read = { left }
+                try pending()
+                id += 1
+                time = start + 8_000
+                try pending()
+                streams[1].read = { right }
+                try pending()
+
+                time = start + 9_998
+                switch poll {
+                case .expired:
+                    time = start + arrival
+                    streams[0].read = { fatalError("Polled an expired stream") }
+                case .refresh:
+                    id += 1
+                    onOpen = {
+                        time = start + arrival
+                        streams[0].read = { fatalError("Polled after a late refresh") }
+                    }
+                case .rebuild:
+                    // An early stream failure forces a rescan. Reopening crosses the deadline.
+                    onOpen = { time = start + arrival }
+                    streams[0].read = { id += 1; throw CaptureError.unavailable }
+                case .disconnected:
+                    streams[0].read = { time = start + arrival; throw CaptureError.unavailable }
+                case .frame, .empty:
+                    streams[0].read = { time = start + arrival; return poll == .frame ? left : nil }
+                }
+                if poll == .disconnected {
+                    try expect(.unavailable)
+                } else if arrival >= 10_000 {
+                    try expect(.timeout)
+                } else {
+                    let complete = try desktop.next()
+                    precondition(complete?.pixels == first?.pixels)
+                    time += 60_000
+                    try pending()
+                    id += 1
+                    try pending() // The next poll is not due yet.
+                    time += 500
+                    try pending()
+                    time += 10_000
+                    try expect(.timeout)
+                }
+            }
+        }
+        print("PASS combined desktop deadlines, monitor replacement, idle, disconnect and stream cleanup")
     }
 }

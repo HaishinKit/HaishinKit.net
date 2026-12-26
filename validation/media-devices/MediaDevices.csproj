@@ -1,11 +1,15 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework Condition="'$(OS)' == 'Windows_NT'">net10.0-windows</TargetFramework>
     <OutputType>Exe</OutputType>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../HaishinKit.csharp.csproj" />
+    <Compile Include="../../Mixer/Devices/EndpointDiscovery.cs" Link="EndpointDiscovery.cs" />
+    <Compile Include="../../Mixer/Devices/PipeWire/LinuxAudioDevices.cs" Link="LinuxAudioDevices.cs" />
+    <Compile Include="../../Mixer/Devices/V4L2/V4L2Devices.cs" Link="V4L2Devices.cs" />
   </ItemGroup>
 </Project>

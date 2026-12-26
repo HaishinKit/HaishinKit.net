@@ -20,12 +20,6 @@ public sealed partial class VideoCodecRegistry
 
 public static partial class CodecCapabilities
 {
-    // Preserve native mixer surfaces first, then try the vendor and Vulkan bridges.
-    // Each output chooses independently, before the transport is created.
-    private static readonly string[] PublishingOrder = OperatingSystem.IsWindows()
-        ? ["media-foundation", "nvenc", "vulkan"] : OperatingSystem.IsLinux()
-        ? ["vaapi", "nvenc", "vulkan"] : OperatingSystem.IsMacOS() ? ["video-toolbox"] : [];
-
     /// <summary>Controls for automatic mixer publishing. A GPU-only route may be
     /// available even without a standard encoder. Probe the host before publishing.</summary>
     public static VideoEncoderOptions? GetPublishingEncoderOptions(VideoStreamCodec codec, bool hlg = false)
@@ -37,7 +31,7 @@ public static partial class CodecCapabilities
             return nvenc with { MaxBFrames = 0 };
         var standard = hlg ? GetHlgVideoEncoderOptions(codec) : GetVideoEncoderOptions(codec);
         if (standard != null) return standard;
-        foreach (var backend in PublishingOrder)
+        foreach (var backend in VideoHardware.Current.PublishingOrder)
         {
             var options = hlg ? GetHlgVideoEncoderOptions(codec, backend) : GetVideoEncoderOptions(codec, backend);
             // Reordering requires an explicit factory. Automatic selection never uses it.
@@ -53,54 +47,26 @@ public static partial class CodecCapabilities
     {
         ArgumentNullException.ThrowIfNull(settings);
         if (settings.MaxBFrames != 0) yield break;
-        foreach (var backend in PublishingOrder)
+        foreach (var backend in VideoHardware.Current.PublishingOrder)
         {
             var options = hlg ? GetHlgVideoEncoderOptions(codec, backend) : GetVideoEncoderOptions(codec, backend);
             if (options?.SupportsOverrides(settings) == true) yield return backend;
         }
     }
 
-    private static VideoCodecRegistry Candidate(VideoCodecRegistry source, VideoStreamCodec codec,
-        string backend, bool hlg)
-    {
-        if (hlg)
-        {
-            var registry = new VideoCodecRegistry();
-            var factory = HlgVideoOutput.FindFactory(codec, backend)!;
-#if WINDOWS
-            if (source.AutomaticHlgOutput?.SharedDevice is { } device)
-            {
-                if (backend == "media-foundation")
-                    factory = new MediaFoundation.MediaFoundationHlgEncoderFactory(device) { RequireHardwareMft = true };
-                else if (backend == "nvenc")
-                    factory = new HardwareHlgEncoderFactory(backend, codec) { Device = device };
-            }
-#endif
-            registry.RegisterEncoder(new RequiredHardware(factory, codec));
-            return registry;
-        }
-#if WINDOWS
-        if (source.PublishingDevice is { } shared && backend is "media-foundation" or "nvenc")
-            return CreateHardwareRegistry(backend, codec, shared);
-#else
-        if (backend == "vaapi")
-            return CreateHardwareRegistry(backend, codec, new Linux.LinuxHardwareVideoEncoderFactory(backend) { PreferDmaBuf = true });
-#endif
-        return CreateHardwareRegistry(backend, codec);
-    }
-
     internal static IVideoEncoder? TryOpenPublishingHardware(VideoCodecRegistry source,
         VideoStreamCodec codec, VideoEncoderSettings settings, bool hlg, CancellationToken cancellation,
-        out string? selected, out byte[]? configuration, out byte[]? liveHeader)
+        out VideoCodecSelection selection, out byte[]? configuration, out byte[]? liveHeader)
     {
-        selected = null;
+        selection = new(codec, hlg);
         configuration = liveHeader = null;
         foreach (var backend in GetPublishingHardware(codec, settings, hlg))
         {
             cancellation.ThrowIfCancellationRequested();
             try
             {
-                var candidate = Candidate(source, codec, backend, hlg);
+                var factory = VideoHardware.Current.BindPublishingEncoder(backend, codec, hlg, source);
+                var candidate = CreateHardwareRegistry(backend, codec, factory);
                 byte[]? header = null;
                 // Probe and close before opening the live session. A second concurrent
                 // session can exhaust a device's encoder limit. Keep WHIP SPS/PPS.
@@ -111,13 +77,7 @@ public static partial class CodecCapabilities
                 else if (!hlg || codec != VideoStreamCodec.Av1)
                 {
                     using var probe = candidate.CreateEncoder(codec, settings);
-                    if (hlg)
-                    {
-                        var packets = probe.Encode(HlgVideoOutput.BlackFrame(settings), 0, TimeSpan.TicksPerSecond / settings.FrameRate);
-                        if (!packets.Concat(probe.Drain()).Any(packet => packet.IsKeyFrame == true && packet.Data.Length > 0))
-                            continue;
-                    }
-                    else CheckFirstPicture(probe, settings);
+                    CheckFirstPicture(probe, settings, hlg);
                 }
                 cancellation.ThrowIfCancellationRequested();
                 var encoder = candidate.CreateEncoder(codec, settings);
@@ -128,7 +88,7 @@ public static partial class CodecCapabilities
                     var sequence = backend == "video-toolbox" && header != null ? header : encoder.ReadSequenceHeader();
                     cancellation.ThrowIfCancellationRequested();
                     liveHeader = sequence;
-                    selected = backend;
+                    selection = selection.Select(backend);
                     configuration = header;
                     return encoder;
                 }
@@ -137,6 +97,7 @@ public static partial class CodecCapabilities
             catch (Exception error) when (GpuVideoCapabilities.Recoverable(error) ||
                 error is TypeInitializationException { InnerException: { } inner } && GpuVideoCapabilities.Recoverable(inner))
             {
+                selection = selection.Reject(backend, error);
                 System.Diagnostics.Trace.TraceInformation("Skipping {0} for {1} at startup ({2}).",
                     backend, codec, error.GetType().Name);
             }
@@ -149,21 +110,27 @@ public static partial class CodecCapabilities
     /// connecting. Hardware is null for the standard or application-provided route.
     /// A live session checks again, since device availability can change.</summary>
     public static CodecProbeResult ProbePublishingEncoder(VideoStreamCodec codec, VideoEncoderSettings settings,
-        bool hlg, out string? hardware)
+        bool hlg, out string? hardware) => ProbePublishingEncoder(codec, settings, hlg, out hardware, out _);
+
+    /// <summary>Also returns the hardware candidates rejected in order, even if the final
+    /// standard encoder fails. The returned probe result describes that final outcome.</summary>
+    public static CodecProbeResult ProbePublishingEncoder(VideoStreamCodec codec, VideoEncoderSettings settings,
+        bool hlg, out string? hardware, out IReadOnlyList<VideoCodecFailure> failures)
     {
-        string? selected = null;
+        VideoCodecSelection selection = new(codec, hlg);
         var result = Probe(() =>
         {
             var source = VideoCodecRegistry.Shared;
             if (hlg || source.CanSelectHardware(codec))
             {
-                using var encoder = TryOpenPublishingHardware(source, codec, settings, hlg, default, out selected, out _, out _);
+                using var encoder = TryOpenPublishingHardware(source, codec, settings, hlg, default, out selection, out _, out _);
                 if (encoder != null) return;
             }
             var fallback = hlg ? HlgVideoOutput.ProbeEncoder(codec, settings) : ProbeEncoder(codec, settings);
             if (!fallback.Available) throw fallback.Error!;
         });
-        hardware = selected;
+        hardware = selection.Backend;
+        failures = selection.Failures;
         return result;
     }
 }

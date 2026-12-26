@@ -1,5 +1,4 @@
 using HaishinKit.Codecs.Aac;
-using HaishinKit.Codecs;
 using HaishinKit.Streaming;
 using static HaishinKit.Mixer.Recording.Mp4Box;
 
@@ -13,40 +12,27 @@ namespace HaishinKit.Mixer.Recording;
 public sealed class Mp4Recording(string path, MediaRecordingTracks tracks = MediaRecordingTracks.AudioVideo)
     : IStreamSession, IAbortableRecording
 {
-    private readonly string destination = Path.GetFullPath(path);
-    private readonly TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private FileStream? file;
-    private string? temporary;
+    private readonly Mp4RecordingFile recording = new(path);
     private long mediaStart;
-    private VideoStreamFormat? videoFormat;
-    private AvcPacketizer? packetizer;
-    private readonly MemoryStream videoPacket = new();
+    private Mp4VideoSamples? pictures;
     private SampleTable? video, audio;
-    private volatile bool aborted;
-    public bool Saved { get; private set; }
-    public Task Completion => completion.Task;
-    void IAbortableRecording.Abort() => aborted = true;
+    public bool Saved => recording.Saved;
+    public Task Completion => recording.Completion;
+    void IAbortableRecording.Abort() => recording.Abort();
 
     public Task PublishAsync(StreamPublishFormat format, CancellationToken cancellation)
     {
         if (format is { IsMultitrack: true })
             throw new NotSupportedException("MP4 recording supports one video and one audio track.");
         cancellation.ThrowIfCancellationRequested();
-        if (file != null || Completion.IsCompleted || aborted)
-            throw new InvalidOperationException("Create a new MP4 session for each recording.");
+        recording.CheckCanPublish();
         ArgumentNullException.ThrowIfNull(format);
         if (tracks is not (MediaRecordingTracks.Video or MediaRecordingTracks.Audio or MediaRecordingTracks.AudioVideo))
             throw new ArgumentOutOfRangeException(nameof(tracks));
         if (tracks.HasFlag(MediaRecordingTracks.Video))
         {
-            var v = format.Video;
-            if (v.Codec != VideoStreamCodec.H264AnnexB || v.MaxBFrames != 0)
-                throw new NotSupportedException("MP4 requires H.264 without B-frames.");
-            if (v.FrameRate is < 1 or > (int)Clock || v.Width is < 1 or > ushort.MaxValue || v.Height is < 1 or > ushort.MaxValue)
-                throw new ArgumentOutOfRangeException(nameof(format));
-            videoFormat = v;
-            packetizer = new(v.DecoderConfiguration.ToArray(), fixedParameterSets: true);
-            video = new SampleTable(Clock, Clock / (uint)v.FrameRate);
+            pictures = new(format.Video);
+            video = new SampleTable(Clock, Clock / (uint)format.Video.FrameRate);
         }
         if (tracks.HasFlag(MediaRecordingTracks.Audio))
         {
@@ -57,11 +43,7 @@ public sealed class Mp4Recording(string path, MediaRecordingTracks tracks = Medi
             audio = new SampleTable((uint)a.SampleRate, 1024) { Entry = AudioEntry(a) };
         }
 
-        if (File.Exists(destination) || Directory.Exists(destination))
-            throw new IOException("The recording destination already exists.");
-        var stage = Path.Combine(Path.GetDirectoryName(destination)!, $".{Guid.NewGuid():N}.mp4.tmp");
-        file = new FileStream(stage, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        temporary = stage;
+        var file = recording.Open();
         try
         {
             var writer = new Mp4Box(file);
@@ -79,29 +61,16 @@ public sealed class Mp4Recording(string path, MediaRecordingTracks tracks = Medi
         return Task.CompletedTask;
     }
 
-    private FileStream Active(CancellationToken cancellation)
-    {
-        cancellation.ThrowIfCancellationRequested();
-        if (aborted || file == null) throw new InvalidOperationException("The MP4 recording is not active.");
-        return file;
-    }
-
     public Task<bool> SendVideoAsync(StreamSample sample, CancellationToken cancellation)
     {
         if (sample.TrackId != 0) throw new ArgumentException("MP4 accepts only track 0.", nameof(sample));
         try
         {
-            var stream = Active(cancellation);
+            var stream = recording.Active(cancellation);
             if (video == null) return Task.FromResult(false);
-            videoPacket.SetLength(0);
-            var config = packetizer!.WriteFrame(sample.Data, videoPacket, out bool key);
-            if (videoPacket.Length == 0) return Task.FromResult(false);
-            var frame = videoPacket.GetBuffer().AsSpan(0, checked((int)videoPacket.Length));
-            if (config != null)
-            {
-                if (!key) throw new InvalidDataException("The first H.264 picture must be an IDR.");
-                video.Entry = VideoEntry(videoFormat!, config);
-            }
+            var frame = pictures!.Pack(sample.Data, out bool key, out var entry);
+            if (frame.IsEmpty) return Task.FromResult(false);
+            if (entry != null) video.Entry = entry;
             video.Write(stream, sample.PresentationTime.Ticks, frame, key);
             return Task.FromResult(true);
         }
@@ -113,7 +82,7 @@ public sealed class Mp4Recording(string path, MediaRecordingTracks tracks = Medi
         if (sample.TrackId != 0) throw new ArgumentException("MP4 accepts only track 0.", nameof(sample));
         try
         {
-            var stream = Active(cancellation);
+            var stream = recording.Active(cancellation);
             audio?.Write(stream, sample.PresentationTime.Ticks, sample.Data.Span, false);
             return Task.CompletedTask;
         }
@@ -122,72 +91,38 @@ public sealed class Mp4Recording(string path, MediaRecordingTracks tracks = Medi
 
     public Task CloseAsync(CancellationToken cancellation)
     {
-        if (Completion.IsCompleted) return Completion;
-        try
+        try { return recording.CloseAsync(cancellation, video?.Empty != true && audio?.Empty != true, WriteIndex); }
+        finally { ReleaseBuffers(); }
+    }
+
+    private void WriteIndex(FileStream file)
+    {
+        long end = file.Position;
+        var writer = new Mp4Box(file);
+        file.Position = mediaStart + 8;
+        writer.U64((ulong)(end - mediaStart));
+        file.Position = end;
+        long origin = Math.Min(video?.Start ?? long.MaxValue, audio?.Start ?? long.MaxValue);
+        writer.AddBox("moov", movie =>
         {
-            cancellation.ThrowIfCancellationRequested();
-            if (!aborted && file != null && video?.Empty != true && audio?.Empty != true)
-            {
-                long end = file.Position;
-                var writer = new Mp4Box(file);
-                file.Position = mediaStart + 8;
-                writer.U64((ulong)(end - mediaStart));
-                file.Position = end;
-                long origin = Math.Min(video?.Start ?? long.MaxValue, audio?.Start ?? long.MaxValue);
-                writer.AddBox("moov", movie =>
-                {
-                    movie.MovieHeader(audio != null, Math.Max(video?.End(origin) ?? 0, audio?.End(origin) ?? 0));
-                    video?.WriteTrack(movie, origin, videoFormat);
-                    audio?.WriteTrack(movie, origin, null);
-                });
-                file.Dispose();
-                file = null;
-                cancellation.ThrowIfCancellationRequested();
-                if (!aborted)
-                {
-                    File.Move(temporary!, destination);
-                    temporary = null;
-                    Saved = true;
-                }
-            }
-        }
-        catch (Exception error) { Finish(error); throw; }
-        Finish(null);
-        return Completion;
+            movie.MovieHeader(audio != null, Math.Max(video?.End(origin) ?? 0, audio?.End(origin) ?? 0));
+            video?.WriteTrack(movie, origin, pictures!.Format);
+            audio?.WriteTrack(movie, origin, null);
+        });
     }
 
     public void Dispose() => Finish(null);
 
-    private void Finish(Exception? failure)
+    private void Finish(Exception? error)
     {
-        if (Completion.IsCompleted) return;
-        try
-        {
-            try { file?.Dispose(); }
-            finally
-            {
-                file = null;
-                video = audio = null;
-                packetizer = null;
-                videoFormat = null;
-                if (temporary != null) File.Delete(temporary);
-            }
-        }
-        catch (Exception cleanup)
-        {
-            // Preserve the send/close error when cleanup also fails.
-            if (failure == null)
-            {
-                completion.TrySetException(cleanup);
-                throw;
-            }
-        }
-        if (failure is OperationCanceledException cancelled)
-            completion.TrySetCanceled(cancelled.CancellationToken);
-        else if (failure != null)
-            completion.TrySetException(failure);
-        else
-            completion.TrySetResult();
+        ReleaseBuffers();
+        recording.Finish(error);
+    }
+
+    private void ReleaseBuffers()
+    {
+        video = audio = null;
+        pictures = null;
     }
 
     // One sample per chunk permits arbitrary audio/video interleaving. Keep

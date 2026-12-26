@@ -20,7 +20,7 @@ public interface IPortalRestoreStore
 /// <summary>Linux desktop capture via X11 or a user-selected XDG ScreenCast stream.</summary>
 public static class DesktopCapture
 {
-    private static bool Wayland => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY")) ||
+    internal static bool Wayland => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY")) ||
         string.Equals(Environment.GetEnvironmentVariable("XDG_SESSION_TYPE"), "wayland", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Checks that the native module loads. The session may still lack a portal backend.</summary>
@@ -39,13 +39,16 @@ public static class DesktopCapture
     }
     private static Func<IPortalRestoreStore>? store;
 
-    private static bool HasExport(string name)
-    {
-        if (!OperatingSystem.IsLinux() ||
-            !NativeLibrary.TryLoad("hkscreen", typeof(DesktopCapture).Assembly, null, out var library)) return false;
-        try { return NativeLibrary.TryGetExport(library, name, out _); }
-        finally { NativeLibrary.Free(library); }
-    }
+    private static bool HasExport(string name) => OperatingSystem.IsLinux() && CheckExport("hkscreen", name, required: false);
+
+    private static bool CheckExport(string library, string symbol, bool required) =>
+        NativeBridgeProbe.Inspect(library, typeof(DesktopCapture).Assembly, bridge =>
+        {
+            if (bridge.HasExports(symbol)) return true;
+            if (!required) return false;
+            if (!bridge.IsLoaded) throw new DllNotFoundException($"Screen discovery requires {library}.");
+            throw new EntryPointNotFoundException($"The {library} bridge is missing {symbol}.");
+        });
 
     /// <summary>Lists session choices without opening a display or requesting permission.</summary>
     public static IReadOnlyList<MediaDevice> ListDevices()
@@ -63,6 +66,12 @@ public static class DesktopCapture
         return [];
     }
 
+    internal static IReadOnlyList<MediaDevice> RefreshDevices()
+    {
+        CheckExport("hkscreen", Wayland ? "hk_screen_capture" : "hk_screen_x11", required: true);
+        return ListDevices();
+    }
+
     private const string DisplayPrefix = "x11:display:";
 
     /// <summary>Returns the active X11 logical monitors. Returns an empty list if the session,
@@ -71,6 +80,19 @@ public static class DesktopCapture
     public static async Task<IReadOnlyList<MediaDevice>?> TryListX11DisplaysAsync()
     {
         if (!X11WindowCapture.IsAvailable || !HasExport("hk_screen_x11_monitor")) return [];
+        try { return await QueryX11DisplaysAsync().ConfigureAwait(false); }
+        catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException or
+            DllNotFoundException or EntryPointNotFoundException) { return null; }
+    }
+
+    internal static Task<IReadOnlyList<MediaDevice>> ListX11DisplaysAsync()
+    {
+        CheckExport("hkscreen", "hk_screen_x11_monitor", required: true);
+        return QueryX11DisplaysAsync();
+    }
+
+    private static async Task<IReadOnlyList<MediaDevice>> QueryX11DisplaysAsync()
+    {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         try
         {
@@ -90,12 +112,21 @@ public static class DesktopCapture
                     var message = new byte[512];
                     int result = CaptureMonitor(display, index, 1, (_, _, _, _) => timeout.IsCancellationRequested ? 0 : 1,
                         null, Found, message, message.Length);
-                    return result == 0 && !timeout.IsCancellationRequested ? devices.ToArray() : null;
+                    timeout.Token.ThrowIfCancellationRequested();
+                    if (result != 0)
+                    {
+                        int end = Array.IndexOf(message, (byte)0);
+                        string detail = System.Text.Encoding.UTF8.GetString(message, 0, end < 0 ? message.Length : end);
+                        throw new IOException(string.IsNullOrWhiteSpace(detail) ? "Could not enumerate X11 displays." : detail);
+                    }
+                    return devices.ToArray();
                 }
             }).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException or
-            DllNotFoundException or EntryPointNotFoundException) { return null; }
+        catch (OperationCanceledException error) when (timeout.IsCancellationRequested)
+        {
+            throw new TimeoutException("X11 display discovery timed out.", error);
+        }
     }
 
     /// <summary>Reads independently owned, opaque limited-range BT.601 NV12 frames on the calling
@@ -120,16 +151,15 @@ public static class DesktopCapture
         ReadFrames(id, target, frameRate, receive, cancellation);
     }
 
-    internal static IReadOnlyList<MediaDevice> ListMacDevices()
+    internal static IReadOnlyList<MediaDevice> ListMacDevices(bool required = false)
     {
-        if (!OperatingSystem.IsMacOSVersionAtLeast(14) ||
-            !NativeLibrary.TryLoad("hkscreenmac", typeof(DesktopCapture).Assembly, null, out var library)) return [];
-        try
+        if (!OperatingSystem.IsMacOSVersionAtLeast(14))
         {
-            return NativeLibrary.TryGetExport(library, "hk_screen_mac", out _)
-                ? [new("portal", "Share screen or window (ScreenCaptureKit)", MediaDeviceKind.Screen)] : [];
+            if (required) throw new PlatformNotSupportedException("The system picker requires macOS 14.");
+            return [];
         }
-        finally { NativeLibrary.Free(library); }
+        if (!CheckExport("hkscreenmac", "hk_screen_mac", required)) return [];
+        return [new("portal", "Share screen or window (ScreenCaptureKit)", MediaDeviceKind.Screen)];
     }
 
     [DllImport("hkscreenmac", EntryPoint = "hk_screen_mac")]
@@ -151,14 +181,32 @@ public static class DesktopCapture
         Action<ScreenFrame> receive, CancellationToken cancellation)
     {
         ExceptionDispatchInfo? failure = null;
+        long? started = null;
+        bool received = false;
         // ScreenCaptureKit already scales at capture time.
         var converter = new FrameConverter(OperatingSystem.IsMacOS() ? null : target);
-        var pacer = new FramePacer(frameRate, receive);
+        var pacer = new FramePacer(frameRate, receive, converter);
         int OnFrame(nint data, int width, int height, int stride)
         {
             if (failure != null || cancellation.IsCancellationRequested) return 0;
-            // The native loop polls while the desktop is static. Deliver a pending final update then.
-            try { pacer.Tick(data == 0 ? null : converter.ConvertFrame(data, width, height, stride), Stopwatch.GetTimestamp()); }
+            try
+            {
+                if (!received)
+                {
+                    // (null, -1, 0, 0) marks a successful stream start. Ordinary polls
+                    // also happen during selection and are all that older bridges send.
+                    if (data == 0 && width == -1) started ??= Stopwatch.GetTimestamp();
+                    if (started is long start)
+                        ScreenFrameTimeout.Check(Stopwatch.GetElapsedTime(start), "The selected screen produced no video frames.");
+                }
+                if (data != 0)
+                {
+                    converter.Update(data, width, height, stride);
+                    received = true;
+                }
+                // Polls also deliver a pending final update when the desktop becomes static.
+                pacer.Tick(Stopwatch.GetTimestamp());
+            }
             catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); }
             return failure == null && !cancellation.IsCancellationRequested ? 1 : 0;
         }
@@ -174,6 +222,7 @@ public static class DesktopCapture
             using (display)
             {
                 cancellation.ThrowIfCancellationRequested();
+                started = Stopwatch.GetTimestamp();
                 result = monitor == null
                     ? CaptureX11(display, index, frameRate, OnFrame, message, message.Length)
                     : CaptureMonitor(display, index, frameRate, OnFrame, monitor, null, message, message.Length);
@@ -275,30 +324,32 @@ public static class DesktopCapture
     private static extern int CaptureMonitor(Display display, int index, int rate, FrameCallback callback,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string? name, DisplayFound? found, [Out] byte[] error, int capacity);
 
-    private sealed class FramePacer(int rate, Action<ScreenFrame> receive)
+    private sealed class FramePacer(int rate, Action<ScreenFrame> receive, FrameConverter converter)
     {
-        private ScreenFrame? pending;
         private long due;
 
-        public void Tick(ScreenFrame? frame, long now)
+        public void Tick(long now)
         {
-            if (frame != null) pending = frame;
-            if (pending == null || now < due) return;
-            var current = pending;
-            pending = null;
+            if (now < due || converter.TakeFrame() is not { } current) return;
             due = now + Stopwatch.Frequency / rate;
             receive(current);
         }
     }
 
-    // One converter per capture worker. Reuse only the BGRA scratch buffer; the pacer
-    // and consumers may retain any number of previously delivered NV12 frames.
+    // One converter per capture worker. Only an undelivered update can be overwritten.
     internal sealed class FrameConverter((int Width, int Height)? target)
     {
         private byte[]? canvas;
         private CaptureRect previous;
+        private (byte[] Pixels, int Width, int Height)? pending;
 
-        public unsafe ScreenFrame ConvertFrame(nint data, int width, int height, int stride)
+        public ScreenFrame ConvertFrame(nint data, int width, int height, int stride)
+        {
+            Update(data, width, height, stride);
+            return TakeFrame()!;
+        }
+
+        public unsafe void Update(nint data, int width, int height, int stride)
         {
             width &= ~1;
             height &= ~1;
@@ -316,9 +367,19 @@ public static class DesktopCapture
                 (width, height) = size;
                 stride = width * 4;
             }
-            byte[] pixels = GC.AllocateUninitializedArray<byte>(Nv12Size.ByteCount(width, height));
+            int length = Nv12Size.ByteCount(width, height);
+            var pixels = pending?.Pixels;
+            if (pixels?.Length != length) pixels = GC.AllocateUninitializedArray<byte>(length);
             ScreenFrame.CopyOpaqueBgra32ToNv12(source, width, height, stride, pixels);
-            return new ScreenFrame(pixels, width, height) { Format = VideoLayerFormat.Nv12SrgbBt601 };
+            pending = (pixels, width, height);
+        }
+
+        public ScreenFrame? TakeFrame()
+        {
+            if (pending is not { } frame) return null;
+            // Transfer ownership before calling the receiver, even if it throws.
+            pending = null;
+            return new ScreenFrame(frame.Pixels, frame.Width, frame.Height) { Format = VideoLayerFormat.Nv12SrgbBt601 };
         }
     }
 

@@ -1,6 +1,6 @@
 # NuGet licensing and redistribution inventory
 
-HaishinKit.net uses [BSD-3-Clause](../LICENSE). Preserve its copyright, conditions and disclaimer in binary distributions and observe the non-endorsement clause. Each modular package carries the SDK license at `LICENSE` and declares `BSD-3-Clause` in its metadata. The [package icon](../exsample/README.md) comes from the HaishinKit.swift macOS sample. Every package includes its [2015 notice](../exsample/Assets/HaishinKit.swift.LICENSE.txt) under `licenses/`. Each dependency, embedded resource, copied library and linked component retains its own terms.
+HaishinKit for .NET uses [BSD-3-Clause](../LICENSE). Preserve its copyright, conditions and disclaimer in binary distributions and observe the non-endorsement clause. Each modular package carries the SDK license at `LICENSE` and declares `BSD-3-Clause` in its metadata. The [package icon](../exsample/README.md) comes from the HaishinKit.swift macOS sample. Every package includes its [2015 notice](../exsample/Assets/HaishinKit.swift.LICENSE.txt) under `licenses/`. Each dependency, embedded resource, copied library and linked component retains its own terms. Studio needs a separate review for its application and installers.
 
 This is a source and packaging inventory for maintainers. It records the project files and build recipes examined. A release decision still requires the exact archives, resolved versions, binary provenance, modifications and target markets. Upstream links identify the projects. Archive the texts from the actual releases used. This page provides neither a patent clearance nor a license for third-party files.
 
@@ -15,7 +15,9 @@ The standard feed targets `net10.0` and `net10.0-windows`. A dependency in the g
 | `HaishinKit.Streaming.Srt`, `HaishinKit.Streaming.WebRtc` | Managed providers for SRT and libdatachannel respectively. WebRtc also covers WHIP and WHEP. | Check the native transport build, including its security and networking dependencies. |
 | `HaishinKit.Codecs.{Aom,Vpx,Opus,OpenH264,De265,FdkAac}` | Six independent managed providers. | Review each selected native bridge and all linked codecs in the table below. |
 | `HaishinKit.Streaming`, `HaishinKit.Codecs` | Registration assemblies that reference all three transport or all six software codec packages respectively. | Include the full dependency closure in the consumer audit, even if the app enables only one provider. |
-| `HaishinKit.VisualSources` | Optional managed renderers, a Windows embedded player and target-specific NuGet dependencies. | See the VisualSources section for the bundled script and downstream runtime assets. |
+| `HaishinKit.ScreenObjects.Pag` | Managed PAG bindings. The host supplies libpag. | Check the selected libpag build and its dependencies under [Other native dependencies](#other-native-dependencies). |
+| `HaishinKit.ScreenObjects.Lottie` | Skottie renderer and SkiaSharp dependencies. | Review SkiaSharp and the native assets for the target platform. |
+| `HaishinKit.ScreenObjects.All` | Both animation packages, text and image rendering, browser capture and a Windows embedded player. | Include both packages in the review. See [screen object packages](#screen-object-packages) for the player and browser assets. |
 
 The [standard release script](../scripts/pack.sh) targets the [host-supplied native setup](nuget-native.md) and rejects native staging. Reserve the following staging inputs for separately reviewed **private feeds**. Use a distinct version and feed directory for each such build.
 
@@ -47,16 +49,17 @@ An app using system codecs can have separate usage or patent questions. Record t
 
 ## Other native dependencies
 
-- **PAG**. The base SDK has [PAG bindings](../Mixer/Screens/Pag/PagNative.cs). [Tencent's license file](https://github.com/Tencent/libpag/blob/main/LICENSE.txt) covers Apache-2.0 and separately licensed components. Inspect the actual library, decoder configuration, `Licenses` directory and any included ffavc or FFmpeg code. Preserve the applicable licenses and notices, including any source and relinking requirements.
+- **PAG**. `HaishinKit.ScreenObjects.Pag` provides the [PAG bindings](../Mixer/Screens/Pag/PagNative.cs). [Tencent's license file](https://github.com/Tencent/libpag/blob/main/LICENSE.txt) covers Apache-2.0 and separately licensed components. Inspect the actual library, decoder configuration, `Licenses` directory and any included ffavc or FFmpeg code. Preserve the applicable licenses and notices, including any source and relinking requirements.
 - **Noise suppression**. For `hkrnnoise`, preserve [RNNoise COPYING](https://github.com/xiph/rnnoise/blob/main/COPYING) from the selected release and the [per-file notices](../Mixer/Audio/Rnnoise/native/NOTICE-RNNoise) for the repository's v0.2 snapshot `c9137adac37fe21ede831f8a0aa31c17560c01e7`. Check the origin and terms of any replacement model.
 - **Platform bridges**. Keep the [VideoToolbox bridge attribution](../Codecs/VideoToolbox/native/LICENSE.txt). For [Linux VA-API](linux-media.md), inspect the actual libavcodec and libavutil build against [FFmpeg's licensing guidance](https://ffmpeg.org/legal.html), including enabled libraries and build flags. Audit copied GPU loaders, drivers, headers, shaders and capture libraries separately from OS APIs. For bundled SQLite, confirm the [upstream public-domain scope](https://www.sqlite.org/copyright.html) and check extensions independently.
 - **Security libraries**. Check the actual OpenSSL or mbed TLS version and configured alternatives used by each transport. Preserve the corresponding licenses, applicable notices and modification statements, including [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) requirements for [OpenSSL 3](https://github.com/openssl/openssl/blob/master/LICENSE.txt).
 
-## VisualSources
+## Screen object packages
 
-The [VisualSources project](../Mixer/Screens/VisualSources/HaishinKit.VisualSources.csproj) has three separate sources of third-party code.
+The [standalone Lottie package](packages/HaishinKit.ScreenObjects.Lottie.md) uses `SkiaSharp.Skottie` 3.119.4 on both targets. The portable target also uses `SkiaSharp.NativeAssets.Linux` 3.119.4. Preserve the [SkiaSharp MIT license](https://github.com/mono/SkiaSharp/blob/main/LICENSE.md) and review the resolved Skia native build and its own third-party notices.
 
-- **Both targets** use `SkiaSharp.Skottie` 3.119.4. The portable target also references `SkiaSharp.NativeAssets.Linux` 3.119.4. Preserve the [SkiaSharp MIT license](https://github.com/mono/SkiaSharp/blob/main/LICENSE.md) and review the resolved Skia native build and its own third-party notices.
+The [ScreenObjects.All project](../Mixer/Screens/All/HaishinKit.ScreenObjects.All.csproj) adds browser dependencies and ships `lottie-web.LICENSE`. The standalone animation packages omit these assets.
+
 - **Windows** embeds `lottie_light.min.js` 5.13.0. Keep [lottie-web's MIT notice](../Mixer/Screens/Lottie/Assets/lottie-web.LICENSE) in the package and published assets. [Microsoft.Web.WebView2 1.0.4022.49](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4022.49) supplies SDK files. Keep its `LICENSE.txt` and `NOTICE.txt` when redistributing the corresponding bits. Review [WebView2 Runtime deployment](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) separately for a bootstrapper, installer or fixed runtime.
 - **Portable** references `Microsoft.Playwright` 1.66.0. Inspect the publish directory for the [MIT .NET binding](https://github.com/microsoft/playwright-dotnet/blob/main/LICENSE), the [Apache-2.0 Playwright driver](https://github.com/microsoft/playwright/blob/main/LICENSE), Node.js and their third-party notices. The package includes `.playwright/node/LICENSE`, `.playwright/package/{LICENSE,NOTICE,ThirdPartyNotices.txt}` and individual `.LICENSE` files under `.playwright/package/lib/`. Review each browser build separately if delivered with the app.
 

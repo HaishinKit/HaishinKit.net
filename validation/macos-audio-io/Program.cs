@@ -4,7 +4,8 @@ using HaishinKit.Mixer.Devices;
 if (!OperatingSystem.IsMacOS()) throw new PlatformNotSupportedException();
 var type = typeof(MediaDevices).Assembly.GetType("HaishinKit.Mixer.Devices.MacAudio")!;
 var flags = BindingFlags.Static | BindingFlags.NonPublic;
-var list = type.GetMethod("ListDevices", flags)!.CreateDelegate<Func<IReadOnlyList<MediaDevice>>>();
+var list = type.GetMethod("EnumerateDevices", flags)!.CreateDelegate<Func<IReadOnlyList<MediaDevice>>>();
+var resolve = type.GetMethod("ResolveDefaultOutput", flags)!.CreateDelegate<Func<IReadOnlyList<MediaDevice>, string>>();
 var play = type.GetMethod("Play", flags)!.CreateDelegate<Action<string, Func<CancellationToken, short[]>, CancellationToken>>();
 var read = type.GetMethod("Read", flags)!.CreateDelegate<Action<string, Action<short[]>, CancellationToken>>();
 var devices = list();
@@ -13,6 +14,13 @@ var defaultSpeaker = MediaDevices.GetDefaultSpeaker(devices);
 if ((defaultSpeaker != null) != devices.Any(d => d.Kind == MediaDeviceKind.Speaker) ||
     MediaDevices.GetDefaultSpeaker(devices.Where(d => d.Kind == MediaDeviceKind.Microphone).ToArray()) != null)
     throw new InvalidDataException("Invalid default output selection.");
+var resolved = defaultSpeaker == null ? null : resolve(devices);
+if (resolved != null)
+{
+    if (devices.Count(d => d.Kind == MediaDeviceKind.Speaker && d.Id == resolved) != 1)
+        throw new InvalidDataException("Default output UID must identify a listed speaker.");
+    Console.WriteLine("PASS CoreAudio default output UID matches a listed speaker.");
+}
 foreach (var device in devices)
 {
     if (string.IsNullOrWhiteSpace(device.Name) ||
@@ -28,16 +36,18 @@ using (var cancelled = new CancellationTokenSource())
     cancelled.Cancel();
     Expect<OperationCanceledException>(() => read("mac-audio-in:unused", _ => { }, cancelled.Token));
     Expect<OperationCanceledException>(() => play("mac-audio-out:unused", _ => new short[1920], cancelled.Token));
+    Expect<OperationCanceledException>(() => play("default:mac", _ => new short[1920], cancelled.Token));
 }
 Console.WriteLine("PASS enumeration, endpoint validation and pre-cancelled capture/playback");
 
 if (args.Contains("--silent-output") || args.Contains("--tone-output"))
 {
-    var speaker = devices.First(d => d.Kind == MediaDeviceKind.Speaker);
+    var speaker = devices.Single(d => d.Kind == MediaDeviceKind.Speaker && d.Id == resolved);
     bool tone = args.Contains("--tone-output");
     for (int attempt = 0; attempt < (tone ? 1 : 2); attempt++)
     {
         using var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(tone ? 1000 : 500));
+        int blockFrames = attempt == 0 ? 960 : 1920;
         int blocks = 0;
         long position = 0;
         try
@@ -45,9 +55,9 @@ if (args.Contains("--silent-output") || args.Contains("--tone-output"))
             play(attempt == 0 ? speaker.Id : defaultSpeaker!.Id, token =>
             {
                 token.ThrowIfCancellationRequested(); blocks++;
-                var pcm = new short[1920];
+                var pcm = new short[blockFrames * 2];
                 if (tone)
-                    for (int frame = 0; frame < 960; frame++, position++)
+                    for (int frame = 0; frame < blockFrames; frame++, position++)
                     {
                         pcm[frame * 2] = (short)(Math.Sin(position * 440 * 2 * Math.PI / 48000) * 820);
                         pcm[frame * 2 + 1] = (short)(Math.Sin(position * 880 * 2 * Math.PI / 48000) * 820);
@@ -56,10 +66,9 @@ if (args.Contains("--silent-output") || args.Contains("--tone-output"))
             }, stop.Token);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-        // Five blocks fit without rendering; the sixth provider call can block on a full ring.
-        // A seventh call proves a completed write beyond capacity.
-        if (blocks <= 6) throw new InvalidOperationException("Speaker render callback did not consume the bounded output queue.");
-        Console.WriteLine($"PASS {(tone ? "quiet tone" : "silent")} speaker open/render/cancel/close/reopen: {blocks} blocks");
+        // The most recent request can still be waiting for space in the 4800-frame ring.
+        if ((blocks - 1) * blockFrames <= 4800) throw new InvalidOperationException("Speaker render callback did not consume the bounded output queue.");
+        Console.WriteLine($"PASS {(tone ? "quiet tone" : "silent")} speaker open/render/cancel/close/reopen: {blocks} blocks of {blockFrames} frames");
     }
 }
 

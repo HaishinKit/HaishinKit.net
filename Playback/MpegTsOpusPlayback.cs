@@ -1,13 +1,13 @@
 using System.Buffers.Binary;
-using HaishinKit.Playback;
 using HaishinKit.Codecs;
 
-namespace HaishinKit.Streaming.Srt;
+namespace HaishinKit.Playback;
 
 // A PES contains whole Opus access units. Its PTS anchors the first unit.
-internal sealed class SrtOpusPlayback(DecodedMediaPlayback playback) : IDisposable
+internal sealed class MpegTsOpusPlayback(IDecodedAudioSink playback) : IDisposable
 {
     private readonly AudioCodec decoder = AudioCodec.CreateOpusPlaybackDecoder();
+    private readonly bool canObserve = playback.CanObserveDecoderAudio;
     private TimeSpan? anchor;
     private long frames;
 
@@ -24,7 +24,8 @@ internal sealed class SrtOpusPlayback(DecodedMediaPlayback playback) : IDisposab
                 throw new InvalidDataException("Invalid MPEG-TS Opus control header.");
             int flags = data[1];
             int offset = 2;
-            int length = 0;
+            // Public file callers can pass spans larger than the TS reader's PES limit.
+            long length = 0;
             while (offset < data.Length && data[offset] == 255)
             {
                 length += 255;
@@ -39,18 +40,27 @@ internal sealed class SrtOpusPlayback(DecodedMediaPlayback playback) : IDisposab
             {
                 if (offset == data.Length)
                     throw new InvalidDataException("Missing MPEG-TS Opus extension length.");
+                if (data[offset] >= data.Length - offset)
+                    throw new InvalidDataException("Incomplete MPEG-TS Opus extension.");
                 offset += 1 + data[offset];
             }
             if (length == 0 || length > data.Length - offset)
                 throw new InvalidDataException("Invalid MPEG-TS Opus payload length.");
 
-            short[] pcm = decoder.Decode(data.Slice(offset, length), out var observedPcm, out int observedChannels) ??
+            var packet = data.Slice(offset, (int)length);
+            ReadOnlySpan<short> observedPcm = default;
+            int observedChannels = 0;
+            short[] pcm = (canObserve
+                ? decoder.Decode(packet, out observedPcm, out observedChannels)
+                : decoder.DecodePlaybackOnly(packet)) ??
                 throw new InvalidDataException("Invalid Opus packet.");
+            if (pcm.Length == 0 || pcm.Length % decoder.PlaybackChannels != 0)
+                throw new InvalidDataException("Expected complete Opus PCM frames.");
             int decoded = pcm.Length / decoder.PlaybackChannels;
             int retained = decoded - startTrim - endTrim;
             if (retained < 0)
                 throw new InvalidDataException("MPEG-TS Opus trim exceeds the decoded duration.");
-            if (anchor is { } decoderOrigin)
+            if (canObserve && anchor is { } decoderOrigin)
             {
                 long decoderTicks = (long)((Int128)frames * TimeSpan.TicksPerSecond / decoder.SampleRate);
                 playback.ObserveDecoderAudio(decoderOrigin + TimeSpan.FromTicks(decoderTicks), observedPcm, decoder.SampleRate, observedChannels);
@@ -65,7 +75,7 @@ internal sealed class SrtOpusPlayback(DecodedMediaPlayback playback) : IDisposab
                     retained == decoded ? pcm : pcm.AsSpan(startTrim * decoder.PlaybackChannels, retained * decoder.PlaybackChannels).ToArray());
             }
             frames += decoded;
-            data = data[(offset + length)..];
+            data = data[(offset + packet.Length)..];
         }
     }
 

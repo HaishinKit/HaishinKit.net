@@ -25,7 +25,7 @@ internal readonly record struct MfNv12Color(bool FullRange, bool Bt709)
     // A cropped DXGI picture has already had the AVC display aperture applied.
     // Never expose full-range or BT.709 pixels as a limited-range BT.601 texture.
     internal void Deliver(GpuVideoFrame frame, TimeSpan time, TimeSpan duration,
-        GpuVideoDecoderOutput direct, VideoDecoderOutput? host)
+        GpuVideoDecoderOutput direct, AutomaticVideoDecoder.HostOutput? host)
     {
         if (!FullRange && !Bt709)
         {
@@ -38,8 +38,12 @@ internal readonly record struct MfNv12Color(bool FullRange, bool Bt709)
             using (converted) direct(converted, time, duration);
             return;
         }
-        var pixels = GpuPlaybackDecoderFactory.ReadNv12(frame, out bool success);
-        var picture = success ? Normalize(pixels, frame.Width, frame.Height) : new ScreenFrame(pixels, frame.Width, frame.Height);
-        host!(picture, time, duration);
+        var destination = host ?? throw new NotSupportedException("DXGI direct decode cannot fall back to host memory.");
+        var pixels = destination.Rent(frame.ByteCount);
+        // A failed read already replaced every byte with limited-range black.
+        var picture = GpuPlaybackDecoderFactory.ReadPixels(frame, pixels)
+            ? Normalize(pixels, frame.Width, frame.Height)
+            : new ScreenFrame(pixels, frame.Width, frame.Height);
+        destination.Deliver(picture, time, duration);
     }
 }

@@ -21,7 +21,24 @@ Choose [streaming protocols](streaming-packages.md) and [software codecs](codec-
 Install `HaishinKit.Streaming` and call `StreamingProtocols.RegisterAll()` at startup for all transports,
 or install only the providers you use. The base `HaishinKit` package keeps mixing, recording and session contracts.
 
-Add [HaishinKit.VisualSources](../Mixer/Screens/VisualSources/PACKAGE.md) for text, images, Lottie animations and browser capture.
+### Screen objects
+
+A `ScreenObject` is a layer placed in a scene. Call `CreateScreenObject` on a source to
+position it. Install the animation packages individually or use `HaishinKit.ScreenObjects.All`
+to get all the visual renderers together.
+
+| API | NuGet package |
+| --- | --- |
+| `ScreenObject`, `ScreenPlacement`, `ScreenFrame` | [HaishinKit](packages/HaishinKit.md) |
+| `PagScreenObject`, `PagDecoder`, `PagFrameSource` | [HaishinKit.ScreenObjects.Pag](packages/HaishinKit.ScreenObjects.Pag.md) with host-provided libpag |
+| `LottieScreenObject`, `LottieAsset`, `SkottieSource` | [HaishinKit.ScreenObjects.Lottie](packages/HaishinKit.ScreenObjects.Lottie.md) for browser-free playback |
+| `TextScreenObject.Render`, `ImageScreenObject.Load`, `WebViewScreenObject.Open` and both animation packages | [HaishinKit.ScreenObjects.All](../Mixer/Screens/All/PACKAGE.md) |
+
+The published `0.1.0-preview.2` release predates these packages. To upgrade, replace
+`HaishinKit.VisualSources` with `HaishinKit.ScreenObjects.All`. If you used PAG or Lottie
+from the core SDK alone, add the matching package. Rebuild the app with matching
+SDK versions. Type names and namespaces stay the same.
+
 See the [base package quick start](packages/HaishinKit.md), [native setup by platform](nuget-native.md) and [local package checks](nuget-packages.md).
 
 ## Desktop examples
@@ -579,11 +596,36 @@ Run the following locally in Release from the SDK root.
 dotnet run -c Release --project validation/send-queue
 dotnet run -c Release --project validation/transport-allocations
 dotnet run -c Release --project validation/live-allocations -- --max-bytes-per-second 65536
+dotnet run -c Release --project validation/live-allocations -- --buffered
+dotnet run -c Release --project validation/live-allocations -- --automatic
+dotnet run -c Release --project validation/live-allocations -- --preview
+dotnet run -c Release --project validation/live-allocations -- --gpu-preview
+dotnet run -c Release --project validation/live-allocations -- --screen
 ```
 
-The first two checks require zero managed bytes after warm-up in the isolated queue and synchronous packet generation tests. The WHIP check covers H.264 parameter scanning only. The last check needs H.264 and AAC encoding and decoding. It runs an RTMP receiver in a separate process, warms up for five seconds and measures 30 seconds of CPU composition at 1280×720, 30 fps, 3 Mbps H.264 and 128 kbps stereo AAC from 48 kHz PCM. It checks queue drain and decoded video. The optional threshold is an example sender budget for a given host. Omit it to report measurements without enforcing a budget.
+The first two checks require zero managed bytes after warm-up in the isolated queue and synchronous packet generation tests. The WHIP check covers H.264 parameter scanning only. The live tests need H.264 and AAC encoding and decoding. They run an RTMP receiver in a separate process and measure 30 seconds of CPU composition after five seconds of warm-up at 1280×720, 30 fps, 3 Mbps H.264 and 128 kbps stereo AAC from 48 kHz PCM. The optional threshold applies only to the sender.
 
-`senderAlloc` counts managed allocations on all sender threads, including asynchronous socket work. The individual mix and enqueue counters cover just those calls on the producer. Collection counts and total GC pause time are deltas over the measurement interval. They exclude native and GPU memory. Reordering, configuration changes, custom endpoints, recording and some platform encoders can still allocate. No GC mode is changed.
+`senderAlloc` and `receiverAlloc` count managed bytes across each process. The mix and enqueue counters cover only the producer calls. Receiver measurement starts five seconds after the first displayed picture and ends on disconnect. Compare `GetVideo()` (default), `PlaybackVideoReader` (`--buffered`) and automatic delivery to a counting output (`--automatic`). `decodedV` counts decoder output, `observedV` counts distinct pictures pulled, and `videoCallbacks` includes repeated pictures. Collection counts and total GC pause time cover each reported interval. The checks exclude native and GPU memory and leave the GC mode unchanged.
+
+To include output storage, use `--preview` for `VideoPreviewOutput` or `--screen` for
+`MediaOutputScreenObject`. Both use automatic delivery and poll the output every
+20 ms without drawing a UI. `pollsCPU` and `pollsGPU` count successful reads,
+including repeats. Both checks use a dedicated `PlaybackVideoReader` for
+synchronous CPU reads. Compare with `--retained-preview` and `--retained-screen`
+for callers that need independent snapshots. The preview check disposes each
+acquired GPU reference.
+
+Use `--gpu-preview` to test H.264 handoff through `GpuPlaybackDecoderFactory`
+with `PreviewOnly` enabled. The preview is the sole video output, so `videoPolls`
+counts successful 20 ms polls. The check fails if GPU playback is unavailable,
+no GPU frame arrives during measurement, a live poll falls back to CPU, or a
+readback fails. After the decoder drains, unpresented pictures may survive
+teardown as CPU snapshots. These polls are reported separately as `drainCPU`.
+Both preview modes report the last native storage type (or
+`Cpu` if none), successful SDK `frameReadbacks` and `readbackFailures`.
+Eviction can cause readbacks even with GPU-only polls. `frameUploads` includes
+identified `playbackReuploads`. `gpuCopies` counts explicit D3D11 and Vulkan
+copies. These counters exclude copies inside drivers and codecs.
 
 ### RTMP and RTMPS
 
@@ -611,11 +653,15 @@ separate connections. For encoded input use `PublishAsync(name, format, token)`.
 For mixed input call `mixer.AddOutput(stream)`, then `PublishAsync(name, token)`.
 For synchronous playback, keep one `HaishinKit.Playback.PlaybackVideoReader` per
 consumer and call `reader.Read(session)`. Finish using the pixels before the
-next read. This allows built-in RTMP and SRT host decoders (Media Foundation
-and OpenH264) to reuse tightly packed NV12 buffers. Stride conversion and
-display cropping can still allocate separate frames. Each reader has its own
-copy of reusable pixels.
-Use reference identity to detect repeated pictures when using this path.
+next read. Built-in RTMP, SRT and WHEP (H.264) playback can recycle packed host
+buffers from Media Foundation, OpenH264, VideoToolbox, VA-API and NVDEC when
+the decoder transfers exclusive ownership. Each reader copies reusable pixels
+into its own buffer. Automatic playback uses a reader for the duration of its
+loop. Copy callback data before returning if you need to keep it. Stride
+conversion and display cropping can still allocate separate frames.
+For these reader snapshots, compare frame objects by reference to detect
+repeats. Different pictures can share the same pixel array. Custom sources
+can update a frame in place.
 For retained or asynchronous frames, continue to use `GetVideo()`.
 Read audio with `GetAudio()`. Observe each stream's
 `Completion` for server stops and playback or publication errors. Disposing a
@@ -1204,6 +1250,20 @@ finally
 }
 ```
 
+Automatic playback can deliver one picture on several audio ticks.
+`MediaOutputScreenObject` and `VideoPreviewOutput` can share their own
+read-only copy across ticks when the SDK can identify the same picture.
+The preview retains a pending GPU picture once. Dispose each GPU reference
+you take from it. External outputs still receive every callback.
+
+For synchronous rendering, keep a separate `PlaybackVideoReader` per consumer.
+Use `remote.ReadFrame(reader)` or
+`preview.TryTake(reader, out var native, out var packed, out var time)`.
+Finish using the CPU pixels and alpha before reusing that reader, and dispose
+any acquired native reference. These methods reuse full-size arrays for stable
+layouts. Use `GetFrame` or the three-argument `TryTake` when another thread or
+a later render needs to retain the CPU frame.
+
 For a new connection, call `Clear()` after the old callback loop has stopped
 or create a fresh output. Disposing the screen object drops its frame and
 ignores late callbacks. The caller still owns the session and registration.
@@ -1241,7 +1301,7 @@ not embed the local file in a scene archive.
 ```csharp
 using HaishinKit.Mixer.Screens;
 
-// Reference HaishinKit.VisualSources for the Render and Load extension methods.
+// Reference HaishinKit.ScreenObjects.All for the Render and Load extension methods.
 var title = TextScreenObject.Render("Live", 320, 64, fontSize: 40, color: 0xFFFFFFFF);
 var logo = ImageScreenObject.Load("logo.png");
 await using var clip = new AssetScreenObject("clip.mp4", loop: true);
@@ -1259,7 +1319,7 @@ their own font layout and decoration with `new TextScreenObject(new ScreenText("
 The callback receives the text properties and returns one `ScreenFrame` on the
 calling thread. The mixer retains only the finished frame and text properties.
 For uncompressed images the core supports `new ImageScreenObject(frame)` and
-`ImageScreenObject.FromBgra32`. The optional [VisualSources](../Mixer/Screens/VisualSources/README.md)
+`ImageScreenObject.FromBgra32`. The optional [ScreenObjects.All](../Mixer/Screens/All/README.md)
 assembly provides C# 14 helpers for text drawing, file loading and decoding image bytes.
 
 An asset starts a [local file player](file-media-player.md) at construction.
@@ -1272,13 +1332,14 @@ removing its last placement to stop the worker.
 
 ### WebView and Lottie layers
 
-`WebViewScreenObject` and `LottieScreenObject` belong to the core SDK. Each owns
-one `IScreenRenderer`. Multiple placements can sample the latest immutable frame
-without advancing the browser or animation. Both layers are video-only.
+`HaishinKit.ScreenObjects.Lottie` provides `LottieScreenObject`, `LottieAsset` and
+the C# 14 static extension method `LottieScreenObject.Open`. The core SDK provides
+`WebViewScreenObject` and accepts a renderer such as the [macOS WebKit renderer](webkit-source.md).
+For the example below, reference [HaishinKit.ScreenObjects.All](../Mixer/Screens/All/README.md)
+to get both `LottieScreenObject.Open` and `WebViewScreenObject.Open`.
 
-Reference [HaishinKit.VisualSources](../Mixer/Screens/VisualSources/README.md) to use
-the C# 14 static extension methods `Open`. The core SDK alone supports passing
-a renderer to either constructor, including the [macOS WebKit renderer](webkit-source.md).
+Each layer owns one `IScreenRenderer`. Multiple placements can sample the latest
+immutable frame without advancing the browser or animation. Both layers are video-only.
 
 ```csharp
 using HaishinKit.Mixer.Screens;
@@ -1301,14 +1362,14 @@ var screen = new Screen([
 | macOS (`net10.0`) | WebKit | Skottie |
 
 Browser capture defaults to a private session and a 200 ms interval.
-[WebViewCaptureOptions](../Mixer/Screens/VisualSources/README.md#browser-settings)
+[WebViewCaptureOptions](../Mixer/Screens/All/README.md#browser-settings)
 controls snapshot timing, optional persistent site data and the data directory.
 
 `LottieScreenObject.Open` uses a worker and needs no browser or UI thread.
 The optional `userDataFolder` argument is retained for compatibility and ignored.
 A fitted layer uses the original composition ratio even if the viewport is rounded.
 Windows hosts that require the bundled lottie-web player can still
-[select it explicitly](../Mixer/Screens/VisualSources/README.md#explicit-webview2-playback-on-windows).
+[select it explicitly](../Mixer/Screens/All/README.md#explicit-webview2-playback-on-windows).
 Open WebView2 on the STA UI thread and keep the UI loop running while awaiting shutdown.
 
 When migrating existing callers, import `HaishinKit.Mixer.Screens.Lottie`
@@ -1343,13 +1404,12 @@ pattern frame because the signal reuses its pixel buffer.
 timeline. It exposes a regular `ScreenObject` with an alpha plane, so the scene
 can position, scale, and composite it like other visual layers.
 
-The core SDK implements PAG loading, decoding and frame caching in
+The [HaishinKit.ScreenObjects.Pag](packages/HaishinKit.ScreenObjects.Pag.md)
+package depends only on the base SDK. Supply libpag separately for playback.
+The package implements PAG loading, decoding and frame caching in
 [`HaishinKit.Mixer.Screens.Pag`](../Mixer/Screens/Pag).
 `PagScreenObject` uses `PagFrameSource` at full resolution and maps mixer frame
-indices to animation frames. For time-based previews, use `PagDecoder` from
-the same core SDK. Existing preview clients should import
-`HaishinKit.Mixer.Screens.Pag` and rebuild. Neither API requires the
-VisualSources assembly.
+indices to animation frames. For time-based previews, use `PagDecoder`.
 Both APIs use the same native bindings and own separate decoder handles.
 
 ```csharp
@@ -1747,7 +1807,7 @@ loopback nodes with `V4L2VirtualCameraConnector.ListDevices()`. The existing
 
 Audio hosts can reuse [bounded monitoring and multiple-microphone mixing](audio-monitor-microphones.md) without Studio UI dependencies.
 Desktop codec behavior is shared in the SDK: [Windows AAC/AVC, Linux OpenH264 profiles and frame rates and explicit Windows GPU factories](desktop-codec-corrections.md).
-Optional browser and animation renderers are available in [HaishinKit.VisualSources](../Mixer/Screens/VisualSources/README.md), keeping WebView2/Playwright/Skia out of the core SDK dependency closure.
+Optional browser and animation renderers are available in [HaishinKit.ScreenObjects.All](../Mixer/Screens/All/README.md), keeping WebView2/Playwright/Skia out of the core SDK dependency closure.
 Independent encoders/files and publishing queues can use [bounded mixer transfer and portable recording](queued-media-recording.md).
 
 - [HLG to SDR conversion and bounded preview worker](hlg-sdr-conversion.md)
@@ -1757,7 +1817,7 @@ Independent encoders/files and publishing queues can use [bounded mixer transfer
 
 ## Generate the API reference locally
 
-With the .NET 10 SDK on Windows, run these commands from the repository root.
+With the .NET 10 SDK, run these commands from the repository root.
 
 ```powershell
 dotnet tool restore

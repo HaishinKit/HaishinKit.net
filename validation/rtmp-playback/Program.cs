@@ -6,8 +6,50 @@ using HaishinKit.Streaming.Rtmp;
 using HaishinKit.Mixer.Screens;
 using HaishinKit.Streaming;
 
+if (args is ["--aac-sequence-end"])
+{
+    AacSequenceCheck.Run();
+    return;
+}
+if (args is ["--video-cancellation"])
+{
+    await VideoCancellationCheck.Run();
+    return;
+}
+if (args is ["--whep-avc-recovery"])
+{
+    WhepAvcRecoveryCheck.Run();
+    WhepVideoReuseCheck.Run();
+    return;
+}
+if (args is ["--whep-frame-queue"])
+{
+    WhepFrameQueueCheck.Run();
+    return;
+}
+if (args is ["--opus-playback"])
+{
+    OpusPlaybackModeCheck.Run();
+    return;
+}
+if (args is ["--whep-vpx-reuse"])
+{
+    WhepVpxReuseCheck.Run();
+    return;
+}
+if (args is ["--vp9-colors" or "--vp9-legacy"])
+{
+    Vp9ColorCheck.Run(args[0] == "--vp9-legacy");
+    return;
+}
+if (args is ["--avc-drain" or "--hevc-drain" or "--enhanced-drain"])
+{
+    VideoDrainCheck.Run(args[0]);
+    return;
+}
+
 if (args.Length is < 1 or > 2)
-    throw new ArgumentException("Pass a directory of numbered Annex B access units and optionally a local RTMP server URL.");
+    throw new ArgumentException("Pass --aac-sequence-end, --video-cancellation, --whep-avc-recovery, --whep-frame-queue, --opus-playback, --whep-vpx-reuse, --vp9-colors, --vp9-legacy, --avc-drain, --hevc-drain, --enhanced-drain or a directory of numbered Annex B access units and optionally a local RTMP server URL.");
 
 string[] accessUnits = Directory.GetFiles(args[0], "*.h264").Order(StringComparer.Ordinal).ToArray();
 if (accessUnits.Length < 60)

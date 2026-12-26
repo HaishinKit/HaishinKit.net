@@ -9,6 +9,7 @@ public sealed class AudioCodec : IAudioEncoder
     private IAudioDecoder? decoder;
     private IAudioEncoder? encoder;
     internal IBorrowedAudioEncoder? BufferedEncoder => Encoder as IBorrowedAudioEncoder;
+    internal Aac.IBorrowedAacDecoder? BufferedAacDecoder => Decoder as Aac.IBorrowedAacDecoder;
     private bool disposed;
 
     private AudioCodec(IAudioDecoder decoder) => this.decoder = decoder;
@@ -116,7 +117,7 @@ public sealed class AudioCodec : IAudioEncoder
     public short[]? Decode(ReadOnlySpan<byte> packet, out ReadOnlySpan<short> codedPcm, out int codedChannels) =>
         Decoder.Decode(packet, out codedPcm, out codedChannels);
 
-    // Duplex calls never attach coded-channel observers, so they need only the stereo decode.
+    // Use only when no coded-channel observer can attach during the decoder's lifetime.
     internal short[]? DecodePlaybackOnly(ReadOnlySpan<byte> packet) =>
         Decoder is IPlaybackOnlyAudioDecoder playback ? playback.DecodePlaybackOnly(packet) : Decode(packet, out _, out _);
 

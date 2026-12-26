@@ -4,7 +4,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 group=$1
 case "$group" in
-    all|codecs|streaming|visual-sources) ;;
+    all|codecs|streaming|screen-objects) ;;
     *) echo "Unknown package group: $group" >&2; exit 2 ;;
 esac
 mkdir -p -- "$2"
@@ -38,10 +38,9 @@ if [[ $group == all || $group == streaming ]]; then
     dotnet build Streaming/All/HaishinKit.Streaming.csproj "${options[@]}"
     projects+=(Streaming/*/HaishinKit.Streaming*.csproj)
 fi
-if [[ $group == all || $group == visual-sources ]]; then
-    visual=Mixer/Screens/VisualSources/HaishinKit.VisualSources.csproj
-    dotnet build "$visual" "${options[@]}"
-    projects+=("$visual")
+if [[ $group == all || $group == screen-objects ]]; then
+    dotnet build Mixer/Screens/All/HaishinKit.ScreenObjects.All.csproj "${options[@]}"
+    projects+=(Mixer/Screens/*/HaishinKit.ScreenObjects.*.csproj)
 fi
 for project in "${projects[@]}"; do
     dotnet pack "$project" "${options[@]}" --no-build -o "$feed"

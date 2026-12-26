@@ -8,6 +8,17 @@ using HaishinKit.Mixer.Screens;
 using HaishinKit.Mixer.Screens.Pag;
 
 static void Require(bool value, string error) { if (!value) throw new IOException(error); }
+WebViewOpenCheck.Run();
+#if WINDOWS
+WebViewNavigationCheck.Run(WebView2BrowserLayer.IsAllowed);
+#else
+WebViewNavigationCheck.Run(ChromiumSource.Allowed);
+#endif
+#if !TEST_All
+// The package consumer links this program and checks only public entry points.
+WebViewLifetimeCheck.Run();
+PixelConversionCheck.Run();
+#endif
 string json = """
 {"v":"5.7.4","w":64,"h":64,"ip":0,"op":60,"fr":30,"layers":[
 {"ty":1,"ind":1,"sw":32,"sh":32,"sc":"#ff0000","ip":0,"op":60,"st":0,
@@ -47,8 +58,13 @@ try
         catch (ArgumentException) { }
     }
     Console.WriteLine("PASS: browser interval bounds, isolated defaults and profile capabilities");
-    Require(typeof(PagDecoder).Assembly == typeof(PagScreenObject).Assembly,
-        "PAG preview and scene playback must both be available in the core SDK");
+    Require(typeof(PagDecoder).Assembly == typeof(PagScreenObject).Assembly &&
+        typeof(PagScreenObject).Assembly.GetName().Name == "HaishinKit.ScreenObjects.Pag",
+        "PAG preview and scene playback must come from the PAG extension");
+    Require(typeof(LottieAsset).Assembly == typeof(LottieScreenObject).Assembly &&
+        typeof(SkottieSource).Assembly == typeof(LottieScreenObject).Assembly &&
+        typeof(LottieScreenObject).Assembly.GetName().Name == "HaishinKit.ScreenObjects.Lottie",
+        "Lottie assets, layers and playback must come from the Lottie extension");
     // Invalid input must be rejected even on hosts without libpag.
     var badPag = Path.Combine(folder, "invalid.pag");
     File.WriteAllText(badPag, "invalid");
@@ -175,9 +191,9 @@ try
         var frame=source.Latest ?? throw new IOException(source.Status);
         Require(frame.Width==64 && frame.Height==64 && !frame.Alpha.IsEmpty && frame.Alpha.Span[0]==0 && frame.Alpha.Span[32*64+32]>250,"Skottie alpha changed");
         Require(scene.VideoAt(0).Length == 1, "Lottie frame missing from scene");
-        var saved=frame.Pixels.ToArray();
-        for(int i=0;i<100 && ReferenceEquals(frame,source.Latest);i++) await Task.Delay(20);
-        Require(!ReferenceEquals(frame,source.Latest) && frame.Pixels.Span.SequenceEqual(saved),"Skottie stopped or mutated an owned frame");
+        await Task.Delay(150);
+        Require(ReferenceEquals(frame, source.Latest) && !source.Completion.IsCompleted,
+            "Skottie did not reuse the static frame");
     }
     finally { await source.DisposeAsync(); }
     Require(scene.VideoAt(1).IsEmpty && source.Latest==null && source.Completion.IsCompleted,"Skottie worker retained after stop");
@@ -189,34 +205,27 @@ try
     await using (var animation = LottieScreenObject.Open(moving))
     {
         bool left = false, right = false;
+        ScreenFrame? firstFrame = null;
+        byte[]? pixels = null, mask = null;
         for (int i = 0; i < 150 && !(left && right); i++)
         {
             await Task.Delay(20);
             if (animation.Latest is not { } frame) continue;
+            firstFrame ??= frame;
+            pixels ??= frame.Pixels.ToArray();
+            mask ??= frame.Alpha.ToArray();
             left |= frame.Alpha.Span[32 * 64 + 16] == 255 && frame.Alpha.Span[32 * 64 + 48] == 0;
             right |= frame.Alpha.Span[32 * 64 + 16] == 0 && frame.Alpha.Span[32 * 64 + 48] == 255;
         }
+        Require(firstFrame != null && firstFrame.Pixels.Span.SequenceEqual(pixels) && firstFrame.Alpha.Span.SequenceEqual(mask),
+            "Skottie mutated an owned frame");
         Require(left && right, "The Lottie timeline did not advance between keyframes");
     }
-#if !WINDOWS
-    var local=new Uri("http://127.0.0.1:8012/");var remote=new Uri("https://source.example/");
-    Require(ChromiumSource.Allowed(local,local) && ChromiumSource.Allowed(remote,remote) && !ChromiumSource.Allowed(local,remote) && !ChromiumSource.Allowed(remote,local) && !ChromiumSource.Allowed(new Uri("http://127.0.0.1:8013/"),local) && !ChromiumSource.Allowed(new Uri("file:///tmp/fixture"),remote),"Chromium origin policy changed");
-    if (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
-    {
-        await using var browser = WebViewScreenObject.Open("file:///tmp/fixture", "", 64, 64);
-        Require(browser.Completion.IsCompleted && browser.Latest == null, "Invalid URL started a browser");
-    }
-    await using(var invalid=new ChromiumSource("file:///tmp/fixture","",64,64)) Require(invalid.Completion.IsCompleted && invalid.Latest==null,"Rejected source started browser");
-#else
-    var local=new Uri("http://127.0.0.1:8012/");var remote=new Uri("https://source.example/");
-    Require(WebView2BrowserLayer.IsAllowed(local,local) && !WebView2BrowserLayer.IsAllowed(local,remote) && !WebView2BrowserLayer.IsAllowed(new Uri("http://127.0.0.1:8013/"),local),"WebView2 origin policy changed");
+#if WINDOWS
     var localAsset=new WebView2BrowserLayer(asset);
     bool ownerRejected=false;
     try { WebView2BrowserSources.Open(localAsset); } catch(InvalidOperationException) { ownerRejected=true; }
     Require(ownerRejected,"Explicit WebView2 Lottie accepted opening without an STA UI context");
-    ownerRejected=false;
-    try { WebViewScreenObject.Open(local.AbsoluteUri, "", 64, 64); } catch(InvalidOperationException) { ownerRejected=true; }
-    Require(ownerRejected,"WebView2 accepted opening without an STA UI context");
     Require(localAsset.Lottie!=null && localAsset.Width>=32 && localAsset.Height>=32,"WebView2 Lottie viewport changed");
     foreach(var name in new[]{"LottiePlayer.html","LottiePlayer.js","lottie_light.min.js"}) Require(typeof(WebView2BrowserSources).Assembly.GetManifestResourceStream(name)!=null,"Missing isolated Lottie player resource: "+name);
 #endif

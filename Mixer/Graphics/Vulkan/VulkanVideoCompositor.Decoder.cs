@@ -29,7 +29,7 @@ public sealed unsafe partial class VulkanVideoCompositor
 
     internal void ReleaseReference()
     {
-        if (Interlocked.Decrement(ref references) == 0) Dispose();
+        if (Interlocked.Decrement(ref references) == 0) OptionalVulkan.Dispose(this);
     }
 
     internal GpuVideoFrame CopyPicture(ulong image, int layout, uint layer, int width, int height)
@@ -37,26 +37,28 @@ public sealed unsafe partial class VulkanVideoCompositor
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
+            bufferFailure?.Throw();
             if (failed) throw new InvalidOperationException("Vulkan playback dispatch failed.");
             int bytes = checked(Nv12Size.ByteCount(width, height) * (hlg ? 2 : 1));
             if (bytes > maxStorageBytes) throw new NotSupportedException("Picture exceeds Vulkan buffer size.");
             var buffer = Interlocked.Exchange(ref spare, null);
             if (buffer != null && buffer.Size != bytes)
             {
-                buffer.Dispose();
+                ReleaseBuffer(buffer);
                 buffer = null;
             }
             buffer ??= new VulkanBuffer(vk, device, physicalDevice, bytes, hostVisible: true, transfer: true);
             try
             {
                 RecordPictureCopy(new(image), (ImageLayout)layout, layer, width, height, buffer);
+                Interlocked.Increment(ref GpuVideoCounters.GpuCopies);
                 var frame = new Picture(this, buffer, width, height);
                 Interlocked.Increment(ref references);
                 return frame;
             }
             catch
             {
-                buffer.Dispose();
+                ReleaseBuffer(buffer);
                 throw;
             }
         }
@@ -156,20 +158,23 @@ public sealed unsafe partial class VulkanVideoCompositor
         }
 
         public override bool TryCopyTo(Span<byte> destination) =>
-            disposed == 0 && Buffer.Bytes[..ByteCount].TryCopyTo(destination);
+            disposed == 0 && GpuVideoCounters.Readback(Buffer.Bytes[..ByteCount].TryCopyTo(destination));
 
         public override void Dispose()
         {
             if (Interlocked.Exchange(ref disposed, 1) != 0 || Interlocked.Decrement(ref root.users) != 0) return;
-            root.half?.Dispose();
-            if (root.Scaled) Owner.ReturnScaled(Buffer);
-            else if (root.Composed)
+            try
             {
-                Interlocked.Exchange(ref Owner.renderSpare, Buffer)?.Dispose();
-                Interlocked.Add(ref Owner.retainedOutputBytes, -ByteCount);
+                root.half?.Dispose();
+                if (root.Scaled) Owner.ReturnScaled(Buffer);
+                else if (root.Composed)
+                {
+                    Interlocked.Add(ref Owner.retainedOutputBytes, -ByteCount);
+                    Owner.ReleaseBuffer(Interlocked.Exchange(ref Owner.renderSpare, Buffer), duringDispose: true);
+                }
+                else Owner.ReleaseBuffer(Interlocked.Exchange(ref Owner.spare, Buffer), duringDispose: true);
             }
-            else Interlocked.Exchange(ref Owner.spare, Buffer)?.Dispose();
-            Owner.ReleaseReference();
+            finally { Owner.ReleaseReference(); }
         }
     }
 
@@ -181,7 +186,7 @@ public sealed unsafe partial class VulkanVideoCompositor
         {
             if (!IsVisible(layers[i], width, height)) continue;
             using var retained = GpuPlaybackDecoderFactory.RetainVulkan(layers[i]);
-            if (retained is not Picture picture || picture.Owner.hlg != hlg || picture.Owner.failed) continue;
+            if (retained is not Picture picture || picture.Owner.hlg != hlg || picture.Owner.Unavailable) continue;
             var outputBytes = mapped ? EnsureBuffer(ref output, destination.Length).Bytes[..destination.Length] : destination;
             try
             {
@@ -191,7 +196,7 @@ public sealed unsafe partial class VulkanVideoCompositor
                 DecoderDeviceName = picture.Owner.DeviceName;
                 return true;
             }
-            catch (Exception error) when (error is Silk.NET.Core.Loader.SymbolLoadingException || GpuVideoCapabilities.Recoverable(error))
+            catch (Exception error) when (OptionalVulkan.Recoverable(error))
             {
                 // Retry on the normal compositor using the completed host mapping.
                 return false;

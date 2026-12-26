@@ -67,18 +67,29 @@ up to 64 kHz. MPEG-TS also accepts AAC-LC at 7350 Hz (ADTS index 12) from a
 registered encoder. Fragmented MP4 passes through the supplied AudioSpecificConfig
 and requires a sample rate that fits its 16-bit field.
 
-Use `Mp4` for the same file format across Windows, Linux and macOS. Supply
-H.264 without B-frames and indexed mono/stereo AAC-LC up to 64 kHz.
-Keep one SPS and PPS for the recording. Repeating them is allowed. A change
-requires a new file and aborts the current recording if submitted to it.
+Both portable MP4 writers require Annex B H.264 without B-frames or data
+partitioning. Each video sample must begin with a start code, optionally
+preceded by zero bytes. Start with an IDR. Supply one SPS and one PPS in the
+decoder configuration, in separate samples or before the first slice in that
+IDR. Configuration-only samples return `false` from `SendVideoAsync` and
+consume no timestamp. Identical sets can repeat with different start-code
+lengths or trailing zero padding.
+Changing either set requires a new recording. Both writers check the forbidden
+bit and minimum size of each SPS, PPS and slice without decoding the bitstream.
+An invalid picture, a parameter change or a cancelled media send discards the
+staging file. `Completion` and later `CloseAsync` calls report that failure.
+
+Use `Mp4` for the same file format across Windows, Linux and macOS. For
+audio supply indexed mono/stereo AAC-LC up to 64 kHz.
 Host applications provide the codec libraries. The muxer streams encoded samples
 to disk and retains per-sample index entries until close. It preserves track
 start offsets with a leading empty edit. The [SDK file player](file-media-player.md)
 reads those offsets but starts its clock at the first video frame. For playback
 there, start with video to avoid skipping audio that precedes the first picture.
 The player's 128 MiB file limit is independent of the recorder's 64-bit offsets.
-Hosts with encoded samples can use `Mp4Recording` as an `IStreamSession` and
-call `CloseAsync` to commit. Disposing it without closing discards the stage.
+Hosts with encoded samples can use either writer as an `IStreamSession` and
+call `CloseAsync` to commit. Disposing `Mp4Recording` without closing discards
+the stage. Disposing `FragmentedMp4Recording` also closes a healthy recording.
 
 `NativeMp4` requests an OS writer explicitly. On Windows use the
 `net10.0-windows` target. On macOS the [AVAssetWriter bridge](macos-mp4.md)
@@ -107,6 +118,13 @@ other layer composition. `Drain` preserves backlog; a subsequent `Stop` override
 pending media. `Stop` does not replace an existing overflow error; overflow
 and transport closure throw instead of silently dropping a recording timeline.
 Dispose only after the sender has stopped consuming the queue.
+
+With standard SDR output, the first packed program frame can allocate a
+copy on the producer thread. After returning that frame, the sender prepares
+spare buffers up to the smallest of 16 frames, the queue capacity and 24 MiB.
+This limits the initial reservation only. A burst can still grow the pool.
+A queue receiving only `VideoGpu` frames skips this reservation. Worker-side
+readback and resizing use separate buffers when needed.
 
 Create one `HlgVideoOutput(width, height, codec, mode)` per HLG destination.
 Use `VideoStreamCodec.Av1` with hkaom or `VideoStreamCodec.HevcAnnexB` with Media Foundation on Windows,

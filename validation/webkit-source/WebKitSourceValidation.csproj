@@ -1,1 +1,14 @@
-<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup><ItemGroup><ProjectReference Include="../../HaishinKit.csharp.csproj" /></ItemGroup></Project>
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../HaishinKit.csharp.csproj" />
+    <Compile Include="../../Mixer/Screens/WebView/WebViewLifetime.cs" Link="WebViewLifetime.cs" />
+    <Compile Include="../visual-sources/WebViewLifetimeCheck.cs" Link="WebViewLifetimeCheck.cs" />
+    <Compile Include="../visual-sources/WebViewNavigationCheck.cs" Link="WebViewNavigationCheck.cs" />
+  </ItemGroup>
+</Project>

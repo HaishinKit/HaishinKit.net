@@ -36,20 +36,27 @@ internal static unsafe partial class WgcInterop
         return new(result);
     }
 
-    internal static bool Supported()
+    internal static bool Supported(bool strict = false)
     {
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 18362)) return false;
         int hr = RoInitialize(1);
-        if (hr < 0 && hr != unchecked((int)0x80010106)) return false; // Caller may already be STA.
+        if (hr < 0 && hr != unchecked((int)0x80010106)) // Caller may already be STA.
+        {
+            if (strict) Check(hr);
+            return false;
+        }
         try
         {
             // Optional WGC discovery must not block camera and microphone enumeration.
-            if (GetFactory("Windows.Graphics.Capture.GraphicsCaptureSession",
-                new("2224A540-5974-49AA-B232-0882536F4CB5"), out var result) < 0) return false;
+            int status = GetFactory("Windows.Graphics.Capture.GraphicsCaptureSession",
+                new("2224A540-5974-49AA-B232-0882536F4CB5"), out var result);
+            if (strict) Check(status);
+            if (status < 0) return false;
             using var factory = new ComObject(result);
             byte supported;
-            return ((delegate* unmanaged[Stdcall]<nint, byte*, int>)Slot(factory.Pointer, 6))
-                (factory.Pointer, &supported) >= 0 && supported != 0;
+            status = ((delegate* unmanaged[Stdcall]<nint, byte*, int>)Slot(factory.Pointer, 6))(factory.Pointer, &supported);
+            if (strict) Check(status);
+            return status >= 0 && supported != 0;
         }
         finally { if (hr >= 0) RoUninitialize(); }
     }

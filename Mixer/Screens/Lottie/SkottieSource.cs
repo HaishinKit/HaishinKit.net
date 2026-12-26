@@ -68,6 +68,7 @@ public sealed class SkottieSource : IScreenRenderer
             if (!(size.Width > 0 && size.Height > 0)) throw new InvalidDataException();
             canvas.Scale(width / size.Width, height / size.Height);
             var bounds = new SKRect(0, 0, size.Width, size.Height);
+            var frames = new BgraFrameCache(width, height, bitmap.RowBytes, ScreenFrame.FromPremultipliedBgra32);
             var clock = Stopwatch.StartNew();
             while (!closed)
             {
@@ -76,15 +77,7 @@ public sealed class SkottieSource : IScreenRenderer
                 animation.SeekFrameTime(TimeSpan.FromTicks(started.Ticks % animation.Duration.Ticks), null);
                 animation.Render(canvas, bounds);
                 canvas.Flush();
-                var pixels = bitmap.Bytes;
-                for (int i = 0; i < pixels.Length; i += 4)
-                {
-                    int a = pixels[i + 3];
-                    if (a is 0 or 255) continue;
-                    for (int c = 0; c < 3; c++)
-                        pixels[i + c] = (byte)Math.Min(255, (pixels[i + c] * 255 + a / 2) / a);
-                }
-                latest = ScreenFrame.FromBgra32(pixels, width, height, bitmap.RowBytes);
+                latest = frames.GetFrame(bitmap.GetPixelSpan());
                 status = "Playing";
                 var wait = TimeSpan.FromMilliseconds(1000d / 30) - (clock.Elapsed - started);
                 if (wait > TimeSpan.Zero) Thread.Sleep(wait);

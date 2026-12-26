@@ -15,34 +15,47 @@ internal sealed class VideoToolboxDecoderFactory(bool requireHardware = false) :
     public bool IsAvailable(VideoStreamCodec codec) => codec == VideoStreamCodec.Av1
         ? VideoToolboxAv1Decoder.IsHardwareSupported : Codecs.Contains(codec) && IsLibraryAvailable();
 
-    internal static bool SupportsAv1()
+    private static bool HasDecoderExports(NativeBridgeProbe bridge) => bridge.HasExports(
+        "hk_vt_decoder_destroy", "hk_vt_decoder_push", "hk_vt_decoder_drain", "hk_vt_decoder_next", "hk_vt_free");
+
+    internal static Exception? ProbeAv1()
     {
-        if (!OperatingSystem.IsMacOS() || !NativeLibrary.TryLoad(Library,
-                typeof(VideoToolboxDecoderFactory).Assembly, null, out var library)) return false;
-        try
+        if (!OperatingSystem.IsMacOS()) return new PlatformNotSupportedException();
+        return NativeBridgeProbe.Inspect<Exception?>(Library, typeof(VideoToolboxDecoderFactory).Assembly, static bridge =>
         {
-            foreach (string symbol in new[] { "hk_vt_decoder_av1_supported", "hk_vt_decoder_create_av1",
-                "hk_vt_decoder_destroy", "hk_vt_decoder_push", "hk_vt_decoder_drain", "hk_vt_decoder_next", "hk_vt_free" })
-                if (!NativeLibrary.TryGetExport(library, symbol, out _)) return false;
-            return Av1SupportedNative() == 1;
-        }
-        finally { NativeLibrary.Free(library); }
+            if (!bridge.IsLoaded) return new DllNotFoundException("AV1 hardware playback requires libhkvt.dylib.");
+            if (!bridge.HasExports("hk_vt_decoder_av1_supported", "hk_vt_decoder_create_av1") || !HasDecoderExports(bridge))
+                return new EntryPointNotFoundException("The VideoToolbox bridge is missing AV1 decoder exports.");
+            return Av1SupportedNative() == 1 ? null : new NotSupportedException("Hardware AV1 decoding is unavailable.");
+        });
     }
 
-    internal static bool IsLibraryAvailable()
-    {
-        if (!OperatingSystem.IsMacOS() || !NativeLibrary.TryLoad(Library,
-                typeof(VideoToolboxDecoderFactory).Assembly, null, out var library)) return false;
-        try { return NativeLibrary.TryGetExport(library, "hk_vt_decoder_create", out _); }
-        finally { NativeLibrary.Free(library); }
-    }
+    internal static bool IsLibraryAvailable() => OperatingSystem.IsMacOS() &&
+        NativeBridgeProbe.Inspect(Library, typeof(VideoToolboxDecoderFactory).Assembly,
+            static bridge => bridge.HasExports("hk_vt_decoder_create") && HasDecoderExports(bridge));
+
+    private static bool HasSurfaceExports(NativeBridgeProbe bridge) =>
+        bridge.HasExports("hk_vt_decoder_next_surface") && AppleVideoFrame.HasPlaybackSupport(bridge);
+
+    internal static bool CanOutputSurfaces() =>
+        NativeBridgeProbe.Inspect(Library, typeof(VideoToolboxDecoderFactory).Assembly, HasSurfaceExports);
+
+    internal static bool IsHardwarePlaybackAvailable(VideoStreamCodec codec, bool surfaces) =>
+        NativeBridgeProbe.Inspect(Library, typeof(VideoToolboxDecoderFactory).Assembly, bridge =>
+        {
+            if (!HasDecoderExports(bridge) || !bridge.HasExports("hk_vt_decoder_create_hardware")) return false;
+            if (surfaces && !HasSurfaceExports(bridge)) return false;
+            // For AVC/HEVC this queries VTIsHardwareDecodeSupported. The session opens on Push.
+            using var probe = new Decoder(codec, null, hardware: true);
+            return true;
+        });
 
     public IVideoDecoder Create(VideoStreamCodec codec, VideoDecoderOutput output) =>
         codec == VideoStreamCodec.Av1 ? new VideoToolboxAv1Decoder(output, requireHardware: true) : new Decoder(codec, output, hardware: requireHardware);
 
     internal static IVideoDecoder CreateAv1(Av1HardwareFormat format, bool hlg,
-        VideoDecoderOutput? output, GpuVideoDecoderOutput? gpuOutput) =>
-        new Decoder(VideoStreamCodec.Av1, output, hlg, format, hardware: true, gpuOutput: gpuOutput);
+        VideoDecoderOutput? output, GpuVideoDecoderOutput? gpuOutput, Action commit) =>
+        new Decoder(VideoStreamCodec.Av1, output, hlg, format, hardware: true, gpuOutput: gpuOutput, commit: commit);
 
     internal static IVideoDecoder CreateHlg(VideoDecoderOutput output, bool hardware = false) =>
         new Decoder(VideoStreamCodec.HevcAnnexB, output, hlg: true, hardware: hardware);
@@ -60,14 +73,18 @@ internal sealed class VideoToolboxDecoderFactory(bool requireHardware = false) :
     }
 
     private sealed unsafe class Decoder(VideoStreamCodec codec, VideoDecoderOutput? output, bool hlg = false,
-        Av1HardwareFormat? av1 = null, bool hardware = false, GpuVideoDecoderOutput? gpuOutput = null) : IVideoDecoder
+        Av1HardwareFormat? av1 = null, bool hardware = false, GpuVideoDecoderOutput? gpuOutput = null,
+        Action? commit = null) : IVideoDecoder
     {
         private DecoderHandle handle = Open(codec, hlg, av1, hardware);
+        private readonly AutomaticVideoDecoder.HostOutput host = new(output);
         private bool drained;
-        private long? previousPts;
+        private DecodedFrameDuration frameDuration;
 
         private static DecoderHandle Open(VideoStreamCodec codec, bool hlg, Av1HardwareFormat? av1, bool hardware)
         {
+            // AV1 opens a session immediately. AVC and HEVC first consume stream headers in Push.
+            if (av1 != null) GpuVideoDevices.Bind();
             var result = new DecoderHandle(av1 != null
                 ? CreateAv1Native(av1.Config, av1.Config.Length, av1.Width, av1.Height, av1.Matrix, hlg ? 1 : 0)
                 : hlg && hardware ? CreateHlgHardwareNative()
@@ -83,6 +100,7 @@ internal sealed class VideoToolboxDecoderFactory(bool requireHardware = false) :
             ObjectDisposedException.ThrowIf(handle.IsClosed, this);
             if (drained) throw new InvalidOperationException("Reset the drained decoder before providing input.");
             if (data.IsEmpty) throw new ArgumentException("Expected one video access unit.", nameof(data));
+            GpuVideoDevices.Bind();
             var current = handle;
             fixed (byte* input = data)
                 Check(PushNative(current, input, data.Length, presentationTime.Ticks, (decodeTime ?? presentationTime).Ticks));
@@ -93,9 +111,9 @@ internal sealed class VideoToolboxDecoderFactory(bool requireHardware = false) :
         {
             ObjectDisposedException.ThrowIf(handle.IsClosed, this);
             if (drained) return;
+            drained = true;
             var current = handle;
             Check(DrainNative(current));
-            drained = true;
             Emit(current);
         }
 
@@ -122,13 +140,17 @@ internal sealed class VideoToolboxDecoderFactory(bool requireHardware = false) :
                     if (width is < 2 or > 8192 || height is < 2 or > 8192 || ((width | height) & 1) != 0 ||
                         pixels == 0 || length != checked(width * height * 3 / (hlg ? 1 : 2)) || duration <= 0)
                         throw new InvalidDataException("Invalid VideoToolbox frame layout.");
-                    data = new ReadOnlySpan<byte>((void*)pixels, length).ToArray();
+                    data = host.Rent(length);
+                    new ReadOnlySpan<byte>((void*)pixels, length).CopyTo(data);
                 }
                 finally { if (pixels != 0) FreeNative(pixels); }
                 if (!hlg) Nv12Color.ToLimitedBt601(data, width, width * height, fullRange != 0, bt709 != 0);
                 var frame = new ScreenFrame(data, width, height);
                 if (hlg) frame = frame with { Format = VideoLayerFormat.P010HlgBt2020 };
-                output!(frame, TimeSpan.FromTicks(pts), FrameDuration(pts, duration));
+                var time = TimeSpan.FromTicks(pts);
+                var period = frameDuration.Next(time, fallbackTicks: duration);
+                commit?.Invoke();
+                host.Deliver(frame, time, period);
             }
         }
 
@@ -140,16 +162,11 @@ internal sealed class VideoToolboxDecoderFactory(bool requireHardware = false) :
             if (result != 1) { Check(result); throw new InvalidDataException("Unexpected VideoToolbox surface result."); }
             using var frame = new AppleVideoFrame(image, width, height,
                 hlg ? VideoLayerFormat.P010HlgBt2020 : VideoLayerFormat.Nv12Bt601);
-            callback(frame, TimeSpan.FromTicks(pts), FrameDuration(pts, duration));
+            var time = TimeSpan.FromTicks(pts);
+            var period = frameDuration.Next(time, fallbackTicks: duration);
+            commit?.Invoke();
+            callback(frame, time, period);
             return 1;
-        }
-
-        private TimeSpan FrameDuration(long pts, long duration)
-        {
-            Int128 elapsed = (Int128)pts - previousPts.GetValueOrDefault(pts);
-            previousPts = pts;
-            if (elapsed > 0 && elapsed <= 2_500_000) duration = (long)elapsed;
-            return TimeSpan.FromTicks(duration);
         }
 
         public void Reset()
@@ -159,7 +176,7 @@ internal sealed class VideoToolboxDecoderFactory(bool requireHardware = false) :
             handle.Dispose();
             handle = replacement;
             drained = false;
-            previousPts = null;
+            frameDuration = default;
         }
 
         public void Dispose() => handle.Dispose();

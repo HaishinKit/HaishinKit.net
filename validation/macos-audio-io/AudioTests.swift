@@ -52,11 +52,31 @@ extension AudioStream {
         let playback = AudioStream(playback: true, disconnect: {})
         var full = [Int16](repeating: 0, count: 9600)
         try require(playback.transfer(&full, frames: 4800) == 1, "Cannot fill output queue")
+        let handle = Unmanaged.passUnretained(playback).toOpaque()
+        let start = DispatchTime.now()
+        try require(writeAudio(handle, &pcm, 960, 100) == -2 && DispatchTime.now() >= start + 0.1,
+                    "A full output queue did not report a write timeout")
+
+        // Release 240 stereo frames at a time. The entire write takes longer than the deadline.
+        DispatchQueue.global().async {
+            for _ in 0..<4 {
+                Thread.sleep(forTimeInterval: 0.2)
+                playback.condition.lock()
+                playback.first = (playback.first + 480) % playback.ring.count
+                playback.count -= 480
+                playback.condition.broadcast()
+                playback.condition.unlock()
+            }
+        }
+        try require(writeAudio(handle, &pcm, 960, 600) == 1 && playback.count == full.count,
+                    "A partial drain did not restart the output deadline")
+        print("PASS blocked output timeout and progress during a long write")
+
         let finished = DispatchSemaphore(value: 0)
         let result = TestResult()
         DispatchQueue.global().async {
             var waiting = [Int16](repeating: 0, count: 1920)
-            result.value = playback.transfer(&waiting, frames: 960)
+            result.value = playback.transfer(&waiting, frames: 960, timeoutMs: 3000)
             finished.signal()
         }
         try require(finished.wait(timeout: .now() + 0.05) == .timedOut, "Full queue did not apply backpressure")

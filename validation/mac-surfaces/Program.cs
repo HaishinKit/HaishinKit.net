@@ -27,11 +27,17 @@ const long step = TimeSpan.TicksPerSecond / 30;
 const VideoLayerFormat sdr = VideoLayerFormat.Nv12Bt601, hdr = VideoLayerFormat.P010HlgBt2020;
 var input = new byte[w*h*3/2];
 new Random(9742).NextBytes(input);
+var beforeTransfer = GpuVideoStatistics.Capture();
+Reject<ArgumentException>(() => AppleVideoFrame.Upload(w, h, sdr, input.AsSpan(1)).Dispose());
+if (GpuVideoStatistics.Capture().FrameUploads != beforeTransfer.FrameUploads)
+    throw new InvalidDataException("Counted a rejected upload.");
 using var source = AppleVideoFrame.Upload(w, h, sdr, input);
 using var retained = source.Retain();
 source.Dispose();
 Reject<ObjectDisposedException>(() => source.Retain());
 if (retained.TryCopyTo(input.AsSpan(1))) throw new InvalidDataException("Short readback succeeded.");
+if (GpuVideoStatistics.Capture().FrameReadbacks != beforeTransfer.FrameReadbacks)
+    throw new InvalidDataException("Counted a rejected readback.");
 using (var port = retained.ExportMachPort())
 {
     var name = (uint)port.DangerousGetHandle();
@@ -41,12 +47,16 @@ using (var port = retained.ExportMachPort())
     port.Dispose();
     Check(imported, input);
 }
+var afterTransfer = GpuVideoStatistics.Capture();
+if (afterTransfer.FrameUploads - beforeTransfer.FrameUploads != 1 ||
+    afterTransfer.FrameReadbacks - beforeTransfer.FrameReadbacks != 1)
+    throw new InvalidDataException("Expected one successful upload and one readback across Mach port transfer.");
 
 using var mixed = AppleVideoFrame.Compose(w, h, [new(retained, -16, 2, 148, h, 223), new(retained, 26, -22, w, 60, 97)]);
 var expected = new byte[input.Length];
 new Nv12Compositor().Compose(w, h, [new(input,w,h,-16,2,148,h,223), new(input,w,h,26,-22,w,60,97)], expected);
 Check(mixed, expected);
-var caps = GpuVideoCapabilities.Probe(w, h);
+var caps = GpuVideoCapabilities.Probe(w, h, out var diagnostics);
 GpuVideoLayer[] scene = [new(retained, -16, 2, 148, h, 223), new(retained, 26, -22, w, 60, 97)];
 if (caps.Storage != VideoSurfaceStorage.IOSurface || caps.MaximumLayers != 128 ||
     !caps.SupportsEncoderRoute(VideoStreamCodec.H264AnnexB) || caps.SupportsEncoderRoute(VideoStreamCodec.Av1) ||
@@ -69,12 +79,26 @@ using (var cpu = new VideoCompositor(VideoCompositorMode.Cpu))
     var mixer = new HaishinKit.Mixer.MediaMixer(w, h, auto);
     var sink = new DirectSink();
     mixer.RegisterOutput(sink);
-    if (mixer.MixGpuVideo(scene, new byte[input.Length], default) != 1 || sink.Count != 1)
+    var beforeMix = GpuVideoStatistics.Capture();
+    if (mixer.MixGpuVideo(scene, new byte[input.Length], default, out var reason) != 1 || reason != null || sink.Count != 1)
         throw new InvalidDataException("Native composition missed output.");
+    var nativeMix = GpuVideoStatistics.Capture();
+    if (nativeMix.MixerComposedFrames - beforeMix.MixerComposedFrames != 1 ||
+        nativeMix.MixerPassthroughFrames != beforeMix.MixerPassthroughFrames ||
+        nativeMix.MixerDirectSubmissions - beforeMix.MixerDirectSubmissions != 1 ||
+        nativeMix.FrameReadbacks != beforeMix.FrameReadbacks ||
+        nativeMix.MixerCompositionFallbacks != beforeMix.MixerCompositionFallbacks)
+        throw new InvalidDataException("Expected one direct Metal submission without fallback or readback.");
     var explicitNv12 = new HaishinKit.Mixer.MediaMixer(w, h, new Nv12Compositor());
     var host = new byte[input.Length];
-    if (explicitNv12.MixGpuVideo(scene, host, default) != 0 || !host.AsSpan().SequenceEqual(expected))
+    if (explicitNv12.MixGpuVideo(scene, host, default, out reason) != 0 ||
+        reason?.Reason != GpuVideoFailure.PackedInputRequired || !host.AsSpan().SequenceEqual(expected))
         throw new InvalidDataException("Native composition bypassed the requested NV12 compositor.");
+    var cpuMix = GpuVideoStatistics.Capture();
+    if (cpuMix.MixerCompositionFallbacks - nativeMix.MixerCompositionFallbacks != 1 ||
+        cpuMix.FrameReadbacks - nativeMix.FrameReadbacks != 1 ||
+        cpuMix.MixerOutputReadbacks != nativeMix.MixerOutputReadbacks)
+        throw new InvalidDataException("Expected one CPU fallback with a shared readback for both placements.");
 }
 Console.WriteLine("PASS: shared capability checks, Metal layer parity, explicit CPU and one native mixer delivery.");
 Check(retained, input);
@@ -85,22 +109,28 @@ Console.WriteLine("PASS: IOSurface Mach port import, geometry and format rejecti
 if (args is ["--legacy-bridge"])
 {
     var masked = scene[0] with { CornerRadius = 8 };
-    if (GpuVideoCapabilities.CanCompose(w, h, [masked]) || GpuVideoCapabilities.CanComposeHlg(w, h, scene))
+    if (diagnostics is not [{ Stage: GpuVideoStage.MaskedComposition, Reason: GpuVideoFailure.LibraryMissing }] ||
+        caps.SupportsMasks || GpuVideoCapabilities.CanCompose(w, h, [masked]) || GpuVideoCapabilities.CanComposeHlg(w, h, scene))
         throw new InvalidDataException("Legacy bridge advertised mask or HLG support.");
     Reject<NotSupportedException>(() => AppleVideoFrame.Compose(w, h, [masked]));
     Console.WriteLine("PASS: legacy bridge accepts rectangular NV12 and rejects extended scenes.");
     return;
 }
+if (diagnostics.Count != 0 || !caps.SupportsMasks) throw new InvalidDataException("Metal mask probe failed.");
 CheckScenes(retained, input);
 if (args is ["--scenes"]) return;
 
 // StreamSession / AssetScreenObject compatibility. Keep a native frame past eviction,
 // then read published host pixels after reset and teardown.
-foreach (var (codec, automatic) in new[] { (VideoStreamCodec.H264AnnexB, false),
-    (VideoStreamCodec.H264AnnexB, true), (VideoStreamCodec.HevcAnnexB, true) })
+foreach (var (codec, selection) in new[] { (VideoStreamCodec.H264AnnexB, "registered"),
+    (VideoStreamCodec.H264AnnexB, "automatic"), (VideoStreamCodec.H264AnnexB, "video-toolbox"),
+    (VideoStreamCodec.HevcAnnexB, "automatic"), (VideoStreamCodec.HevcAnnexB, "video-toolbox") })
 {
-    var registry = new VideoCodecRegistry { SdrMaximumRetainedBytes = GpuPlaybackDecoderFactory.DefaultMaximumRetainedBytes };
-    if (!automatic) registry.Register(new GpuPlaybackDecoderFactory(codec));
+    int budget = GpuPlaybackDecoderFactory.DefaultMaximumRetainedBytes;
+    var registry = selection == "video-toolbox"
+        ? CodecCapabilities.CreateHardwareDecoderRegistry(selection, codec, budget)
+        : new VideoCodecRegistry { SdrMaximumRetainedBytes = budget };
+    if (selection == "registered") registry.Register(new GpuPlaybackDecoderFactory(codec));
     using var encoder = VideoCodec.CreateEncoder(codec, new(w, h, 30, 400000));
     var layers = new List<VideoLayer>();
     using var player = VideoCodec.CreateDecoder(codec, (picture, time, duration) =>
@@ -119,10 +149,33 @@ foreach (var (codec, automatic) in new[] { (VideoStreamCodec.H264AnnexB, false),
     if (layers.Count != 18 || GpuPlaybackDecoderFactory.Retain(layers[0]) != null)
         throw new InvalidDataException("Playback did not bound native retention.");
     using var lastFrame = GpuPlaybackDecoderFactory.Retain(layers[^1]) ?? throw new InvalidDataException();
+    if (codec == VideoStreamCodec.HevcAnnexB) CheckHlgConversion(layers[^1], 0);
     player.Reset();
     player.Dispose();
     Check((AppleVideoFrame)lastFrame, layers[^1].Pixels.ToArray());
-    Console.WriteLine($"PASS: {codec} automatic={automatic} GPU playback, retain, eviction, reset and host access after decoder shutdown.");
+    if (codec == VideoStreamCodec.HevcAnnexB) CheckHlgConversion(layers[0], 1);
+    Console.WriteLine($"PASS: {codec} {selection} GPU playback, retain, eviction, reset and host access after decoder shutdown.");
+
+    void CheckHlgConversion(VideoLayer layer, int expectedUploads)
+    {
+        // Metal can convert the retained NV12 image directly. Eviction leaves one host image to upload.
+        using var output = new HlgVideoOutput(w, h, codec, VideoCompositorMode.Auto, "video-toolbox") { PreferGpuFrames = true };
+        using var queue = new HaishinKit.Mixer.MediaSendQueue(w, h);
+        using var timeout = new CancellationTokenSource();
+        var sink = new DirectSink();
+        var before = GpuVideoStatistics.Capture();
+        // The decoded SDR canvas covers the host layer, even when it needs an upload itself.
+        queue.VideoHlg(default, [new(input, w, h, 0, 0, w, h), layer]);
+        queue.Drain();
+        queue.SendHlg(sink, new TaskCompletionSource().Task, new(48000, 2), timeout, TimeSpan.FromSeconds(5), _ => { }, output);
+        var after = GpuVideoStatistics.Capture();
+        if (sink.Count != 1 || sink.LastFormat != hdr || output.LastGpuCompositionDiagnostic != null ||
+            queue.LastGpuReadbackDiagnostic != null)
+            throw new InvalidDataException($"Expected a single native P010 submission during {selection} SDR to HLG conversion.");
+        if (after.PlaybackReuploads - before.PlaybackReuploads != expectedUploads ||
+            after.FrameUploads - before.FrameUploads != expectedUploads || after.FrameReadbacks != before.FrameReadbacks)
+            throw new InvalidDataException($"Expected {expectedUploads} uploads and no readback during {selection} SDR to HLG conversion.");
+    }
 }
 
 foreach (var (codec, hlg) in new[] { (VideoStreamCodec.H264AnnexB, false), (VideoStreamCodec.HevcAnnexB, false), (VideoStreamCodec.HevcAnnexB, true) })
@@ -212,7 +265,9 @@ static void CheckScenes(AppleVideoFrame frame, byte[] nv12)
     var expected = new byte[nv12.Length];
     using var mixer = new VideoCompositor();
     foreach (VideoLayer[] layers in new VideoLayer[][] {
-        [full with { CornerRadius = 11.75 }], [full with { Alpha = alpha }], [full, fill] })
+        [full with { CornerRadius = 11.75 }], [full with { Alpha = alpha }],
+        [full with { Alpha = alpha }, full with { Opacity = 96 }],
+        [full with { Opacity = 177 }], [full, fill] })
     {
         new Nv12Compositor().Compose(w, h, layers, expected);
         var gpu = layers.Select(layer => new GpuVideoLayer(frame, layer)).ToArray();
@@ -238,7 +293,7 @@ static void CheckScenes(AppleVideoFrame frame, byte[] nv12)
     VideoLayer[][] cases = [
         [overlay], [baseLayer, overlay], [full], [full, baseLayer],
         [baseLayer, fill with { Format = VideoLayerFormat.Nv12Bt709 }],
-        [baseLayer, fill with { Format = VideoLayerFormat.Nv12SrgbBt601 }, overlay]
+        [baseLayer, full with { Alpha = alpha }, fill with { Format = VideoLayerFormat.Nv12SrgbBt601 }, overlay]
     ];
     foreach (var layers in cases)
     {
@@ -262,10 +317,13 @@ static void CheckScenes(AppleVideoFrame frame, byte[] nv12)
     using var queue = new HaishinKit.Mixer.MediaSendQueue(w, h);
     using var timeout = new CancellationTokenSource();
     var sink = new DirectSink { Expected = actual };
-    queue.VideoHlg(default, cases[^1]);
+    // The opaque P010 canvas hides the extra SDR image. The masked SDR canvas above it does not.
+    var before = GpuVideoStatistics.Capture();
+    queue.VideoHlg(default, [full, .. cases[^1]]);
     queue.Drain();
     queue.SendHlg(sink, new TaskCompletionSource().Task, new(48000, 2), timeout, TimeSpan.FromSeconds(5), _ => { }, output);
-    if (sink.Count != 1) throw new InvalidDataException("Missing direct HLG queue delivery.");
+    if (sink.Count != 1 || GpuVideoStatistics.Capture().FrameUploads - before.FrameUploads != cases[^1].Length)
+        throw new InvalidDataException("Expected one direct HLG delivery with only visible host layers uploaded.");
     Console.WriteLine($"PASS: exact Metal NV12 masks and aspect fill, {index} Metal HLG scenes → Main10, max P010 error {maxDiff}.");
 }
 
@@ -372,10 +430,12 @@ static void CheckWindow(int width, int height, int fps, int count, int? bytes = 
 sealed class DirectSink : HaishinKit.Mixer.IFormattedMediaMixerOutput, IGpuVideoOutput
 {
     public int Count;
+    public VideoLayerFormat LastFormat;
     public byte[]? Expected;
     public GpuVideoSubmission SubmitGpuVideo(TimeSpan time, GpuVideoFrame frame)
     {
         if (frame is not AppleVideoFrame) throw new InvalidDataException();
+        LastFormat = frame.Format;
         if (Expected != null)
         {
             var actual = new byte[Expected.Length];

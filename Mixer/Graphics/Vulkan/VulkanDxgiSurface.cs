@@ -22,19 +22,11 @@ internal sealed unsafe class VulkanDxgiSurface : IDisposable
         this.width = width;
         this.height = height;
         shared = dxgi.CreateSharedTexture((width + 3) / 4, height * 3 / 2);
-        try
-        {
-            CreateImage();
-            Import();
-        }
-        catch
-        {
-            Dispose();
-            throw;
-        }
     }
 
-    private void CreateImage()
+    public bool Matches(int width, int height) => this.width == width && this.height == height;
+
+    public void Initialize()
     {
         var external = new ExternalMemoryImageCreateInfo
         {
@@ -49,7 +41,9 @@ internal sealed unsafe class VulkanDxgiSurface : IDisposable
             Tiling = ImageTiling.Optimal, Usage = ImageUsageFlags.TransferDstBit,
             SharingMode = SharingMode.Exclusive, InitialLayout = ImageLayout.Undefined
         };
-        VulkanVideoCompositor.Check(vk.CreateImage(device, in create, null, out image), "create shared packed NV12 image");
+        VulkanVideoCompositor.Check(vk.CreateImage(device, in create, null, out Image created), "create shared packed NV12 image");
+        image = created;
+        Import();
     }
 
     private void Import()
@@ -77,7 +71,8 @@ internal sealed unsafe class VulkanDxgiSurface : IDisposable
             SType = StructureType.MemoryAllocateInfo, PNext = &import,
             AllocationSize = required.Size, MemoryTypeIndex = (uint)BitOperations.TrailingZeroCount(memoryTypes)
         };
-        VulkanVideoCompositor.Check(vk.AllocateMemory(device, in allocate, null, out memory), "import DXGI NV12 memory");
+        VulkanVideoCompositor.Check(vk.AllocateMemory(device, in allocate, null, out DeviceMemory imported), "import DXGI NV12 memory");
+        memory = imported;
         VulkanVideoCompositor.Check(vk.BindImageMemory(device, image, memory, 0), "bind shared packed NV12 image");
     }
 
@@ -132,12 +127,27 @@ internal sealed unsafe class VulkanDxgiSurface : IDisposable
 
     public DxgiNv12Frame UnpackForEncoder(DxgiVideoDevice dxgi) => dxgi.UnpackForEncoder(shared, width, height);
 
+    public void ReleaseSharedHandles() => shared.Dispose();
+
     public void Dispose()
     {
-        if (image.Handle != 0)
-            vk.DestroyImage(device, image, null);
-        if (memory.Handle != 0)
-            vk.FreeMemory(device, memory, null);
-        shared.Dispose();
+        var ownedImage = image;
+        var ownedMemory = memory;
+        image = default;
+        memory = default;
+        try
+        {
+            if (ownedImage.Handle != 0)
+                vk.DestroyImage(device, ownedImage, null);
+        }
+        finally
+        {
+            try
+            {
+                if (ownedMemory.Handle != 0)
+                    vk.FreeMemory(device, ownedMemory, null);
+            }
+            finally { ReleaseSharedHandles(); }
+        }
     }
 }

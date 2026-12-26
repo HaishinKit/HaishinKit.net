@@ -7,7 +7,7 @@ using System.Runtime.InteropServices;
 namespace HaishinKit.Codecs.Linux;
 
 // Optional libavcodec VA-API bridge for HEVC, AV1 and H.264 controls absent from hkvideo_hw.
-internal sealed unsafe class VaapiVideoEncoder : IVideoEncoder, IBufferedVideoEncoder, IGpuVideoEncoder, IBufferedGpuVideoEncoder
+internal sealed unsafe class VaapiVideoEncoder : INativeHardwareEncoder, IBufferedVideoEncoder, IGpuVideoEncoder, IBufferedGpuVideoEncoder
 {
     private readonly VideoStreamCodec codec;
     private readonly bool hlg;
@@ -25,7 +25,7 @@ internal sealed unsafe class VaapiVideoEncoder : IVideoEncoder, IBufferedVideoEn
         handle = Open(codec, settings, hlg);
     }
 
-    internal static IVideoEncoder CreateHlg(VideoStreamCodec codec, VideoEncoderSettings settings) =>
+    internal static INativeHardwareEncoder CreateHlg(VideoStreamCodec codec, VideoEncoderSettings settings) =>
         new VaapiVideoEncoder(codec, settings, hlg: true);
 
     internal static bool IsAvailable(VideoStreamCodec codec, VideoEncoderSettings settings)
@@ -130,10 +130,10 @@ internal sealed unsafe class VaapiVideoEncoder : IVideoEncoder, IBufferedVideoEn
         }
     }
 
-    private void Check()
+    public void Check(bool allowDrained = false)
     {
         ObjectDisposedException.ThrowIf(handle.IsClosed, this);
-        if (drained) throw new InvalidOperationException("The VA-API encoder has been drained.");
+        if (drained && !allowDrained) throw new InvalidOperationException("The VA-API encoder has been drained.");
     }
 
     public byte[]? ReadSequenceHeader() { Check(); return null; } // In-band Annex B parameters or AV1 sequence header OBU.
@@ -259,7 +259,7 @@ internal sealed unsafe class VaapiVideoEncoder : IVideoEncoder, IBufferedVideoEn
 
     public IReadOnlyList<EncodedSample> Drain()
     {
-        ObjectDisposedException.ThrowIf(handle.IsClosed, this);
+        Check(allowDrained: true);
         if (drained) return [];
         drained = true;
         return Flush();

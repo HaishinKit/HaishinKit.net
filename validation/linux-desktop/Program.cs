@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using HaishinKit.Mixer.Video;
@@ -7,12 +8,19 @@ using HaishinKit.Mixer.Screens;
 if (args is ["--frames"])
 {
     CheckFrames();
+    await X11WindowValidation.RunAsync();
     return;
 }
 
 if (args is ["--portal-stub"] or ["--legacy-stub"])
 {
     await PortalValidation.Run(args[0] == "--legacy-stub");
+    return;
+}
+
+if (args is ["--picker-stub", var path])
+{
+    await PortalValidation.CheckPickerAsync(path);
     return;
 }
 
@@ -84,32 +92,26 @@ Expect<NotSupportedException>(() => Read("portal:multiple"));
 
 CheckFrames();
 
-// Simulate a short burst followed by no new PipeWire buffers.
-var delivered = new List<ScreenFrame>();
-var type = typeof(DesktopCapture).GetNestedType("FramePacer", BindingFlags.NonPublic)!;
-var pacer = Activator.CreateInstance(type, 30, (Action<ScreenFrame>)delivered.Add)!;
-var tick = type.GetMethod("Tick")!.CreateDelegate<Action<ScreenFrame?, long>>(pacer);
-var first = new ScreenFrame(new byte[6], 2, 2);
-var last = new ScreenFrame(new byte[6], 2, 2);
-long hz = System.Diagnostics.Stopwatch.Frequency;
-tick(first, 0);
-tick(new ScreenFrame(new byte[6], 2, 2), hz / 100);
-tick(last, hz / 60);
-if (delivered.Count != 1) throw new Exception("Capture exceeded the rate limit.");
-tick(null, hz / 20);
-tick(null, hz);
-if (delivered.Count != 2 || !ReferenceEquals(delivered[1], last))
-    throw new Exception("Lost or duplicated the final screen update.");
-
 Console.WriteLine("Desktop session enumeration, cancellation and synthetic BGRx conversion passed.");
+
+static object CreateConverter((int Width, int Height)? target) =>
+    typeof(DesktopCapture).GetNestedType("FrameConverter", BindingFlags.NonPublic)!.GetConstructors().Single().Invoke([target]);
+
+static (Action<nint, int, int, int> Update, Action<long> Tick) Paced((int Width, int Height)? target, Action<ScreenFrame> receive)
+{
+    var converter = CreateConverter(target);
+    var type = typeof(DesktopCapture).GetNestedType("FramePacer", BindingFlags.NonPublic)!;
+    var pacer = Activator.CreateInstance(type, 30, receive, converter)!;
+    return (converter.GetType().GetMethod("Update")!.CreateDelegate<Action<nint, int, int, int>>(converter),
+        type.GetMethod("Tick")!.CreateDelegate<Action<long>>(pacer));
+}
 
 static void CheckFrames()
 {
     static Func<nint, int, int, int, ScreenFrame> Converter((int Width, int Height)? target)
     {
-        var type = typeof(DesktopCapture).GetNestedType("FrameConverter", BindingFlags.NonPublic)!;
-        var converter = type.GetConstructors().Single().Invoke([target]);
-        return type.GetMethod("ConvertFrame")!.CreateDelegate<Func<nint, int, int, int, ScreenFrame>>(converter);
+        var converter = CreateConverter(target);
+        return converter.GetType().GetMethod("ConvertFrame")!.CreateDelegate<Func<nint, int, int, int, ScreenFrame>>(converter);
     }
 
     // The cropped edges and row padding must never enter the image.
@@ -145,9 +147,64 @@ static void CheckFrames()
         var small = Converter((2, 2))(address, 4, 4, 32);
         if (!small.Pixels.Span.SequenceEqual(new byte[] { 70, 70, 70, 70, 128, 128 }))
             throw new InvalidOperationException("Expected bilinear downscaling before NV12 conversion.");
+        CheckPacing(address, source);
     }
     finally { pin.Free(); }
     Console.WriteLine("PASS: source size, padded BGRx, scaling, resize, black borders and owned NV12.");
+    CheckAllocations();
+
+    static void CheckPacing(nint address, byte[] source)
+    {
+        var delivered = new List<ScreenFrame>();
+        var (update, tick) = Paced(null, delivered.Add);
+        long period = Stopwatch.Frequency / 30;
+        Array.Clear(source);
+        update(address, 2, 2, 32);
+        tick(0);
+
+        // Shrink, then rotate and change color without changing the byte count.
+        update(address, 8, 8, 32);
+        tick(1);
+        update(address, 5, 3, 32);
+        tick(2);
+        for (int i = 2; i < source.Length; i += 4) source[i] = 255;
+        update(address, 3, 5, 32);
+        tick(3);
+        Array.Clear(source); // The native buffer expires before the next poll.
+        tick(period - 1);
+        if (delivered.Count != 1) throw new Exception("Capture exceeded the rate limit.");
+        tick(period);
+        tick(2 * period);
+        if (delivered.Count != 2 || delivered[1] is not { Width: 2, Height: 4 } ||
+            !delivered[1].Pixels.Span.SequenceEqual(new byte[] { 82, 82, 82, 82, 82, 82, 82, 82, 90, 240, 90, 240 }))
+            throw new Exception("Lost, corrupted or duplicated the final screen update.");
+
+        // An empty poll must not delay the next update or reclaim the first delivery.
+        Array.Fill(source, (byte)255);
+        update(address, 2, 2, 32);
+        tick(2 * period);
+        if (delivered.Count != 3 || delivered[0].Pixels.Span.Overlaps(delivered[2].Pixels.Span) ||
+            !delivered[0].Pixels.Span.SequenceEqual(new byte[] { 16, 16, 16, 16, 128, 128 }) ||
+            !delivered[2].Pixels.Span.SequenceEqual(new byte[] { 235, 235, 235, 235, 128, 128 }))
+            throw new Exception("Expected independently owned frames after resize.");
+
+        delivered.Clear();
+        (update, tick) = Paced((8, 8), delivered.Add);
+        Array.Clear(source);
+        for (int i = 2; i < source.Length; i += 4) source[i] = 255;
+        update(address, 8, 8, 32);
+        tick(0);
+        update(address, 5, 3, 32);
+        tick(1);
+        update(address, 3, 5, 32);
+        tick(period);
+        CheckFit(delivered[0], 0, 0);
+        CheckFit(delivered[1], 2, 0);
+
+        Expect<ArgumentException>(() => update(address, 1, 2, 32));
+        Expect<ArgumentException>(() => update(address, 2, 2, 7));
+        Expect<OverflowException>(() => update(address, 2, 2, int.MaxValue));
+    }
 
     static void CheckFit(ScreenFrame frame, int left, int top)
     {
@@ -165,6 +222,33 @@ static void CheckFrames()
                     throw new InvalidOperationException($"Unexpected color or padding at {x},{y}.");
             }
     }
+}
+
+static void CheckAllocations()
+{
+    const int width = 640, height = 360, stride = width * 4 + 16, bytes = width * height * 3 / 2;
+    int frames = 0;
+    var (update, tick) = Paced(null, _ => frames++);
+    var pin = GCHandle.Alloc(new byte[stride * height], GCHandleType.Pinned);
+    try
+    {
+        var address = pin.AddrOfPinnedObject();
+        update(address, width, height, stride);
+        tick(0);
+        frames = 0;
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 1; i <= 60; ++i)
+        {
+            update(address, width, height, stride);
+            tick(i * Stopwatch.Frequency / 60);
+        }
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        // Allow one owned NV12 array per delivery plus small runtime overhead.
+        if (frames != 30 || allocated > 30L * (bytes + 4096))
+            throw new Exception($"Expected 30 owned frames for 60 inputs, got {frames} frames and {allocated} bytes.");
+        Console.WriteLine($"PASS {width}x{height} desktop 60 inputs, 30 deliveries, {allocated} managed bytes.");
+    }
+    finally { pin.Free(); }
 }
 
 static void Expect<T>(Action action) where T : Exception

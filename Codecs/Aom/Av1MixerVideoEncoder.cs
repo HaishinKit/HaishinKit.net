@@ -11,6 +11,7 @@ internal sealed unsafe class Av1MixerVideoEncoder : IVideoEncoder, IBufferedVide
     private readonly EncoderHandle encoder;
     private readonly int frameBytes;
     private readonly bool hlg;
+    private bool drained;
 
     public Av1MixerVideoEncoder(int width, int height, int frameRate, int bitrate, uint? keyframeInterval, bool hlg = false)
     {
@@ -50,6 +51,12 @@ internal sealed unsafe class Av1MixerVideoEncoder : IVideoEncoder, IBufferedVide
         }
     }
 
+    private void EnsureActive()
+    {
+        ObjectDisposedException.ThrowIf(encoder.IsClosed, this);
+        if (drained) throw new InvalidOperationException("The AV1 encoder has been drained.");
+    }
+
     /// <summary>Encodes one frame. Timestamp and duration are in 100 ns ticks.</summary>
     public IReadOnlyList<EncodedSample> Encode(ReadOnlySpan<byte> frame, long timestamp, long duration)
     {
@@ -60,6 +67,7 @@ internal sealed unsafe class Av1MixerVideoEncoder : IVideoEncoder, IBufferedVide
 
     public void EncodeInto(ReadOnlySpan<byte> frame, long timestamp, long duration, ref EncodedPacketWriter writer)
     {
+        EnsureActive();
         if (frame.Length != frameBytes)
             throw new ArgumentException(hlg ? "Expected a packed P010 frame." : "Expected a packed NV12 frame.", nameof(frame));
         ArgumentOutOfRangeException.ThrowIfNegative(timestamp);
@@ -85,13 +93,23 @@ internal sealed unsafe class Av1MixerVideoEncoder : IVideoEncoder, IBufferedVide
     public int TargetBitrate { get; private set; }
 
     // RTMP derives the configuration from the first keyframe emitted by libaom.
-    public byte[]? ReadSequenceHeader() => null;
+    public byte[]? ReadSequenceHeader()
+    {
+        ObjectDisposedException.ThrowIf(encoder.IsClosed, this);
+        return null;
+    }
 
     // The realtime libaom configuration disables lookahead.
-    public IReadOnlyList<EncodedSample> Drain() => [];
+    public IReadOnlyList<EncodedSample> Drain()
+    {
+        ObjectDisposedException.ThrowIf(encoder.IsClosed, this);
+        drained = true;
+        return [];
+    }
 
     public int SetTargetBitrate(int bitrate)
     {
+        EnsureActive();
         int kilobits = bitrate / 1000;
         if (kilobits < 1)
             throw new NotSupportedException("The native AV1 encoder requires at least 1 kbps.");
@@ -110,6 +128,7 @@ internal sealed unsafe class Av1MixerVideoEncoder : IVideoEncoder, IBufferedVide
 
     public void RequestKeyFrame()
     {
+        EnsureActive();
         try { hk_aom_encoder_request_keyframe(encoder); }
         catch (EntryPointNotFoundException exception)
         {

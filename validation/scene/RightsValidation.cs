@@ -114,6 +114,7 @@ internal static class RightsValidation
 
         Reject(() => SceneFile.Capture(root, new Dictionary<string, byte[]> { ["clock.png"] = [0] }), "resource byte conflict");
         Reject(() => SceneFile.Capture(root, new Dictionary<string, byte[]> { ["Clock.png"] = png }), "equivalent resource collision");
+        CheckResourceCollection(root.Snapshot);
         Reject(() => SceneFile.Capture(root, baseRights: new SceneRights([clock with { Creators = ["e\u0301"] }])), "asset declaration conflict");
         var cyclic = new LiveNode(Snapshot("container", "cycle"));
         cyclic.LiveChildren.Add(cyclic);
@@ -166,7 +167,53 @@ internal static class RightsValidation
         Console.WriteLine("0.2.0 retention, strict rights, credits, provider capture, layout, conflicts and size checks passed.");
     }
 
-    private static TimerNode Timer(string id, string mode, SceneAssetRights asset, byte[] png) =>
+    private static void CheckResourceCollection(ScreenObjectSnapshot snapshot)
+    {
+        const string name = "é.png";
+        const string alias = "e\u0301.png";
+        var image = Snapshot("image", "picture", new() { ["source"] = "media/" + alias });
+        var node = new ProviderNode(image, new(new Dictionary<string, byte[]> { [name] = [1] }, [new("picture", "media/" + name)]));
+        var resources = new Dictionary<string, byte[]> { ["z.png"] = [2], ["A.png"] = [3] };
+        var captured = SceneFile.Capture(node, resources);
+        resources.Clear();
+        Check(captured.Resources.Keys.SequenceEqual(["A.png", "z.png", name]) &&
+            captured.Snapshot.Elements["source"] == "media/" + alias &&
+            captured.Rights.Assets.Single().MediaPath == "media/" + name,
+            "capture owns the sorted map and preserves source and rights spelling");
+        Reject(() => SceneFile.Capture(node, new Dictionary<string, byte[]> { [alias] = [1] }),
+            "equivalent provider and base names with matching bytes");
+        Reject(() => SceneFile.Capture(node, baseRights: new SceneRights([new("other", "media/" + alias)])),
+            "rights must use the exact resource spelling");
+        var legacy = AsLegacyParts(captured.Write());
+        legacy["media/" + alias] = [1];
+        Reject(() => SceneFile.Read(Repackage(legacy, """{"assets":[]}""")), "equivalent legacy resource names");
+
+        // Two distinct string objects can compare equal under the scene's ordinal rules.
+        var repeated = new Dictionary<string, byte[]>(ReferenceEqualityComparer.Instance)
+        {
+            [name] = [1], [new string(name.AsSpan())] = [1]
+        };
+        Reject(() => new SceneFile(snapshot, repeated), "identical ordinal keys outside capture");
+
+        // Share one buffer across logical names to exercise the byte limit without allocating 128 MiB.
+        var chunk = new byte[SceneFile.MaximumResourceBytes / SceneFile.MaximumResourceCount];
+        var full = Enumerable.Range(0, SceneFile.MaximumResourceCount).ToDictionary(n => $"{n}.bin", _ => chunk);
+        var extra = new Dictionary<string, byte[]> { ["0.bin"] = (byte[])chunk.Clone() };
+        var provider = new ProviderNode(snapshot, new(extra, []));
+        var atLimit = SceneFile.Capture(provider, full);
+        Check(atLimit.Resources.Count == SceneFile.MaximumResourceCount && ReferenceEquals(atLimit.Resources["0.bin"], chunk),
+            "identical capture bytes at both limits retain the first buffer");
+        extra["extra.bin"] = [];
+        Reject(() => SceneFile.Capture(provider, full), "one provider name over the count limit");
+        full.Remove("0.bin");
+        extra.Clear();
+        extra["extra.bin"] = new byte[chunk.Length + 1];
+        Reject(() => SceneFile.Capture(provider, full), "one provider byte over the size limit");
+        full["extra.bin"] = extra["extra.bin"];
+        Reject(() => new SceneFile(snapshot, full), "one constructor byte over the size limit");
+    }
+
+    private static ProviderNode Timer(string id, string mode, SceneAssetRights asset, byte[] png) =>
         new(Snapshot("example.timer", id, new Dictionary<string, string>
         {
             ["mode"] = mode, ["durationMilliseconds"] = "300000", ["elapsedMilliseconds"] = "12000",
@@ -185,7 +232,7 @@ internal static class RightsValidation
         public (int X, int Y) FrameOrigin => Origin;
     }
 
-    private sealed class TimerNode(ScreenObjectSnapshot snapshot, SceneResources resources) : LiveNode(snapshot), ISceneResourceProvider
+    private sealed class ProviderNode(ScreenObjectSnapshot snapshot, SceneResources resources) : LiveNode(snapshot), ISceneResourceProvider
     {
         public SceneResources GetSceneResources() => resources;
     }

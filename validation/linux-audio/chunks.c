@@ -23,4 +23,19 @@ int main(void)
     d.maxsize = 0;
     capture_pcm(&a, &d);
     assert(!a.count);
+
+    // No server or output device consumes this ring. One stereo frame cannot fit.
+    init();
+    struct audio *output = calloc(1, sizeof(*output));
+    assert(output);
+    output->playback = true;
+    output->loop = pw_thread_loop_new("hk-write-test", NULL);
+    if (!output->loop || pw_thread_loop_start(output->loop) < 0) return 1;
+    uint8_t block[(CAPACITY + 1) * FRAME_BYTES] = {0};
+    int result = hk_audio_write(output, block, CAPACITY + 1, 100);
+    assert(result == -2 && output->count == CAPACITY);
+    hk_audio_stop(output);
+    result = hk_audio_write(output, block, 1, 100);
+    assert(result == 0);
+    hk_audio_close(output);
 }

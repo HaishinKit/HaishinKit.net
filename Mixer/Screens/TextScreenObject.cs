@@ -5,7 +5,7 @@ public readonly record struct ScreenText(string Value, double FontSize = 32, uin
 
 /// <summary>Text rasterized once on the caller's thread, then sampled like a still image.</summary>
 /// <remarks>Create a new object when the text or layout changes. The renderer is never retained
-/// or invoked on the mixer's thread. The VisualSources extension provides a default renderer.</remarks>
+/// or invoked on the mixer's thread. HaishinKit.ScreenObjects.All provides a default renderer.</remarks>
 public sealed class TextScreenObject : ImageScreenObject
 {
     public new const string TypeIdentifier = "text";

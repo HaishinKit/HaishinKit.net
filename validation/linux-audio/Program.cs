@@ -1,6 +1,11 @@
 using System.Diagnostics;
 using HaishinKit.Mixer.Devices;
 
+if (args is ["--pulse-stub", var library])
+{
+    PulsePlaybackChecks.Run(library);
+    return;
+}
 if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
 if (args.Length == 0)
 {
@@ -15,13 +20,23 @@ if (args.Length == 0)
     })
     {
         int calls = 0;
-        var selected = LinuxAudioDevices.Select(sources, () => { calls++; return [mic, speaker]; }).ToArray();
+        var selected = LinuxAudioDevices.Select(sources, missing =>
+        {
+            calls++;
+            Check(missing.SequenceEqual(new[] { mic.Kind, speaker.Kind }.Except(sources.Select(d => d.Kind))),
+                "PulseAudio queried for a direction supplied by PipeWire");
+            return [mic, speaker];
+        }).ToArray();
         Check(calls == (sources.Length == 2 ? 0 : 1), "Unexpected PulseAudio probe");
         Check(selected.Single(d => d.Kind == MediaDeviceKind.Microphone).Id == inputId &&
               selected.Single(d => d.Kind == MediaDeviceKind.Speaker).Id == outputId, "Audio direction fallback");
-        Check(MediaDevices.GetDefaultSpeaker(selected)?.Kind == MediaDeviceKind.Speaker, "Missing system output");
+        var system = MediaDevices.GetDefaultSpeaker(selected);
+        Check(system?.Kind == MediaDeviceKind.Speaker && system.Id == (sources.Contains(speaker) ? "default:pw" : "default:pulse"),
+            "Wrong system output backend");
     }
     Check(MediaDevices.GetDefaultSpeaker([mic with { Id = "pw:input" }]) == null, "Unexpected system output");
+    Check(MediaDevices.GetDefaultSpeaker([speaker with { Id = "pulse:out" }, speaker with { Id = "pw:out" }])?.Id == "default:pw",
+        "PipeWire must take precedence regardless of device order");
     Console.WriteLine("PipeWire and PulseAudio direction selection passed.");
 
     // Launch with a private empty runtime before libpipewire reads its environment.
@@ -99,21 +114,63 @@ using (var cancel = CancellationTokenSource.CreateLinkedTokenSource(timeout.Toke
         "Independent 20 ms PCM blocks");
 }
 
-var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-short[] WaitForCancellation(CancellationToken token)
+using (var cancel = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token))
 {
-    waiting.SetResult();
-    token.WaitHandle.WaitOne();
-    token.ThrowIfCancellationRequested();
-    return [];
+    var failure = new IOException("Receiver cleanup failed");
+    try
+    {
+        PipeWireAudio.Read("TestSource", _ =>
+        {
+            cancel.Cancel();
+            throw failure;
+        }, cancel.Token);
+        throw new InvalidOperationException("Lost the receiver's cleanup failure");
+    }
+    catch (IOException error) when (ReferenceEquals(error, failure)) { }
 }
-await using (var idle = MediaDeviceSession.Speaker(WaitForCancellation))
+
+foreach (var cleanup in new IOException?[] { null, new IOException("Receiver cleanup failed") })
 {
+    var receiving = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    using var release = new ManualResetEventSlim();
+    await using var microphone = MediaDeviceSession.Microphone(_ =>
+    {
+        receiving.SetResult();
+        if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+        if (cleanup != null) throw cleanup;
+    });
+    await microphone.SwitchAsync(source);
+    await receiving.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Task capture = microphone.Completion;
+    // Request cancellation while the receiver is still on the capture worker.
+    Task stopping = microphone.SwitchAsync(null);
+    release.Set();
+    await stopping.WaitAsync(TimeSpan.FromSeconds(2));
+    Check(cleanup == null ? capture.IsCompletedSuccessfully : ReferenceEquals(capture.Exception?.InnerException, cleanup),
+        "Unexpected microphone completion during stop");
+}
+
+foreach (var cleanup in new IOException?[] { null, new IOException("PCM cleanup failed") })
+{
+    var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    await using var idle = MediaDeviceSession.Speaker(token =>
+    {
+        waiting.SetResult();
+        token.WaitHandle.WaitOne();
+        if (cleanup != null) throw cleanup;
+        token.ThrowIfCancellationRequested();
+        return [];
+    });
     await idle.SwitchAsync(sink);
     await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
     Task playing = idle.Completion;
     await idle.SwitchAsync(null).WaitAsync(TimeSpan.FromSeconds(2));
-    await playing;
+    try
+    {
+        await playing;
+        Check(cleanup == null, "Lost the provider's cleanup failure");
+    }
+    catch (IOException error) when (ReferenceEquals(error, cleanup)) { }
 }
 
 // Deliberately use 1024 frames on playback and 960 on capture.

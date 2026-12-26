@@ -8,7 +8,7 @@
 A C# SDK for capturing, mixing, recording and streaming live audio and video
 on **Windows, Linux and macOS**.
 
-[Sample app](exsample/README.md) · [SDK guide](docs/sdk-guide.md) · [Releases](https://github.com/HaishinKit/HaishinKit.net/releases)
+[Sample app](exsample/README.md) · [SDK guide](docs/sdk-guide.md) · [API reference](https://docs.haishinkit.com/net/latest/) · [Releases](https://github.com/HaishinKit/HaishinKit.net/releases)
 
 ## 🎨 Features
 
@@ -25,7 +25,7 @@ For RTMP and RTMPS, install the following package in your project. NuGet
 also installs the base `HaishinKit` SDK.
 
 ```sh
-dotnet add package HaishinKit.Streaming.Rtmp --version 0.1.0-preview.2
+dotnet add package HaishinKit.Streaming.Rtmp --version 0.1.0
 ```
 
 Register the transport once at startup, before creating sessions.
@@ -47,7 +47,13 @@ Keep all HaishinKit packages on the same version.
 | WebRTC, WHIP and WHEP | [HaishinKit.Streaming.WebRtc](docs/packages/HaishinKit.Streaming.WebRtc.md) |
 | All streaming protocols | [HaishinKit.Streaming](docs/streaming-packages.md) |
 | Software codecs | [HaishinKit.Codecs or individual codecs](docs/codec-packages.md) |
-| Text, images, Lottie and browser capture | [HaishinKit.VisualSources](Mixer/Screens/VisualSources/PACKAGE.md) |
+| PAG animations | [HaishinKit.ScreenObjects.Pag](docs/packages/HaishinKit.ScreenObjects.Pag.md) |
+| Lottie animations | [HaishinKit.ScreenObjects.Lottie](docs/packages/HaishinKit.ScreenObjects.Lottie.md) |
+| Both animations, text, images and browser capture | [HaishinKit.ScreenObjects.All](Mixer/Screens/All/PACKAGE.md) |
+
+**Upgrading from preview.2** — Replace `HaishinKit.VisualSources` with
+`HaishinKit.ScreenObjects.All`. If you used PAG or Lottie from the base SDK,
+add the corresponding package and rebuild. Type names and namespaces are unchanged.
 
 SRT, WebRTC and software codecs require [native libraries](docs/nuget-native.md)
 for your platform.

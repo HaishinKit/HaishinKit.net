@@ -20,7 +20,15 @@ public interface IStreamPlaybackOutput
     void OnAudio(long firstSample, ScreenAudioFrame frame);
 }
 
+// Repeated notifications with the same frame object describe one decoded picture.
+// Input storage remains borrowed for the duration of the callback.
+internal interface IBufferedVideoOutput : IStreamPlaybackOutput
+{
+    void OnBufferedVideo(ScreenFrame frame);
+}
+
 internal interface IManagedPlaybackClock
 {
+    // Forward directly to DecodedMediaPlayback.ReadAudio with managedClock enabled.
     ScreenAudioFrame? GetManagedAudio(long firstSample, int samplesPerChannel);
 }

@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../ScreenObject.props" />
+  <PropertyGroup>
+    <Description>PAG animation layers and frame decoding for HaishinKit. Deploy libpag separately.</Description>
+    <PackageTags>HaishinKit;ScreenObject;PAG;libpag;animation;video</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../BgraFrameCache.cs" />
+    <Compile Include="../PagScreenObject.cs" />
+    <None Include="../../../docs/packages/$(MSBuildProjectName).md" Pack="true" PackagePath="README.md" />
+  </ItemGroup>
+</Project>

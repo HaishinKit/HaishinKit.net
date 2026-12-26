@@ -22,6 +22,9 @@ public readonly record struct VideoLayer(
     /// <summary>Height of the centered corner mask in composition pixels, before aspect-fill expansion.</summary>
     public int MaskHeight => ClipSize.Height > 0 ? ClipSize.Height : DrawHeight;
     internal float EffectiveRadius => (float)Math.Min(CornerRadius, Math.Min(MaskWidth, MaskHeight) / 2d);
+    internal bool IsOpaqueCanvas(int width, int height) =>
+        X == 0 && Y == 0 && Width == width && Height == height && DrawWidth == width && DrawHeight == height &&
+        Opacity == 255 && Alpha.IsEmpty && CornerRadius == 0;
 }
 
 public enum VideoLayerFormat
@@ -45,33 +48,37 @@ public sealed class Nv12Compositor : IVideoCompositor
     {
         if (destination.Length != Nv12Size.ByteCount(width, height))
             throw new ArgumentException("The destination must hold one NV12 frame.", nameof(destination));
-        foreach (VideoLayer layer in layers)
-            ValidateLayer(layer, destination);
+        int background = ValidateAndFindBackground(width, height, layers, destination, hlg: false);
 
         int lumaSize = width * height;
-        destination[..lumaSize].Fill(16);
-        destination[lumaSize..].Fill(128);
-        foreach (VideoLayer layer in layers)
+        if (background >= 0)
         {
-            if (layer.Opacity == 0)
-                continue;
-
-            int left = Math.Max(layer.X, 0);
-            int top = Math.Max(layer.Y, 0);
-            int right = (int)Math.Min((long)layer.X + layer.DrawWidth, width);
-            int bottom = (int)Math.Min((long)layer.Y + layer.DrawHeight, height);
-            if (left >= right || top >= bottom)
-                continue;
-
-            if (left == 0 && top == 0 && right == width && bottom == height &&
-                layer.X == 0 && layer.Y == 0 && layer.Width == width && layer.Height == height &&
-                layer.DrawWidth == width && layer.DrawHeight == height && layer.Opacity == 255 && layer.Alpha.IsEmpty && layer.CornerRadius == 0)
-            {
-                layer.Pixels.Span.CopyTo(destination);
-                continue;
-            }
-            DrawLayer(layer, width, lumaSize, destination, left, top, right, bottom);
+            Graphics.GpuPlaybackDecoderFactory.CopyPixels(layers[background], destination);
+            layers = layers[(background + 1)..];
         }
+        else
+        {
+            destination[..lumaSize].Fill(16);
+            destination[lumaSize..].Fill(128);
+        }
+        foreach (ref readonly var layer in layers)
+        {
+            if (TryGetDrawBounds(layer, width, height, out var bounds))
+                DrawLayer(layer, width, lumaSize, destination, bounds);
+        }
+    }
+
+    // Validate even the layers hidden behind the last opaque canvas.
+    internal static int ValidateAndFindBackground(int width, int height, ReadOnlySpan<VideoLayer> layers,
+        Span<byte> destination, bool hlg)
+    {
+        int background = -1;
+        for (int i = 0; i < layers.Length; i++)
+        {
+            ValidateLayer(layers[i], destination, hlg);
+            if (layers[i].IsOpaqueCanvas(width, height)) background = i;
+        }
+        return background;
     }
 
     internal static void ValidateLayer(VideoLayer layer, Span<byte> destination, bool hlg = false)
@@ -86,28 +93,53 @@ public sealed class Nv12Compositor : IVideoCompositor
             throw new ArgumentException("Invalid video layer format, geometry or buffer.", nameof(layer));
         if (!layer.Alpha.IsEmpty && layer.Alpha.Length != layer.Width * layer.Height)
             throw new ArgumentException("The alpha plane must contain one byte per source pixel.", nameof(layer));
-        if (!destination.IsEmpty && (Graphics.GpuPlaybackDecoderFactory.Overlaps(layer.Pixels, destination) || layer.Alpha.Span.Overlaps(destination)))
+        ValidateBuffers(layer.Pixels, layer.Alpha, destination);
+    }
+
+    internal static void ValidateBuffers(ReadOnlyMemory<byte> pixels, ReadOnlyMemory<byte> alpha, Span<byte> destination)
+    {
+        if (!destination.IsEmpty && (Graphics.GpuPlaybackDecoderFactory.Overlaps(pixels, destination) || alpha.Span.Overlaps(destination)))
             throw new ArgumentException("Input and output video buffers must be separate.", nameof(destination));
     }
 
-    private static void DrawLayer(VideoLayer layer, int canvasWidth, int canvasLumaSize,
-        Span<byte> canvas, int left, int top, int right, int bottom)
+    internal readonly record struct DrawBounds(int Left, int Top, int Right, int Bottom, int OriginX, int OriginY);
+
+    // Check visibility before reading pixels, including the rounded aspect-fill viewport.
+    internal static bool TryGetDrawBounds(in VideoLayer layer, int width, int height, out DrawBounds bounds)
     {
-        ReadOnlySpan<byte> source = layer.Pixels.Span;
-        ReadOnlySpan<byte> alpha = layer.Alpha.Span;
-        float radius = layer.EffectiveRadius;
+        bounds = default;
+        if (layer.Opacity == 0) return false;
+        int left = Math.Max(layer.X, 0);
+        int top = Math.Max(layer.Y, 0);
+        int right = (int)Math.Min((long)layer.X + layer.DrawWidth, width);
+        int bottom = (int)Math.Min((long)layer.Y + layer.DrawHeight, height);
+        if (left >= right || top >= bottom) return false;
+
         int w = layer.MaskWidth, h = layer.MaskHeight;
         // Match the even-aligned centering used by ScreenPlacement.AspectFill.
         int originX = layer.X - ((w - layer.DrawWidth) / 2 & ~1);
         int originY = layer.Y - ((h - layer.DrawHeight) / 2 & ~1);
-        if (radius > 0 && layer.ClipSize != default)
+        if (layer.ClipSize != default && layer.EffectiveRadius > 0)
         {
             left = Math.Max(left, originX);
             top = Math.Max(top, originY);
             right = (int)Math.Min(right, (long)originX + w);
             bottom = (int)Math.Min(bottom, (long)originY + h);
-            if (left >= right || top >= bottom) return;
+            if (left >= right || top >= bottom) return false;
         }
+        bounds = new(left, top, right, bottom, originX, originY);
+        return true;
+    }
+
+    private static void DrawLayer(in VideoLayer layer, int canvasWidth, int canvasLumaSize,
+        Span<byte> canvas, DrawBounds bounds)
+    {
+        var (left, top, right, bottom, originX, originY) = bounds;
+        float radius = layer.EffectiveRadius;
+        int w = layer.MaskWidth, h = layer.MaskHeight;
+        using var borrowed = Graphics.GpuPlaybackDecoderFactory.BorrowPixels(layer.Pixels);
+        ReadOnlySpan<byte> source = borrowed.Span;
+        ReadOnlySpan<byte> alpha = layer.Alpha.Span;
         int edge = (int)MathF.Ceiling(radius);
         for (int y = top; y < bottom; y++)
         {

@@ -25,7 +25,9 @@ public sealed record MixerTrackCaptureStatistics(int Track, bool IsVideo, InputC
 
 /// <summary>Owns the lifecycle of input handles registered with a media mixer.</summary>
 /// <remarks>Serialize configuration, start, stop, and render calls on the capture owner thread.
-/// Supply timing through <see cref="MediaMixer"/>. Use this wrapper to configure input tracks.</remarks>
+/// Supply timing through <see cref="MediaMixer"/>. Use this wrapper to configure input tracks.
+/// If opening an input and rolling it back both fail, an <see cref="AggregateException"/>
+/// reports the opening error first and the cleanup error second.</remarks>
 public sealed class ManagedMediaMixer : IDisposable
 {
     private readonly Dictionary<(bool Video, int Track), Input> inputs = [];
@@ -135,8 +137,7 @@ public sealed class ManagedMediaMixer : IDisposable
         }
         catch (Exception startupFailure)
         {
-            try { CloseReplaced(replacements.Values); }
-            catch (Exception cleanupFailure) { throw new AggregateException(startupFailure, cleanupFailure); }
+            Rollback(startupFailure, () => CloseReplaced(replacements.Values));
             throw;
         }
 
@@ -178,11 +179,7 @@ public sealed class ManagedMediaMixer : IDisposable
         }
         catch (Exception startupFailure)
         {
-            try { StopRunning(); }
-            catch (Exception cleanupFailure)
-            {
-                throw new AggregateException(startupFailure, cleanupFailure);
-            }
+            Rollback(startupFailure, StopRunning);
             throw;
         }
     }
@@ -257,7 +254,18 @@ public sealed class ManagedMediaMixer : IDisposable
             register(source);
             return lifetime;
         }
-        catch { lifetime.Dispose(); throw; }
+        catch (Exception startupFailure)
+        {
+            Rollback(startupFailure, lifetime.Dispose);
+            throw;
+        }
+    }
+
+    // The caller rethrows the original exception with its stack when cleanup succeeds.
+    internal static void Rollback(Exception startupFailure, Action cleanup)
+    {
+        try { cleanup(); }
+        catch (Exception cleanupFailure) { throw new AggregateException(startupFailure, cleanupFailure); }
     }
 
     private sealed class AudioMix

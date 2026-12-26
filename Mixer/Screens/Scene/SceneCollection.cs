@@ -202,17 +202,18 @@ public sealed class SceneCollection
             !entry.TryGetProperty("resources", out var map) || map.ValueKind != JsonValueKind.Object ||
             !entry.TryGetProperty("rights", out var rights) || rights.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException("The scene entry is missing its resources or rights.");
-        var resources = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        ResourceCollector.CheckCount(map.GetPropertyCount());
+        var resources = new ResourceCollector();
         foreach (var item in map.EnumerateObject())
         {
+            string name = item.Name;
             string? path = item.Value.ValueKind == JsonValueKind.String ? item.Value.GetString() : null;
-            if (resources.Count >= MaximumResourceCount || !IsResourceName(item.Name) ||
-                path is null || !physical.TryGetValue(path, out var bytes) ||
-                !path.EndsWith("." + Extension(item.Name), StringComparison.Ordinal))
+            if (path is null || !physical.TryGetValue(path, out var bytes) ||
+                !path.EndsWith("." + Extension(name), StringComparison.Ordinal))
                 throw new InvalidDataException("The scene resource map contains an invalid mapping.");
             CountLogicalBytes(ref logicalBytes, bytes.Length);
+            resources.Add(name, bytes);
             used.Add(path);
-            resources.Add(item.Name, bytes);
         }
         using var snapshot = new MemoryStream();
         using (var writer = new Utf8JsonWriter(snapshot, new JsonWriterOptions { Encoder = JsonOptions.Encoder }))
@@ -244,7 +245,8 @@ public sealed class SceneCollection
             writer.WriteEndObject();
         }
         var ledger = SceneRights.Decode(LimitJson(Encoding.UTF8.GetBytes(rights.GetRawText()), MaximumRightsBytes));
-        return new SceneFile(DecodeSnapshot(LimitJson(snapshot.ToArray(), MaximumSnapshotBytes), strict: true), resources, ledger);
+        return new SceneFile(DecodeSnapshot(LimitJson(snapshot.ToArray(), MaximumSnapshotBytes), strict: true),
+            resources, ledger, allowExternalSources: true);
     }
 
     private static JsonDocument Parse(ReadOnlyMemory<byte> bytes) =>

@@ -1,3 +1,4 @@
+using System.Globalization;
 using HaishinKit.Mixer.Video;
 
 namespace HaishinKit.Mixer.Screens;
@@ -27,7 +28,7 @@ public class TestSignalScreenObject
     private readonly int outputFrameRate;
     private readonly int patternFrameRate;
     private readonly int audioSampleRate;
-    private readonly bool drawFrameLabel;
+    private readonly string? labelPrefix;
 
     public ScreenVideoSource VideoSource { get; }
     public ScreenAudioSource AudioSource { get; }
@@ -46,7 +47,8 @@ public class TestSignalScreenObject
         this.outputFrameRate = outputFrameRate;
         this.patternFrameRate = Math.Clamp(patternFrameRate, 1, 240);
         this.audioSampleRate = audioSampleRate;
-        this.drawFrameLabel = drawFrameLabel;
+        if (drawFrameLabel)
+            labelPrefix = string.Create(CultureInfo.InvariantCulture, $"HaishinKit • 1280 × 720 • {this.patternFrameRate} fps • #");
         frame = new ScreenFrame(pixels, Width, Height) { Format = VideoLayerFormat.Nv12SrgbBt601 };
         VideoSource = GetVideo;
         AudioSource = (firstSample, count) => GetAudio(firstSample, count);
@@ -70,8 +72,8 @@ public class TestSignalScreenObject
         Background.CopyTo(pixels, 0);
         int x = (int)(patternIndex % (Width - MarkerWidth) * 9 % (Width - MarkerWidth));
         FillWhite(x, 150, MarkerWidth, 560);
-        if (drawFrameLabel)
-            DrawLabel(patternIndex);
+        if (labelPrefix != null)
+            DrawLabel(labelPrefix, patternIndex);
         lastIndex = patternIndex;
         return frame;
     }
@@ -128,9 +130,14 @@ public class TestSignalScreenObject
         }
     }
 
-    private void DrawLabel(Int128 index)
+    private void DrawLabel(string prefix, Int128 index)
     {
-        string label = FormattableString.Invariant($"HaishinKit • 1280 × 720 • {patternFrameRate} fps • #{index}");
+        // The frame rate has at most three digits and long.MaxValue * 240 has 22.
+        Span<char> buffer = stackalloc char[64];
+        prefix.CopyTo(buffer);
+        if (!index.TryFormat(buffer[prefix.Length..], out int digits, provider: CultureInfo.InvariantCulture))
+            throw new InvalidOperationException("Test signal label exceeds the buffer size.");
+        var label = buffer[..(prefix.Length + digits)];
         int left = 30;
         int scale = left + label.Length * (5 * GlyphScale + 2) <= Width ? GlyphScale : 2;
         foreach (char character in label)

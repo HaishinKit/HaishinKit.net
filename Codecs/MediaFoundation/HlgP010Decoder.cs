@@ -11,13 +11,14 @@ namespace HaishinKit.Codecs.MediaFoundation;
 internal sealed class HlgP010Decoder : IVideoDecoder
 {
     private readonly GpuVideoDecoderOutput? output;
-    private readonly VideoDecoderOutput? host;
+    private readonly AutomaticVideoDecoder.HostOutput? host;
     private readonly DxgiVideoDevice? device, ownedDevice;
     private readonly bool av1, requireMediaFoundation;
     private bool av1Configured;
     private readonly MediaFoundationRuntime? runtime;
     private ComObject? video, manager;
-    private bool disposed;
+    private DecodedFrameDuration frameDuration;
+    private MfVideoDecoderInput input;
     private IVideoDecoder? fallback;
     private static readonly NvdecVideoDecoderFactory Nvdec = new(hlg: true);
 
@@ -45,7 +46,7 @@ internal sealed class HlgP010Decoder : IVideoDecoder
     // Host HEVC is the last RTMP candidate after DXGI and NVDEC.
     internal HlgP010Decoder(VideoDecoderOutput host)
     {
-        this.host = host;
+        this.host = new(host);
         runtime = new();
         try { OpenDecoder(); }
         catch { Dispose(); throw; }
@@ -62,7 +63,7 @@ internal sealed class HlgP010Decoder : IVideoDecoder
         if (!requireMediaFoundation) ArgumentNullException.ThrowIfNull(device);
         av1 = requiredMediaFoundationCodec == VideoStreamCodec.Av1;
         this.output = output ?? throw new ArgumentNullException(nameof(output));
-        this.host = host;
+        this.host = host == null ? null : new(host);
         runtime = new();
         try
         {
@@ -75,10 +76,6 @@ internal sealed class HlgP010Decoder : IVideoDecoder
 
     private int width, height, stride;
     private bool colorChecked;
-    private static readonly Guid FrameSize = new("1652c33d-d6b2-4012-b834-72030849a37d");
-    private static readonly Guid DefaultStride = new("644b4e48-1e02-4516-b0eb-c01ca9d49ac6");
-    private static readonly Guid Subtype = new("f7e34c9a-42e8-4714-b74b-cb29d72c35e5");
-    private static readonly Guid P010 = new("30313050-0000-0010-8000-00aa00389b71");
     private static readonly Guid Profile = new("ad76a80b-2d5c-4e0b-b375-64e520137036");
     private static readonly Guid TransferFunction = new("5fb0fce9-be5c-4935-a811-ec838f8eed93");
     private static readonly Guid Primaries = new("dbfbe4d7-0740-4ee0-8192-850ab0e21935");
@@ -100,12 +97,12 @@ internal sealed class HlgP010Decoder : IVideoDecoder
 
     public void Push(ReadOnlySpan<byte> data, TimeSpan pts, TimeSpan? dts = null)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
+        input.EnsureActive(this);
         if (video == null && fallback == null) OpenDecoder();
         if (fallback != null) { fallback.Push(data, pts, dts); return; }
         if (av1) ValidateAv1(data);
         else if (requireMediaFoundation) HevcHlgSps.Validate(data);
-        Mf.Push(video!.Pointer, data, pts.Ticks, 333333, dts?.Ticks);
+        Mf.Push(video!.Pointer, data, pts.Ticks, DecodedFrameDuration.NominalTicks, dts?.Ticks);
         ReadFrames();
     }
 
@@ -122,12 +119,14 @@ internal sealed class HlgP010Decoder : IVideoDecoder
 
     public void Drain()
     {
-        fallback?.Drain();
-        if (video is null)
+        if (!input.BeginDrain(video, this)) return;
+        if (fallback != null)
+        {
+            // The callback can reset and open another transform before Drain returns.
+            fallback.Drain();
             return;
-        Mf.Message(video.Pointer, 0x10000002); // MFT_MESSAGE_NOTIFY_END_OF_STREAM
-        Mf.Message(video.Pointer, 1); // MFT_MESSAGE_COMMAND_DRAIN
-        ReadFrames();
+        }
+        if (video != null) ReadFrames();
     }
 
     private void ReadFrames()
@@ -137,40 +136,24 @@ internal sealed class HlgP010Decoder : IVideoDecoder
         {
             byte[]? pixels;
             long timestamp, duration;
-            DxgiP010Frame? image = null;
-            if (manager != null)
+            DxgiVideoFrame? image;
+            try { image = Mf.PullVideo(active.Pointer, device, Layout(), out pixels, out timestamp, out duration); }
+            catch (COMException error) when (error.HResult == unchecked((int)0xc00d6d61))
             {
-                try
-                {
-                    image = Mf.PullP010(active.Pointer, device!, width, height, host != null,
-                        out pixels, out timestamp, out duration);
-                }
-                catch (COMException error) when (error.HResult == unchecked((int)0xc00d6d61))
-                {
-                    SetVideoOutput(active.Pointer);
-                    image = Mf.PullP010(active.Pointer, device!, width, height, host != null,
-                        out pixels, out timestamp, out duration);
-                }
-                if (image == null && pixels == null) return;
+                SetVideoOutput(active.Pointer);
+                image = Mf.PullVideo(active.Pointer, device, Layout(), out pixels, out timestamp, out duration);
             }
-            else
-            {
-                if (PullVideo() is not { } frame) return;
-                pixels = frame.Data;
-                timestamp = frame.Timestamp;
-                duration = 333333;
-            }
+            if (image == null && pixels == null) return;
             using (image)
             {
                 if (!colorChecked) CheckHlgColor();
                 var pts = TimeSpan.FromTicks(timestamp);
-                var period = TimeSpan.FromTicks(duration);
-                if (image != null) output!(image, pts, period);
+                if (image != null) output!(image, pts, frameDuration.Next(pts, sampleTicks: duration));
                 else
                 {
-                    var picture = new ScreenFrame(PackVideo(pixels!), width, height)
+                    var picture = new ScreenFrame(pixels!, width, height)
                         { Format = VideoLayerFormat.P010HlgBt2020 };
-                    host!(picture, pts, period);
+                    host!.Value.Deliver(picture, pts, frameDuration.Next(pts, sampleTicks: duration));
                 }
             }
         }
@@ -188,41 +171,13 @@ internal sealed class HlgP010Decoder : IVideoDecoder
         Mf.Message(transform, 0x10000003);
     }
 
-    private EncodedSample? PullVideo()
-    {
-        try { return Mf.Pull(video!.Pointer); }
-        catch (COMException error) when (error.HResult == unchecked((int)0xc00d6d61))
-        {
-            SetVideoOutput(video!.Pointer);
-            return Mf.Pull(video!.Pointer);
-        }
-    }
+    private MfVideoDecoderOutput Layout() =>
+        new(width, height, stride, true, (0, 0, width, height), host);
 
-    private unsafe void SetVideoOutput(nint transform)
+    private void SetVideoOutput(nint transform)
     {
-        for (uint i = 0; ; i++)
-        {
-            nint pointer;
-            ComInterop.Check(((delegate* unmanaged[Stdcall]<nint, uint, uint, nint*, int>)ComInterop.Slot(transform, 14))(transform, 0, i, &pointer));
-            using var type = new ComObject(pointer);
-            Guid key = Subtype, subtype;
-            ComInterop.Check(((delegate* unmanaged[Stdcall]<nint, Guid*, Guid*, int>)ComInterop.Slot(pointer, 10))(pointer, &key, &subtype));
-            if (subtype != P010)
-                continue;
-            Mf.SetType(transform, pointer, input: false);
-            if (requireMediaFoundation) Mf.RequireDecoderSamples(transform);
-            key = FrameSize;
-            ulong size;
-            int hr = ((delegate* unmanaged[Stdcall]<nint, Guid*, ulong*, int>)ComInterop.Slot(pointer, 8))(pointer, &key, &size);
-            width = hr < 0 ? 0 : (int)(size >> 32);
-            height = hr < 0 ? 0 : (int)(size & uint.MaxValue);
-            key = DefaultStride;
-            uint value;
-            stride = ((delegate* unmanaged[Stdcall]<nint, Guid*, uint*, int>)ComInterop.Slot(pointer, 7))(pointer, &key, &value) < 0
-                ? width * 2 : (int)value;
-            colorChecked = false;
-            return;
-        }
+        MfVideoDecoderOutput.Set(transform, p010: true, requireMediaFoundation, out width, out height, out stride);
+        colorChecked = false;
     }
 
     private unsafe void CheckHlgColor()
@@ -244,31 +199,19 @@ internal sealed class HlgP010Decoder : IVideoDecoder
         }
     }
 
-    private byte[] PackVideo(byte[] frame)
-    {
-        int rowBytes = checked(width * 2);
-        // IMFMediaBuffer.Lock can return contiguous rows even for a padded DXGI texture.
-        if (manager != null && width > 0 && height > 0 && ((width | height) & 1) == 0 &&
-            (long)width * height * 3 == frame.Length) return frame;
-        if (width <= 0 || height <= 0 || ((width | height) & 1) != 0 || stride < rowBytes ||
-            (long)stride * (height + height / 2) > frame.Length)
-            throw new InvalidDataException($"Unexpected video dimensions: {width}x{height}, stride {stride}, {frame.Length} bytes.");
-        int rows = height + height / 2;
-        if (stride == rowBytes && frame.Length == rowBytes * rows)
-            return frame;
-        byte[] packed = new byte[checked(rowBytes * rows)];
-        for (int y = 0; y < rows; y++)
-            frame.AsSpan(y * stride, rowBytes).CopyTo(packed.AsSpan(y * rowBytes));
-        return packed;
-    }
-
-
     public void Reset()
     {
-        fallback?.Dispose();
+        input.Reset(this);
+        ReleaseDecoder();
+    }
+
+    private void ReleaseDecoder()
+    {
+        using var previous = fallback;
         fallback = null;
         av1Configured = false;
         colorChecked = false;
+        frameDuration = default;
         var active = video;
         video = null;
         if (active != null)
@@ -277,11 +220,10 @@ internal sealed class HlgP010Decoder : IVideoDecoder
 
     public void Dispose()
     {
-        if (disposed) return;
-        disposed = true;
+        if (!input.TryDispose()) return;
         using (runtime)
         using (ownedDevice)
         using (manager)
-            Reset();
+            ReleaseDecoder();
     }
 }

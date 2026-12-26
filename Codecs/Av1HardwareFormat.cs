@@ -11,18 +11,12 @@ internal sealed record Av1HardwareFormat(int Width, int Height, int Matrix, byte
         sampleOffset = 0;
         while (!unit.IsEmpty)
         {
-            var obu = unit;
-            byte header = obu[0];
-            int prefix = (header & 4) == 0 ? 1 : 2;
-            if ((header & 0x83) != 2 || obu.Length <= prefix) throw new InvalidDataException("Invalid AV1 OBU header.");
-            unit = obu[prefix..];
-            int size = Av1Configuration.ReadObuSize(ref unit);
-            if (size > unit.Length) throw new InvalidDataException("Truncated AV1 OBU.");
-            unit = unit[size..];
-            switch ((header >> 3) & 15)
+            var obu = unit[..Av1Obu.Length(unit)];
+            unit = unit[obu.Length..];
+            switch ((obu[0] >> 3) & 15)
             {
                 case 1:
-                    sequence = obu[..(obu.Length - unit.Length)];
+                    sequence = obu;
                     break;
                 case 2:
                     // RTMP can prepend configOBUs before a temporal delimiter.

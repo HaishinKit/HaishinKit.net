@@ -15,6 +15,7 @@ static ScreenFrame Frame(int width, int height, int y, int u = 512, int v = 512)
 static void Require(bool condition, string message) { if (!condition) throw new Exception(message); }
 static void Reject(Action action) { try { action(); } catch (ArgumentException) { return; } catch (OverflowException) { return; } throw new Exception("Invalid frame accepted"); }
 
+int fixtures = 0;
 foreach (var (w,h) in new[] { (2,2), (16,10), (640,360) })
 foreach (int y in new[] { 64, 128, 512, 720, 940 })
 foreach (var (u,v) in new[] { (512,512), (200,800), (900,100) })
@@ -27,6 +28,7 @@ foreach (var (u,v) in new[] { (512,512), (200,800), (900,100) })
     Require(actual.Format == VideoLayerFormat.Nv12Bt601 && actual.Pixels.Length == w*h*3/2, "Output format/length");
     if (u == 512 && v == 512) Require(actual.Pixels.Span[(w*h)..].ToArray().All(x => x == 128), "Neutral chroma changed");
     if (y == 64 && u == 512 && v == 512) Require(actual.Pixels.Span[0] == 16, "Black level changed");
+    fixtures++;
 }
 var black = Frame(2,2,64);
 Reject(() => HlgSdrConverter.Convert(black with { Format = VideoLayerFormat.Nv12Bt601 }));
@@ -62,7 +64,144 @@ var ending = new HlgSdrConversionWorker(preferGpu: false);
 ending.Request(Frame(1920,1080,940), ending.Generation);
 await Task.WhenAll(ending.DisposeAsync().AsTask(), ending.DisposeAsync().AsTask());
 Require(ending.Request(black, ending.Generation) is null, "Disposed worker accepted input");
-Console.WriteLine("PASS: original HLG color output (135 fixtures), source/alpha ownership, validation, cancellation, latest-frame worker, generation reset and concurrent disposal");
+Console.WriteLine($"PASS: original HLG color output ({fixtures} fixtures), source/alpha ownership, validation, cancellation, latest-frame worker, generation reset and concurrent disposal");
+
+await CheckBorrowedCpu();
+
+static async Task CheckBorrowedCpu()
+{
+    await using var worker = new HlgSdrConversionWorker(preferGpu: false);
+    async Task<ScreenFrame> Next(ScreenFrame input, ScreenFrame? previous, bool borrow = true)
+    {
+        for (int i = 0; i < 2000; i++)
+        {
+            var result = borrow ? worker.RequestBorrowed(input, worker.Generation) : worker.Request(input, worker.Generation);
+            if (result != null && !ReferenceEquals(result, previous)) return result;
+            await Task.Delay(1);
+        }
+        throw new TimeoutException("CPU preview stalled", worker.LastError);
+    }
+
+    // Hold two conversions at their alpha copy, after all NV12 writes. The consumer
+    // keeps the black result until both newer conversions have written their pixels.
+    using var first = new GatedPlane(new byte[4]);
+    byte[] mask = [1, 2, 3, 4];
+    using var second = new GatedPlane(mask);
+    byte[] darkMask = [8, 7, 6, 5];
+    var black = Frame(2, 2, 64) with { Alpha = darkMask };
+    var gray = Frame(2, 2, 512) with { Alpha = first.Memory };
+    var white = Frame(2, 2, 940) with { Alpha = second.Memory };
+    var oldest = await Next(black, null);
+    worker.RequestBorrowed(gray, worker.Generation);
+    await first.Started;
+    for (int i = 0; i < 100; ++i) worker.RequestBorrowed(Frame(2, 2, i + 64), worker.Generation);
+    var held = worker.RequestBorrowed(white, worker.Generation);
+    first.Release();
+    await second.Started;
+    Require(ReferenceEquals(held, oldest) && oldest.Pixels.Span[0] == 16 &&
+        oldest.Alpha.Span.SequenceEqual(darkMask) && !oldest.Alpha.Equals(black.Alpha), "Overwrote borrowed CPU preview");
+    var ready = worker.RequestBorrowed(white, worker.Generation);
+    Require(ready != null && ready.Pixels.Span.SequenceEqual(HlgSdrConverter.Convert(gray).Pixels.Span) &&
+        ready.Alpha.Span.SequenceEqual(gray.Alpha.Span) && !ready.Alpha.Equals(oldest.Alpha),
+        "Overwrote completed CPU preview during conversion");
+    second.Release();
+    var latest = await Next(white, ready);
+    var direct = HlgSdrConverter.Convert(white);
+    Require(latest.Pixels.Span.SequenceEqual(direct.Pixels.Span) && !latest.Pixels.Equals(direct.Pixels) &&
+        latest.Alpha.Span.SequenceEqual(mask) && !latest.Alpha.Equals(white.Alpha) &&
+        !latest.Alpha.Equals(oldest.Alpha) && !latest.Alpha.Equals(ready!.Alpha), "CPU preview or alpha ownership changed");
+
+    Require(worker.Request(white, worker.Generation) == null, "Request exposed borrowed CPU storage");
+    var owned = await Next(white, null, borrow: false);
+    Require(!owned.Pixels.Equals(latest.Pixels) && !owned.Pixels.Equals(direct.Pixels) &&
+        !owned.Alpha.Equals(latest.Alpha) && !owned.Alpha.Equals(direct.Alpha) && !owned.Alpha.Equals(white.Alpha),
+        "Owned CPU results share storage");
+    var current = await Next(black, owned);
+    using var broken = new GatedPlane(new byte[4]);
+    broken.Fail();
+    worker.RequestBorrowed(white with { Alpha = broken.Memory }, worker.Generation);
+    for (int i = 0; i < 2000 && worker.LastError == null; ++i) await Task.Delay(1);
+    Require(worker.LastError is InvalidDataException && current.Pixels.Span[0] == 16 &&
+        current.Alpha.Span.SequenceEqual(darkMask), "Failed conversion published a result");
+    current = await Next(gray, current);
+    Require(worker.LastError == null && current.Pixels.Span.SequenceEqual(HlgSdrConverter.Convert(gray).Pixels.Span) &&
+        current.Alpha.Span.SequenceEqual(gray.Alpha.Span),
+        "CPU conversion did not recover");
+
+    // Switch size and alternate two immutable inputs. Count allocations across the
+    // calling thread, conversion worker and parallel bands after warming both buffers.
+    var inputs = new[] { Frame(640, 360, 128, 200, 800), Frame(640, 360, 720, 900, 100) };
+    var expected = inputs.Select(input => HlgSdrConverter.Convert(input)).ToArray();
+    var buffers = new HashSet<ReadOnlyMemory<byte>>();
+    foreach (var input in inputs) current = await Next(input, current);
+    long before = GC.GetTotalAllocatedBytes(true);
+    for (int i = 0; i < 16; i++)
+    {
+        current = await Next(inputs[i % 2], current);
+        buffers.Add(current.Pixels);
+        Require(current.Width == 640 && current.Height == 360 && current.Format == VideoLayerFormat.Nv12Bt601 &&
+            current.Alpha.IsEmpty && current.Pixels.Span.SequenceEqual(expected[i % 2].Pixels.Span), "Wrong resized preview");
+    }
+    long allocated = GC.GetTotalAllocatedBytes(true) - before;
+    Require(buffers.Count is >= 2 and <= 3 && allocated < current.Pixels.Length,
+        $"Borrowed CPU previews used {buffers.Count} buffers and allocated {allocated} bytes");
+
+    // Warm up both alpha planes, then alternate distinct masks and occasional opaque
+    // frames. A reused plane must be copied in full and never exposed on opaque output.
+    const int width = 1920, height = 1080;
+    var opaque = Frame(width, height, 512);
+    var expectedPixels = HlgSdrConverter.Convert(opaque).Pixels;
+    var masks = new[] { new byte[width * height], new byte[width * height] };
+    Array.Fill(masks[0], (byte)19);
+    new Random(42).NextBytes(masks[1]);
+    var masked = masks.Select(mask => opaque with { Alpha = mask }).ToArray();
+    foreach (var input in masked) current = await Next(input, current);
+    var maskedPixels = new HashSet<ReadOnlyMemory<byte>>();
+    var alphaBuffers = new HashSet<ReadOnlyMemory<byte>>();
+    before = GC.GetTotalAllocatedBytes(true);
+    for (int i = 0; i < 16; ++i)
+    {
+        var input = masked[i % 2];
+        current = await Next(input, current);
+        maskedPixels.Add(current.Pixels);
+        alphaBuffers.Add(current.Alpha);
+        Require(!current.Alpha.Equals(input.Alpha) && current.Alpha.Span.SequenceEqual(input.Alpha.Span),
+            "Borrowed alpha missing, stale or shared with input");
+    }
+    long maskedBytes = GC.GetTotalAllocatedBytes(true) - before;
+    Require(alphaBuffers.Count is >= 2 and <= 3 && maskedBytes < width * height,
+        $"Borrowed CPU previews used {alphaBuffers.Count} alpha buffers and allocated {maskedBytes} bytes");
+    for (int i = 0; i < 4; ++i)
+    {
+        current = await Next(opaque, current);
+        Require(current.Alpha.IsEmpty, "Opaque preview exposed a previous alpha plane");
+        current = await Next(masked[i % 2], current);
+        Require(current.Alpha.Span.SequenceEqual(masks[i % 2]), "Alpha missing after opaque preview");
+    }
+
+    using var stale = new GatedPlane(masks[0]);
+    int old = worker.Generation;
+    worker.RequestBorrowed(opaque with { Alpha = stale.Memory }, old);
+    await stale.Started;
+    worker.Reset();
+    Require(worker.RequestBorrowed(black, old) == null, "Stale borrowed request accepted");
+    stale.Release();
+    var fresh = await Next(masked[1], null);
+    Require(!maskedPixels.Contains(fresh.Pixels) && fresh.Pixels.Span.SequenceEqual(expectedPixels.Span) &&
+        !alphaBuffers.Contains(fresh.Alpha) && fresh.Alpha.Span.SequenceEqual(masks[1]),
+        "Reset retained old CPU buffers or published stale conversion");
+
+    using var ending = new GatedPlane(black.Pixels.ToArray());
+    worker.RequestBorrowed(black with { Pixels = ending.Memory }, worker.Generation);
+    await ending.Started;
+    var disposal = worker.DisposeAsync();
+    ending.Release();
+    await disposal;
+    Require(worker.RequestBorrowed(black, worker.Generation) == null && owned.Pixels.Span.SequenceEqual(direct.Pixels.Span) &&
+        owned.Alpha.Span.SequenceEqual(mask), "Disposal accepted input or changed an owned result");
+    Console.WriteLine($"PASS: CPU borrow lifetime, ownership, failure, reset and cancellation. 16 previews used {buffers.Count} NV12 buffers and allocated {allocated} bytes.");
+    Console.WriteLine($"PASS: 16 masked 1080p CPU previews used {alphaBuffers.Count} alpha buffers and allocated {maskedBytes} bytes.");
+}
 
 static async Task<ScreenFrame> Preview(HlgSdrConversionWorker worker, ScreenFrame frame)
 {
@@ -123,19 +262,114 @@ static void NoReadback(ScreenFrame frame)
 static VideoLayer Layer(ScreenFrame frame) => new VideoLayer(frame.Pixels, frame.Width, frame.Height,
     0, 0, frame.Width, frame.Height) { Format = frame.Format };
 
+static async Task<ScreenFrame> NextGpu(HlgSdrConversionWorker worker, ScreenFrame source, ScreenFrame? previous = null)
+{
+    for (int i = 0; i < 5000; ++i)
+    {
+        var result = worker.RequestBorrowed(source, worker.Generation);
+        if (result != null && !ReferenceEquals(result, previous))
+        {
+            if (!worker.IsUsingGpu || worker.NativeFallbackReason != null)
+                throw new Exception($"GPU fallback {worker.NativeFallbackReason} {worker.GpuFallbackReason}");
+            NoReadback(result);
+            Require(result.Alpha.Span.SequenceEqual(source.Alpha.Span) &&
+                (source.Alpha.IsEmpty || !result.Alpha.Equals(source.Alpha)), "Missing, stale or aliased GPU mask");
+            return result;
+        }
+        await Task.Delay(2);
+    }
+    throw new TimeoutException("Missing borrowed preview.", worker.LastError);
+}
+
+static async Task CheckGpuMasks(ScreenFrame source)
+{
+    await using var worker = new HlgSdrConversionWorker();
+    var alternate = source with { Alpha = new byte[source.Alpha.Length] };
+    var opaque = source with { Alpha = default };
+    var current = await NextGpu(worker, source);
+    current = await NextGpu(worker, alternate, current);
+    var buffers = new HashSet<ReadOnlyMemory<byte>>();
+    long before = GC.GetTotalAllocatedBytes(true);
+    for (int i = 0; i < 16; ++i)
+    {
+        current = await NextGpu(worker, i % 2 == 0 ? source : alternate, current);
+        buffers.Add(current.Alpha);
+    }
+    long allocated = GC.GetTotalAllocatedBytes(true) - before;
+    Require(buffers.Count is >= 2 and <= 3 && allocated < 16 * source.Alpha.Length,
+        $"Borrowed GPU previews used {buffers.Count} masks and allocated {allocated} bytes");
+    current = await NextGpu(worker, opaque, current);
+    current = await NextGpu(worker, source, current);
+
+    // Hold the oldest picture while the second finishes and a third is being filled.
+    using var middle = new GatedPlane(alternate.Alpha.ToArray());
+    using var newest = new GatedPlane(source.Alpha.ToArray());
+    var latest = source with { Alpha = newest.Memory };
+    worker.RequestBorrowed(source with { Alpha = middle.Memory }, worker.Generation);
+    await middle.Started;
+    var held = worker.RequestBorrowed(latest, worker.Generation);
+    middle.Release();
+    await newest.Started;
+    Require(ReferenceEquals(current, held) && current.Alpha.Span.SequenceEqual(source.Alpha.Span),
+        "Overwrote borrowed GPU mask");
+    var ready = worker.RequestBorrowed(latest, worker.Generation)!;
+    Require(ready.Alpha.Span.SequenceEqual(alternate.Alpha.Span) && !ready.Alpha.Equals(current.Alpha),
+        "Overwrote completed GPU mask");
+    newest.Release();
+    var result = await NextGpu(worker, latest, ready);
+    Require(!result.Alpha.Equals(current.Alpha) && !result.Alpha.Equals(ready.Alpha), "Reused a live GPU mask");
+
+    using var broken = new GatedPlane(new byte[source.Alpha.Length]);
+    broken.Fail();
+    worker.RequestBorrowed(source with { Alpha = broken.Memory }, worker.Generation);
+    for (int i = 0; i < 2000 && worker.LastError == null; ++i) await Task.Delay(1);
+    Require(worker.LastError is InvalidDataException && result.Alpha.Span.SequenceEqual(source.Alpha.Span),
+        "Failed GPU mask read damaged the borrowed result");
+    current = await NextGpu(worker, alternate, result);
+    Require(worker.LastError == null, "GPU mask conversion did not recover");
+
+    var small = Frame(2, 2, 512) with { Alpha = new byte[] { 1, 2, 3, 4 } };
+    for (int i = 0; i < 2000 && current.Width != small.Width; ++i)
+    {
+        current = worker.RequestBorrowed(small, worker.Generation)!;
+        await Task.Delay(1);
+    }
+    Require(current.Alpha.Span.SequenceEqual(small.Alpha.Span), "Resized preview kept the GPU mask");
+    Require(worker.Request(small, worker.Generation) == null, "Borrowed preview escaped into owned output");
+    ScreenFrame? owned = null;
+    for (int i = 0; i < 2000 && owned == null; ++i)
+    {
+        await Task.Delay(1);
+        owned = worker.Request(small, worker.Generation);
+    }
+    Require(owned != null && !owned.Alpha.Equals(current.Alpha) && !owned.Alpha.Equals(small.Alpha),
+        "Owned preview shares mask storage");
+    current = await NextGpu(worker, alternate, owned);
+
+    using var stale = new GatedPlane(source.Alpha.ToArray());
+    worker.RequestBorrowed(source with { Alpha = stale.Memory }, worker.Generation);
+    await stale.Started;
+    worker.Reset();
+    stale.Release();
+    var fresh = await NextGpu(worker, source);
+    Require(!buffers.Contains(fresh.Alpha) && !fresh.Alpha.Equals(current.Alpha) &&
+        !fresh.Alpha.Equals(result.Alpha) && !fresh.Alpha.Equals(ready.Alpha), "Reused GPU mask across reset");
+    using var ending = new GatedPlane(source.Alpha.ToArray());
+    worker.RequestBorrowed(source with { Alpha = ending.Memory }, worker.Generation);
+    await ending.Started;
+    var disposal = worker.DisposeAsync();
+    ending.Release();
+    await disposal;
+    Require(GpuPlaybackDecoderFactory.Retain(Layer(fresh)) == null &&
+        owned!.Alpha.Span.SequenceEqual(small.Alpha.Span), "Disposal kept the GPU picture or changed an owned mask");
+    if (!MemoryMarshal.TryGetArray(source.Pixels, out _)) NoReadback(source);
+    Console.WriteLine($"PASS: GPU mask lifetime, failure, reset and disposal. 16 previews used {buffers.Count} masks and allocated {allocated} bytes.");
+}
+
 static async Task CheckBorrowed(ScreenFrame source, ScreenFrame expected, VideoSurfaceStorage storage)
 {
     await using var worker = new HlgSdrConversionWorker();
-    ScreenFrame? result = null;
-    for (int i = 0; i < 1000; i++)
-    {
-        result = worker.RequestBorrowed(source, worker.Generation);
-        if (result != null) break;
-        if (worker.LastError != null) throw worker.LastError;
-        await Task.Delay(10);
-    }
-    if (result == null) throw new TimeoutException("Missing borrowed preview.");
-    Require(worker.IsUsingGpu && worker.NativeFallbackReason == null, $"GPU fallback {worker.NativeFallbackReason} {worker.GpuFallbackReason}");
+    var result = await NextGpu(worker, source);
     Require(result.Alpha.Span.SequenceEqual(expected.Alpha.Span), "Borrowed alpha changed");
     var layer = Layer(result);
     using var image = GpuPlaybackDecoderFactory.Retain(layer) ?? throw new Exception("Missing retained image");
@@ -190,6 +424,7 @@ if (args.Contains("--expect-vulkan") || args.Contains("--expect-native"))
     if (args.Contains("--expect-vulkan"))
     {
         await CheckBorrowed(raw, expected, VideoSurfaceStorage.VulkanBuffer);
+        await CheckGpuMasks(raw);
         var narrow = Frame(854, 48, 540, 850, 330);
         await CheckBorrowed(narrow, HlgSdrConverter.Convert(narrow), VideoSurfaceStorage.VulkanBuffer);
         using var canvas = VideoCompositor.CreateHlg(VideoCompositorMode.Vulkan);
@@ -212,6 +447,7 @@ if (args.Contains("--expect-vulkan") || args.Contains("--expect-native"))
 #endif
         using var lease = Wrap(image, mask, out var source);
         await CheckBorrowed(source, expected, image.Storage);
+        await CheckGpuMasks(source);
     }
 }
 

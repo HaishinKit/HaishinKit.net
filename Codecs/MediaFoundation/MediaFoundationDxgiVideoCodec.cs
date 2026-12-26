@@ -24,6 +24,7 @@ public sealed partial class MediaFoundationDxgiVideoCodec : IDisposable, IVideoE
     private readonly bool preserveInputTimeline;
     private long? firstInputTime, timestampOffset;
     private int inputCredits;
+    private MfVideoInput input;
 
     public MediaFoundationDxgiVideoCodec(DxgiVideoDevice device) : this(device, hevc: false) { }
 
@@ -97,14 +98,23 @@ public sealed partial class MediaFoundationDxgiVideoCodec : IDisposable, IVideoE
 
     int IVideoEncoder.SetTargetBitrate(int bitrate)
     {
+        input.EnsureActive(transform.Pointer, this);
         MediaFoundationVideoCodec.SetTargetBitrate(transform.Pointer, bitrate);
         return bitrate;
     }
 
-    void IVideoEncoder.RequestKeyFrame() => MediaFoundationVideoCodec.RequestKeyFrame(transform.Pointer);
+    void IVideoEncoder.RequestKeyFrame()
+    {
+        input.EnsureActive(transform.Pointer, this);
+        MediaFoundationVideoCodec.RequestKeyFrame(transform.Pointer);
+    }
 
     // HLG parameter sets are validated and supplied in-band with the first keyframe.
-    public byte[]? ReadSequenceHeader() => hlgSamples == null ? MediaFoundationVideoCodec.ReadSequenceHeader(transform.Pointer) : null;
+    public byte[]? ReadSequenceHeader()
+    {
+        ObjectDisposedException.ThrowIf(transform.Pointer == 0, this);
+        return hlgSamples == null ? MediaFoundationVideoCodec.ReadSequenceHeader(transform.Pointer) : null;
+    }
 
     public IReadOnlyList<EncodedSample> Encode(DxgiNv12Frame frame, long time, long duration)
     {
@@ -115,6 +125,7 @@ public sealed partial class MediaFoundationDxgiVideoCodec : IDisposable, IVideoE
 
     internal void EncodeInto(DxgiVideoFrame frame, long time, long duration, ref EncodedPacketWriter writer)
     {
+        input.EnsureActive(transform.Pointer, this);
         if (!CanEncode(frame))
             throw new ArgumentException($"Expected a live {width}x{height} texture matching the encoder format on this device.", nameof(frame));
         WaitForInput(ref writer);
@@ -134,6 +145,7 @@ public sealed partial class MediaFoundationDxgiVideoCodec : IDisposable, IVideoE
 
     internal void EncodeInto(ReadOnlySpan<byte> nv12, long time, long duration, ref EncodedPacketWriter writer)
     {
+        input.EnsureActive(transform.Pointer, this);
         if (device is not null)
         {
             using DxgiVideoFrame frame = hlgSamples == null ?
@@ -165,10 +177,11 @@ public sealed partial class MediaFoundationDxgiVideoCodec : IDisposable, IVideoE
             Dispatch(type, ref writer);
     }
 
+    /// <summary>Ends input and returns the remaining packets once. Further calls return an empty list.</summary>
+    /// <remarks>Dispose the encoder after a drain failure. Input stays closed even when the transform fails.</remarks>
     public IReadOnlyList<EncodedSample> Drain()
     {
-        Mf.Message(transform.Pointer, 0x10000002);
-        Mf.Message(transform.Pointer, 1);
+        if (!input.BeginDrain(transform.Pointer, this)) return [];
         EncodedPacketWriter writer = default;
         long start = Stopwatch.GetTimestamp();
         uint type;

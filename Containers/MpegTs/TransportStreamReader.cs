@@ -19,6 +19,10 @@ internal sealed class TransportStreamReader(byte? videoTrackId = null, byte? aud
     public event Action? TimelineReset;
     public byte VideoType { get; private set; }
     internal int VideoGeneration { get; private set; }
+    // Playback can collect parameter sets from untimed PES without exposing them to the relay.
+    internal bool IncludeUntimedAvc { get; init; }
+    internal bool IncludeUntimedHevc { get; init; }
+    internal bool PreserveRewoundVideoForOpus { get; init; }
     public byte AudioType { get; private set; }
 
     internal delegate void AccessUnit(bool isVideo, ReadOnlySpan<byte> data, TimeSpan? pts, TimeSpan? dts, bool discontinuity);
@@ -41,17 +45,48 @@ internal sealed class TransportStreamReader(byte? videoTrackId = null, byte? aud
 
     public void Finish(AccessUnit output)
     {
+        if (video.Active && IsTruncatedVideo())
+            DiscardVideo();
         Emit(video, true, output);
         Emit(audio, false, output);
+        // A gap followed by no valid video PES cannot report its discontinuity
+        // through output. Invalidate the old decoder before the receiver drains.
+        if (video.Discontinuity && video.Sequence >= 0)
+        {
+            video.Discontinuity = false;
+            VideoGeneration++;
+        }
+    }
+
+    private bool IsTruncatedVideo()
+    {
+        // A length-delimited PES is emitted as soon as it is complete.
+        if (video.Data.Length >= 6 && BinaryPrimitives.ReadUInt16BigEndian(video.Data.GetBuffer().AsSpan(4)) != 0)
+            return true;
+        // For an unbounded PES, only a partial, non-duplicate payload continuation
+        // on the selected PID proves that the pending picture was cut short.
+        return filled >= 4 && packet[0] == 0x47 && (packet[1] & 0x40) == 0 &&
+            ((packet[1] & 31) << 8 | packet[2]) == video.Pid &&
+            (packet[3] & 0x10) != 0 && (packet[3] & 15) != video.Sequence;
+    }
+
+    private void DiscardVideo()
+    {
+        video.Clear();
+        video.Discontinuity = true;
     }
 
     private void ReadPacket(ReadOnlySpan<byte> ts, AccessUnit output)
     {
         if (ts[0] != 0x47)
             throw new InvalidDataException("Invalid 188-byte MPEG-TS framing.");
-        if ((ts[1] & 0x80) != 0)
-            return;
         int pid = (ts[1] & 31) << 8 | ts[2];
+        if ((ts[1] & 0x80) != 0)
+        {
+            if (pid == video.Pid)
+                DiscardVideo();
+            return;
+        }
         bool first = (ts[1] & 0x40) != 0;
         int position = (ts[3] & 0x20) == 0 ? 4 : 5 + ts[4];
         Pes? selected = pid == video.Pid ? video : pid == audio.Pid ? audio : null;
@@ -139,7 +174,9 @@ internal sealed class TransportStreamReader(byte? videoTrackId = null, byte? aud
             if (video.Pid != selectedVideo.Pid || VideoType != selectedVideo.Type)
                 VideoGeneration++;
             video.SetPid(selectedVideo.Pid, VideoType != selectedVideo.Type);
-            audio.SetPid(selectedAudio.Pid, AudioType != selectedAudio.Type);
+            // A track can disappear and return before the next PES. Keep the
+            // reset pending until the first packet of the new audio selection.
+            audio.SetPid(selectedAudio.Pid, AudioType != selectedAudio.Type, preserveDiscontinuity: true);
             VideoType = selectedVideo.Type;
             AudioType = selectedAudio.Type;
         }
@@ -220,7 +257,9 @@ internal sealed class TransportStreamReader(byte? videoTrackId = null, byte? aud
             int end = length == 0 ? data.Length : 6 + length;
             int start = 9 + data[8];
             bool hasPts = (data[7] & 0x80) != 0;
-            if (start < end && end <= data.Length && (hasPts ? start >= 14 : !isVideo))
+            bool allowUntimed = !isVideo || (VideoType == 0x1b && IncludeUntimedAvc) ||
+                (VideoType == 0x24 && IncludeUntimedHevc);
+            if (start < end && end <= data.Length && (hasPts ? start >= 14 : allowUntimed))
             {
                 TimeSpan? dts = null;
                 TimeSpan? timestamp = hasPts ? ReadPts(stream, data, start, isVideo, out dts) : null;
@@ -231,22 +270,41 @@ internal sealed class TransportStreamReader(byte? videoTrackId = null, byte? aud
         stream.Clear();
     }
 
+    // DTS avoids ordinary video reordering. Compare on the track's own clock,
+    // allowing for wraparound and unmarked timestamp jitter.
+    private static bool Rewound(Pes stream, long clock) =>
+        stream.LastClock is { } previous && Delta(clock, previous) < (stream.Marked ? 0 : -2 * ClockRate);
+
+    private bool PendingVideoRewound()
+    {
+        // An unbounded video PES may already contain the new segment's first
+        // IDR when audio starts the new timeline. Keep it for normal assembly
+        // only if its own timestamp independently crosses the same boundary.
+        if (!video.Active || VideoType != 0x1b) return false;
+        ReadOnlySpan<byte> data = video.Data.GetBuffer().AsSpan(0, (int)video.Data.Length);
+        if (data.Length < 14 || data[0] != 0 || data[1] != 0 || data[2] != 1 ||
+            (data[7] & 0x80) == 0 || data[8] < 5 || data.Length < 9 + data[8]) return false;
+        bool hasDts = (data[7] & 0x40) != 0 && data[8] >= 10;
+        return Rewound(video, Timestamp(hasDts ? data[14..] : data[9..]));
+    }
+
     private TimeSpan ReadPts(Pes stream, ReadOnlySpan<byte> data, int headerEnd, bool isVideo, out TimeSpan? dts)
     {
         long pts = Timestamp(data[9..]);
         bool hasDts = isVideo && (data[7] & 0x40) != 0 && headerEnd >= 19;
         long decodeClock = hasDts ? Timestamp(data[14..]) : pts;
-        // Unwrap relative to this track for detection. DTS avoids ordinary video
-        // reordering; without DTS, allow a larger PTS reorder window.
-        long tolerance = stream.Marked ? 0 : 2 * ClockRate;
+        bool rewound = Rewound(stream, decodeClock);
         stream.Marked = false;
-        if (stream.LastClock is { } previous && Delta(decodeClock, previous) < -tolerance)
+        if (rewound)
         {
             epoch = null;
-            video.LastClock = audio.LastClock = null;
             Pes other = isVideo ? audio : video;
-            other.Clear();
-            other.Discontinuity = true;
+            if (isVideo || !PreserveRewoundVideoForOpus || AudioType != 0x06 || !PendingVideoRewound())
+                other.Clear();
+            video.LastClock = audio.LastClock = null;
+            // An audio rewind before the first video packet did not interrupt
+            // video. Preserve actual loss, including a damaged first packet.
+            other.Discontinuity |= isVideo || other.Sequence >= 0;
             TimelineReset?.Invoke();
         }
         stream.LastClock = stream.LastClock is { } last
@@ -362,13 +420,13 @@ internal sealed class TransportStreamReader(byte? videoTrackId = null, byte? aud
             Active = false;
         }
 
-        public void SetPid(int value, bool codecChanged)
+        public void SetPid(int value, bool codecChanged, bool preserveDiscontinuity = false)
         {
             if (Pid == value && !codecChanged)
                 return;
             Clear();
             Sequence = -1;
-            Discontinuity = Pid >= 0;
+            Discontinuity = Pid >= 0 || (preserveDiscontinuity && Discontinuity);
             LastClock = null;
             WasMarked = false;
             Marked = false;

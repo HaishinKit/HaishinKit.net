@@ -48,6 +48,24 @@ encoder for WHIP audio. Unless you register compatible codecs yourself, install
 creating sessions. Duplex audio specifically uses the libopus provider. Deploy
 libopus and, on macOS, the hkopus bridge when using that provider.
 
+WHEP starts H.264 decoding on an IDR picture with both SPS and PPS available
+in the media stream. Send them before the first slice, together or in separate
+frames. The receiver inserts only missing sets, keeping a leading access unit
+delimiter (AUD) first. At startup, WHEP skips IDR pictures that fail the
+[structural checks used for SRT recovery](ts-multitrack.md#selecting-tracks)
+and waits for another IDR. The decoder validates the slice contents.
+
+Run `dotnet run --project validation/rtmp-playback -- --whep-avc-recovery` to
+check the bytes and timestamps passed to a registered decoder without opening
+a network connection.
+
+WHEP copies each encoded frame before the native callback returns. The receive
+queue holds up to 96 audio and video frames combined. When full, it drops the
+oldest frame and increments `ReceiveQueueDrops`. The receiver can reuse the
+storage once decoding finishes or a frame is dropped. Run
+`dotnet run --project validation/rtmp-playback -c Release -- --whep-frame-queue`
+to check buffer reuse and cleanup locally.
+
 ## Migrating from the combined SDK
 
 - To enable all transports, reference HaishinKit.Streaming and call

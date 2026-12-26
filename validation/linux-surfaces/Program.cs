@@ -56,6 +56,11 @@ Require(!split.IsValidFor(chroma with { Size = size - 1 }) && !split.IsValidFor(
 Require(!(split with { UVOffset = 1 }).IsValidFor(chroma with { Size = size + 1 }));
 Require(!(split with { UVStride = uint.MaxValue - 1 }).IsValidFor(chroma with { Size = uint.MaxValue }));
 Require((split with { UVOffset = 8 }).IsValidFor(chroma with { Size = size + 8 }));
+if (args is ["--ownership-stub", var library])
+{
+    DmaBufOwnershipCheck.Run(library, l, p010);
+    return;
+}
 #if HAISHINKIT_VULKAN
 // Test the import and copy geometry without a Vulkan driver. Visible height
 // excludes the allocation's padding, and both offsets are object-relative.
@@ -124,9 +129,48 @@ if (!OperatingSystem.IsLinux())
     using var unavailableVpp = VideoCompositor.CreateHlg();
     var prepare = typeof(VideoCompositor).GetMethod("PrepareLinuxComposition",
         System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
-        .CreateDelegate<Func<int, int, bool, bool>>(unavailableVpp);
+        .CreateDelegate<Func<int, int, bool, GpuVideoDiagnostic?>>(unavailableVpp);
     Reject<PlatformNotSupportedException>(() => prepare(width, height, false));
-    Require(!prepare(width, height, false) && !prepare(width, height, true));
+    var cached = prepare(width, height, false);
+    Require(cached is { Stage: GpuVideoStage.Composition, Reason: GpuVideoFailure.Unsupported, Error: PlatformNotSupportedException }
+        && ReferenceEquals(cached, prepare(width, height, true)));
+
+    // Exercise the DMA-BUF route on a host where the platform guard fails before any handle access.
+    const System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+    var constructor = typeof(DmaBufFrame).GetConstructors(hidden).Single();
+    var empty = Activator.CreateInstance(constructor.GetParameters()[0].ParameterType, true);
+    using var dummyFrame = (DmaBufFrame)constructor.Invoke([empty, l, null]);
+    var compose = typeof(VideoCompositor).GetMethod("ComposeNativeCore",
+        System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.CreateDelegate<ComposeNative>();
+    using var nv12 = new VideoCompositor();
+    ReadOnlySpan<GpuVideoLayer> scene = [new(dummyFrame, 0, 0, width, height)];
+    const VideoSurfaceStorage dma = VideoSurfaceStorage.DmaBuf;
+    Require(compose(dma, width, height, scene, out var failure, nv12) == null &&
+        failure is { Stage: GpuVideoStage.Composition, Reason: GpuVideoFailure.Unsupported, Error: PlatformNotSupportedException } &&
+        failure.DeviceId == GpuVideoDevices.SelectedId);
+    Require(compose(dma, width, height, [default], out var invalidScene, nv12) == null &&
+        invalidScene is { Reason: GpuVideoFailure.Unsupported, Error: null });
+    long before = GC.GetAllocatedBytesForCurrentThread();
+    for (int i = 0; i < 1024; i++)
+        Require(compose(dma, width, height, scene, out var repeatedFailure, nv12) == null &&
+            ReferenceEquals(failure, repeatedFailure));
+    Require(GC.GetAllocatedBytesForCurrentThread() == before);
+    Require(compose(dma, width / 2, height, scene, out var resizedFailure, nv12) == null &&
+        resizedFailure?.Error is PlatformNotSupportedException && !ReferenceEquals(failure?.Error, resizedFailure.Error));
+    Require(compose(dma, width, height, scene, out var hlgFailure, unavailableVpp) == null &&
+        ReferenceEquals(cached, hlgFailure));
+    Console.WriteLine("PASS: cached VPP diagnostics, 0 B / 1024 frames and reset on resize.");
+
+    // A cached, unavailable scaling pool must keep its original diagnostic for subsequent pictures.
+    using var scaler = new GpuVideoScaler();
+    var scale = typeof(GpuVideoScaler).GetMethod("TryScale", hidden)!;
+    object?[] parameters = [dummyFrame, l.Width / 2, l.Height / 2, null];
+    Require(scale.Invoke(scaler, parameters) == null);
+    var initialFailure = parameters[3];
+    parameters[3] = null;
+    Require(initialFailure is GpuVideoDiagnostic { Stage: GpuVideoStage.Scaling, Error: PlatformNotSupportedException } &&
+        scale.Invoke(scaler, parameters) == null && ReferenceEquals(initialFailure, parameters[3]));
+    Console.WriteLine("PASS: failed DMA-BUF scaling pool preserves its initialization diagnostic.");
 }
 Console.WriteLine("PASS: render node, shared and separate DMA-BUF plane geometry, padding, pitch, truncation, overflow, socket and provider guards");
 NvencInputCheck.Routes();
@@ -423,21 +467,25 @@ if (args is ["--vpp"])
     for (int i = 0; i < size; i++) mask[i] = (byte)(i % 256);
     var masked = top with { X = -8, CornerRadius = 24, Alpha = mask, Opacity = 191 };
     Require(DmaBufVideoCompositor.CanCompose(width, height, [bottom, masked]));
-    using (var composed = compositor.TryCompose([bottom, masked]))
+    // Keep the rounded-corner compute path active while the same slot loses and regains alpha.
+    for (int pass = 0; pass < 3; pass++)
     {
+        byte[] plane = pass == 1 ? [] : mask;
+        using var composed = compositor.TryCompose([bottom, masked with { Alpha = plane }]);
         Require((composed != null) == compositor.SupportsCompute && capabilities.SupportsMasks == compositor.SupportsCompute);
         if (composed != null)
         {
             var expected = new byte[copy.Length];
             new Nv12Compositor().Compose(width, height,
                 [new(pixels, width, height, 0, 0, width, height),
-                 new(overlay, width, height, -8, 48, 160, 96, 191, mask) { CornerRadius = 24 }], expected);
+                 new(overlay, width, height, -8, 48, 160, 96, 191, plane) { CornerRadius = 24 }], expected);
             Require(composed.TryCopyTo(copy));
             for (int i = 0; i < copy.Length; i++) Require(Math.Abs(copy[i] - expected[i]) <= 1);
             if (requireVulkan && !compositor.UsedVulkan)
                 throw new InvalidDataException("Masked scene did not use Vulkan DMA-BUF. Use a bridge without OpenCL sharing.");
             if (requireSplit && (retained.UVObject == null || upper.UVObject == null || composed.UVObject == null))
                 throw new InvalidDataException("Expected two NV12 objects on both Vulkan inputs and output.");
+            if (pass < 2) continue;
             if (requireSplit) CheckTransport(composed, copy);
             if (compositor.UsedVulkan)
             {
@@ -579,9 +627,13 @@ player.Drain();
 Require(pictures == 48);
 Console.WriteLine("PASS: H.264 automatic playback on VA-API with DMA-BUF frames");
 
-static void CheckTransport(DmaBufFrame frame, byte[] expected)
+static void CheckTransport(DmaBufFrame source, byte[] expected)
 {
-    Require(frame.Layout.IsValidFor(frame.UVObject));
+    using var preview = new VideoPreviewOutput();
+    Require(preview.SubmitGpuVideo(TimeSpan.Zero, source) == GpuVideoSubmission.Accepted);
+    Require(preview.TryTake(out var owned, out var pixels, out var pts) && pixels == null && pts == TimeSpan.Zero);
+    using var frame = owned as DmaBufFrame ?? throw new InvalidDataException("Missing DMA-BUF preview.");
+    Require(frame.Layout == source.Layout && frame.UVObject == source.UVObject && frame.Layout.IsValidFor(frame.UVObject));
     DmaBufFrame Import()
     {
         using var yFd = frame.Export(0);
@@ -613,6 +665,9 @@ static void CheckTransport(DmaBufFrame frame, byte[] expected)
 
 [DllImport("libc")]
 static extern int socketpair(int domain, int type, int protocol, [Out] int[] sockets);
+
+delegate GpuVideoFrame? ComposeNative(VideoSurfaceStorage? storage, int width, int height,
+    ReadOnlySpan<GpuVideoLayer> layers, out GpuVideoDiagnostic? diagnostic, VideoCompositor? owner);
 
 sealed class SceneSink : IFormattedMediaMixerOutput, IGpuVideoOutput
 {

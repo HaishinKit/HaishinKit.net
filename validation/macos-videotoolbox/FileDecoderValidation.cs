@@ -12,24 +12,51 @@ static class FileDecoderValidation
         IVideoDecoder Create(VideoDecoderOutput output) => VideoCodecRegistry.Shared.CreateDecoder(VideoStreamCodec.H264AnnexB, output, "video-toolbox-file");
         var actual = new List<long>();
         ScreenFrame? retained = null; byte[]? original = null;
-        using (var decoder = Create((frame, pts, _) =>
+        using (var decoder = Create((frame, pts, duration) =>
         {
-            if (frame.Width != 160 || frame.Height != 96 || Math.Abs(frame.Pixels.Span[0] - 128) > 10)
+            if (duration != TimeSpan.Zero || frame.Width != 160 || frame.Height != 96 || Math.Abs(frame.Pixels.Span[0] - 128) > 10)
                 throw new IOException("Invalid file decoder image.");
             actual.Add(pts.Ticks);
             if (retained == null) { retained = frame; original = frame.Pixels.ToArray(); }
+            else if (frame.Pixels.Equals(retained.Pixels)) throw new IOException("Retained pixels were reused.");
         }))
         {
-            for (int run = 0; run < 2; run++)
+            try { decoder.Push([], TimeSpan.Zero); throw new IOException("Empty input accepted."); } catch (ArgumentException) { }
+            try { decoder.Push([0, 0, 1, 0x65, 0x80], TimeSpan.Zero); throw new IOException("Slice without headers accepted."); } catch (InvalidDataException) { }
+            decoder.Reset();
+
+            // Append a filler NAL above the LOH threshold without changing the decoded pictures.
+            var filler = new byte[96 * 1024];
+            filler[2] = 1; filler[3] = 12;
+            filler.AsSpan(4).Fill(0xff);
+            filler[^1] = 0x80;
+            var buffer = new byte[packets.Max(packet => packet.Length) + filler.Length + 2];
+            long Decode(ReadOnlySpan<byte> padding, bool explicitDts = true)
             {
                 actual.Clear();
-                for (int i = 0; i < packets.Length; i++) decoder.Push(packets[i], TimeSpan.FromTicks(i * 333333L));
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < packets.Length; i++)
+                {
+                    var packet = packets[i];
+                    var input = buffer.AsSpan(1, packet.Length + padding.Length);
+                    packet.CopyTo(input);
+                    padding.CopyTo(input[packet.Length..]);
+                    TimeSpan? dts = explicitDts ? TimeSpan.FromTicks((i - 1) * 333333L) : null;
+                    decoder.Push(input, TimeSpan.FromTicks(i * 333333L), dts);
+                    input.Clear();
+                }
                 decoder.Drain(); decoder.Drain();
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
                 if (!actual.SequenceEqual(Enumerable.Range(0, 24).Select(i => i * 333333L))) throw new IOException("Lost file decoder frames or PTS.");
                 if (!retained!.Pixels.Span.SequenceEqual(original)) throw new IOException("Retained frame was mutated.");
                 try { decoder.Push(packets[0], TimeSpan.Zero); throw new IOException("Push after Drain accepted."); } catch (InvalidOperationException) { }
                 decoder.Reset();
+                return allocated;
             }
+            Decode([], explicitDts: false); // Warm up the read buffer, output callback and list.
+            long regular = Decode([]), padded = Decode(filler);
+            Console.WriteLine($"File decoder managed bytes/frame: regular={regular / packets.Length}, padded={padded / packets.Length}");
+            if (padded > regular + 1024 * packets.Length) throw new IOException("File decoder allocations grew with input size.");
             decoder.Dispose();
             try { decoder.Reset(); throw new IOException("Reset after disposal accepted."); } catch (ObjectDisposedException) { }
         }

@@ -4,7 +4,7 @@ using SkiaSharp;
 
 namespace HaishinKit.Mixer.Screens;
 
-/// <summary>Transparent, bold text rendering supplied by the optional VisualSources assembly.</summary>
+/// <summary>Transparent, bold text rendering supplied by the optional HaishinKit.ScreenObjects.All assembly.</summary>
 public static class TextScreenObjectExtensions
 {
     extension(TextScreenObject)

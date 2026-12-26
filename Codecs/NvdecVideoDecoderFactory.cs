@@ -34,6 +34,16 @@ public sealed unsafe class NvdecVideoDecoderFactory(bool hlg) : IVideoDecoderFac
         return probe != null;
     }
 
+#if !WINDOWS
+    // Open locks the CUDA preference. Older bridges can still decode to host memory on the default GPU.
+    internal static bool HasPlaybackBridge() =>
+        NativeBridgeProbe.Inspect(Library, typeof(NvdecVideoDecoderFactory).Assembly, static bridge =>
+            bridge.HasExports(nameof(hk_nvdec_create), nameof(hk_nvdec_destroy),
+                nameof(hk_nvdec_push), nameof(hk_nvdec_next)) &&
+            (GpuVideoDevices.Preference is not { } binding ||
+                binding.HasCudaIdentity && bridge.HasExports("hk_cuda_select_adapter")));
+#endif
+
     public IVideoDecoder Create(VideoStreamCodec codec, VideoDecoderOutput output)
     {
         ArgumentNullException.ThrowIfNull(output);
@@ -59,7 +69,11 @@ public sealed unsafe class NvdecVideoDecoderFactory(bool hlg) : IVideoDecoderFac
 #endif
         try
         {
-            if (!GpuVideoDevices.ConfigureCuda()) return null;
+            if (GpuVideoDevices.CudaBindingError is { } error)
+            {
+                if (probe) return null;
+                throw new NotSupportedException("NVDEC could not bind the selected GPU through hkvideo_hw.", error);
+            }
             var handle = hlg ? hk_nvdec_create_hlg(format) : hk_nvdec_create(format);
             if (!handle.IsInvalid) return handle;
             handle.Dispose();
@@ -76,8 +90,9 @@ public sealed unsafe class NvdecVideoDecoderFactory(bool hlg) : IVideoDecoderFac
         NvdecVideoDecoderFactory? playback = null, GpuVideoDecoderOutput? gpu = null) : IVideoDecoder
     {
         private Handle handle = CreateHandle(codec, hlg);
+        private readonly AutomaticVideoDecoder.HostOutput host = new(output);
         private bool drained;
-        private TimeSpan? previous;
+        private DecodedFrameDuration duration;
 
         private static Handle CreateHandle(VideoStreamCodec codec, bool hlg) => Open(codec, hlg) ??
             throw new NotSupportedException($"NVDEC could not open {codec}. Check hkvideo_hw and the NVIDIA driver.");
@@ -88,7 +103,7 @@ public sealed unsafe class NvdecVideoDecoderFactory(bool hlg) : IVideoDecoderFac
             var next = CreateHandle(codec, hlg);
             handle.Dispose();
             handle = next;
-            previous = null;
+            duration = default;
             drained = false;
         }
 
@@ -173,14 +188,7 @@ public sealed unsafe class NvdecVideoDecoderFactory(bool hlg) : IVideoDecoderFac
                 writerSize = (frame.Width, frame.Height);
             }
             var image = hk_va_writer_fill(writer, &Fill, source, frame.Full, frame.Matrix == 1 ? 1 : 0, out var layout);
-            try
-            {
-                if (DmaBufFrame.Validate(image, layout, out var uvObject))
-                    return new DmaBufFrame(image, layout, uvObject);
-            }
-            catch { image.Dispose(); throw; }
-            image.Dispose();
-            return null;
+            return DmaBufFrame.TryAdopt(image, layout);
         }
 
         [UnmanagedCallersOnly]
@@ -240,23 +248,21 @@ public sealed unsafe class NvdecVideoDecoderFactory(bool hlg) : IVideoDecoderFac
                         (hlg && (f.Full != 0 || f.Matrix != 9)) || index >= 32)
                         throw new InvalidDataException("Unexpected NVDEC frame.");
                     var pts = TimeSpan.FromTicks(f.Pts);
-                    var duration = pts - previous.GetValueOrDefault(pts);
-                    if (duration.Ticks is <= 0 or > 2500000) duration = TimeSpan.FromSeconds(1d / 30);
-                    previous = pts;
                     if (pending?[index] is { } picture)
                     {
                         pending[index] = null;
-                        using (picture) gpu!(picture, pts, duration);
+                        using (picture) gpu!(picture, pts, duration.Next(pts));
                     }
                     else
                     {
                         if (f.Data == null) throw new InvalidDataException("Missing NVDEC frame.");
                         int size = Nv12Size.ByteCount(f.Width, f.Height) * (hlg ? 2 : 1);
-                        var pixels = new ReadOnlySpan<byte>(f.Data, size).ToArray();
+                        var pixels = host.Rent(size);
+                        new ReadOnlySpan<byte>(f.Data, size).CopyTo(pixels);
                         GC.KeepAlive(current);
                         if (!hlg) Nv12Color.ToLimitedBt601(pixels, f.Width, f.Width * f.Height, f.Full != 0, f.Matrix == 1);
                         var format = hlg ? VideoLayerFormat.P010HlgBt2020 : VideoLayerFormat.Nv12Bt601;
-                        output(new ScreenFrame(pixels, f.Width, f.Height) { Format = format }, pts, duration);
+                        host.Deliver(new ScreenFrame(pixels, f.Width, f.Height) { Format = format }, pts, duration.Next(pts));
                     }
                     index++;
                 }

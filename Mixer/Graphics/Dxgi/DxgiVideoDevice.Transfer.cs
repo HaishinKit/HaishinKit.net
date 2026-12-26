@@ -48,7 +48,7 @@ public sealed unsafe partial class DxgiVideoDevice
             fixed (byte* source = pixels)
                 ((delegate* unmanaged[Stdcall]<nint, nint, uint, nint, byte*, uint, uint, void>)Slot(context.Pointer, 48))(
                     context.Pointer, output.Pointer, 0, 0, source, (uint)(format == TextureP010 ? width * 2 : width), (uint)pixels.Length);
-            return Wrap(output, width, height, format);
+            return GpuVideoCounters.Uploaded(Wrap(output, width, height, format));
         }
     }
 
@@ -59,12 +59,12 @@ public sealed unsafe partial class DxgiVideoDevice
         // Some D3D11 drivers reject VIDEO_ENCODER on P010. Prefer the
         // encoder binding where available, but keep transfer textures usable.
         description.BindFlags = VideoEncoderBind | requiredBindings;
-        try { return AllocateTexture(description); }
+        try { return AllocateVideoTexture(description); }
         catch (ArgumentException) when (format == TextureP010)
         {
             description.BindFlags = requiredBindings;
         }
-        return AllocateTexture(description);
+        return AllocateVideoTexture(description);
     }
 
     // Check driver support before selecting a texture-input MFT. No pixels are
@@ -81,6 +81,12 @@ public sealed unsafe partial class DxgiVideoDevice
 
     private void Copy(nint destination, nint source) =>
         ((delegate* unmanaged[Stdcall]<nint, nint, nint, void>)Slot(context.Pointer, 47))(context.Pointer, destination, source);
+
+    private void CopyOnDevice(nint destination, nint source)
+    {
+        Copy(destination, source);
+        Interlocked.Increment(ref GpuVideoCounters.GpuCopies);
+    }
 
     internal void Readback(DxgiVideoFrame frame, Span<byte> pixels)
     {
@@ -143,7 +149,7 @@ public sealed unsafe partial class DxgiVideoDevice
             using var mutex = Query(shared.Pointer, MutexInterface);
             using var resource = Query(shared.Pointer, ResourceInterface);
             Acquire(mutex.Pointer, 0, 0);
-            try { Copy(shared.Pointer, frame.Pointer); }
+            try { CopyOnDevice(shared.Pointer, frame.Pointer); }
             finally { Publish(mutex.Pointer, 1); }
             nint handle;
             Check(((delegate* unmanaged[Stdcall]<nint, nint, uint, nint, nint*, int>)Slot(resource.Pointer, 13))(
@@ -193,7 +199,7 @@ public sealed unsafe partial class DxgiVideoDevice
             try
             {
                 Acquire(mutex.Pointer, 1, timeoutMilliseconds);
-                try { Copy(local.Pointer, pointer); }
+                try { CopyOnDevice(local.Pointer, pointer); }
                 finally { Publish(mutex.Pointer, 2); }
                 return Wrap(local, width, height, format);
             }
@@ -223,6 +229,7 @@ public sealed unsafe partial class DxgiVideoDevice
             uint* box = stackalloc uint[6] { (uint)left, (uint)top, 0, (uint)(left + width), (uint)(top + height), 1 };
             ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, uint, nint, uint, uint*, void>)Slot(context.Pointer, 46))(
                 context.Pointer, local.Pointer, 0, 0, 0, 0, texture, index, box);
+            Interlocked.Increment(ref GpuVideoCounters.GpuCopies);
             return Wrap(local, width, height, format);
         }
     }

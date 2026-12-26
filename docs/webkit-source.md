@@ -23,24 +23,24 @@ string status = source.Status;
 
 A source defaults to a nonpersistent website data store isolated from the user's browser.
 An optional `WebViewCaptureOptions` argument enables a dedicated WebKit-managed
-persistent store by ID on macOS 14+. See [browser settings](../Mixer/Screens/VisualSources/README.md#browser-settings).
+persistent store by ID on macOS 14+. See [browser settings](../Mixer/Screens/All/README.md#browser-settings).
 Rebuild libhkwebkit for the configured entry point. URLs/CSS are not placed on the command line or
 included in error status. The source captures video only: audio, input interaction,
 downloads, popups, file upload, dialogs, credential prompts and media capture are
 not provided. TLS uses WebKit's standard certificate validation.
 
-The managed and native policies retain Studio's restrictions: remote sources
-use HTTPS and cannot navigate to literal loopback origins; local HTTP(S) sources
-stay within the exact scheme, host and port. Content rules also restrict
-subresources and WebSockets. This is a bounded overlay source, not a general
-network sandbox or protection against arbitrary DNS changes. `IsNavigationAllowed`
-exposes the managed policy without starting WebKit.
+`IsNavigationAllowed` checks the [shared browser URL policy](../Mixer/Screens/All/README.md#browser-settings)
+without starting WebKit. It rejects relative URLs and embedded credentials
+in either the source or the destination. WebKit also checks navigation
+natively and applies content rules to subresources and WebSockets.
+These checks cannot protect against arbitrary DNS changes.
 
 URL length is limited to 4096 characters, CSS to 16384. Dimensions are clamped to
 32–1280 by 32–720. Up to four SDK source workers are active; additional instances
 wait for a slot and can be cancelled while waiting. Native snapshots run about
-five times per second by default, while managed polling copies only new frames. Partial
-alpha is unpremultiplied before conversion to the mixer's frame format. Offscreen
+five times per second by default, while managed polling copies only new frames.
+The converter unpremultiplies partial-alpha colors as it reads BGRA pixels and
+writes the frame's own NV12 and optional alpha planes in one pass. Offscreen
 render windows never become key. Disposal releases views and temporary content
 rule directories; `ActiveCount` is diagnostic and includes closing native views.
 

@@ -1,5 +1,4 @@
 #if !WINDOWS
-using System.Buffers;
 using System.Runtime.InteropServices;
 using HaishinKit.Mixer.Video;
 using Microsoft.Win32.SafeHandles;
@@ -28,34 +27,44 @@ public sealed unsafe class AppleVideoFrame : GpuVideoFrame
         }
     }
 
-    internal static bool TrySelectMetalDevice(ulong id)
-    {
-        try { return SelectMetalDevice(id) != 0; }
-        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
-        { return false; }
-    }
+    internal static bool TrySelectMetalDevice(ulong id) => SelectMetalDevice(id) != 0;
 
     internal SafeHandle Image { get; }
-    private static readonly Lazy<bool> Supported = new(() =>
+    private static readonly Lazy<Exception?> initialization = new(() =>
     {
-        if (!OperatingSystem.IsMacOS()) return false;
+        if (!OperatingSystem.IsMacOS()) return new PlatformNotSupportedException("Metal requires macOS.");
         GpuVideoDevices.Bind();
-        try { return IsSupportedNative() != 0; }
+        try { return IsSupportedNative() != 0 ? null : new InvalidOperationException("Metal could not initialize the surface mixer."); }
         catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
-        { return false; }
+        { return e; }
     });
+
+    internal static Exception? InitializationError => initialization.Value;
+
+    // Asking the native surface mixer to initialize here would lock the Metal preference.
+    internal static bool HasPlaybackSupport(NativeBridgeProbe bridge) =>
+        (!initialization.IsValueCreated || IsSupported) && bridge.HasExports(
+            "hk_vt_surface_supported", "hk_vt_surface_retain", "hk_vt_surface_release", "hk_vt_surface_read");
 
     /// <summary>Requires the surface bridge and a Metal compute device. Query on a worker thread.</summary>
-    public static bool IsSupported => Supported.Value;
+    public static bool IsSupported => InitializationError == null;
 
-    private static readonly Lazy<bool> Scenes = new(() =>
+    private static readonly Lazy<GpuVideoDiagnostic?> scenes = new(() =>
     {
-        if (!IsSupported) return false;
-        try { return ScenesSupportedNative() != 0; }
-        catch (EntryPointNotFoundException) { return false; } // Earlier bridges support only rectangular NV12.
+        if (InitializationError is { } error)
+            return GpuVideoDiagnostic.From(GpuVideoStage.Initialization, error, GpuVideoDevices.SelectedId);
+        Exception failure;
+        try
+        {
+            if (ScenesSupportedNative() != 0) return null;
+            failure = new NotSupportedException("Metal scene composition is unavailable.");
+        }
+        catch (EntryPointNotFoundException missing) { failure = missing; } // Older bridges support only rectangular NV12.
+        return GpuVideoDiagnostic.From(GpuVideoStage.Composition, failure, GpuVideoDevices.SelectedId);
     });
 
-    internal static bool SupportsScenes => Scenes.Value;
+    internal static GpuVideoDiagnostic? SceneDiagnostic => scenes.Value;
+    internal static bool SupportsScenes => SceneDiagnostic == null;
 
     internal AppleVideoFrame(nint image, int width, int height, VideoLayerFormat format)
         : base(width, height, format, VideoSurfaceStorage.IOSurface)
@@ -76,6 +85,7 @@ public sealed unsafe class AppleVideoFrame : GpuVideoFrame
 
     internal AppleVideoFrame CreatePreview()
     {
+        GpuVideoDevices.Bind();
         var curves = PreviewCurves.Value;
         fixed (byte* data = curves)
             return new(PreviewNative(Image, data, curves.Length), Width, Height, VideoLayerFormat.Nv12Bt601);
@@ -86,7 +96,8 @@ public sealed unsafe class AppleVideoFrame : GpuVideoFrame
     public override bool TryCopyTo(Span<byte> destination)
     {
         if (destination.Length < ByteCount) return false;
-        fixed (byte* output = destination) return ReadNative(Image, output, destination.Length) != 0;
+        fixed (byte* output = destination)
+            return GpuVideoCounters.Readback(ReadNative(Image, output, destination.Length) != 0);
     }
 
     public override void Dispose() => Image.Dispose();
@@ -108,7 +119,8 @@ public sealed unsafe class AppleVideoFrame : GpuVideoFrame
         bool hlg = format == VideoLayerFormat.P010HlgBt2020;
         if (pixels.Length != width * height * 3 / (hlg ? 1 : 2)) throw new ArgumentException("Invalid frame size.", nameof(pixels));
         fixed (byte* data = pixels)
-            return new(UploadNative(width, height, hlg ? 1 : 0, data, pixels.Length), width, height, format);
+            return GpuVideoCounters.Uploaded(new AppleVideoFrame(
+                UploadNative(width, height, hlg ? 1 : 0, data, pixels.Length), width, height, format));
     }
 
     /// <summary>Composes 1–128 even-aligned NV12 layers on Metal. Full-size opaque single layers, including P010, are retained directly.</summary>
@@ -123,9 +135,8 @@ public sealed unsafe class AppleVideoFrame : GpuVideoFrame
         var output = hlg ? VideoLayerFormat.P010HlgBt2020 : VideoLayerFormat.Nv12Bt601;
         Validate(width, height, output);
         if (layers.Length is < 1 or > 128) throw new ArgumentOutOfRangeException(nameof(layers));
-        if (layers.Length == 1 && layers[0] is { Frame: AppleVideoFrame single, X: 0, Y: 0, Opacity: 255, HasMask: false } top &&
-            top.Format == single.Format && (!hlg || single.Format == output) &&
-            single.Width == width && single.Height == height && top.DrawWidth == width && top.DrawHeight == height)
+        if (layers.Length == 1 && layers[0].Frame is AppleVideoFrame single &&
+            layers[0].Format == single.Format && (!hlg || single.Format == output) && layers[0].IsOpaqueCanvas(width, height))
             return single.Retain();
 
         bool scene = hlg;
@@ -139,23 +150,19 @@ public sealed unsafe class AppleVideoFrame : GpuVideoFrame
             if (layer.HasMask) Validate(layer.MaskWidth, layer.MaskHeight, frame.Format);
             scene |= layer.HasMask;
         }
-        if (scene && !SupportsScenes)
-            throw new NotSupportedException("The Metal bridge does not support masks or HLG composition.");
+        if (scene && SceneDiagnostic is { } failure)
+            throw new NotSupportedException("The Metal bridge does not support masks or HLG composition.", failure.Error);
 
-        // Match the CPU's opaque P010 shortcut. A YUV → RGB → YUV round trip can clip valid
-        // code values for saturated colors, even when this layer completely hides the scene.
-        if (hlg && layers[^1] is { Frame: AppleVideoFrame foreground, Format: VideoLayerFormat.P010HlgBt2020,
-            X: 0, Y: 0, Opacity: 255, HasMask: false } opaque && foreground.Width == width && foreground.Height == height &&
-            opaque.DrawWidth == width && opaque.DrawHeight == height)
-            return foreground.Retain();
+        if (hlg && layers[^1].IsOpaqueHlgCanvas(width, height))
+            return ((AppleVideoFrame)layers[^1].Frame).Retain();
 
         // Preserve the five-integer ABI for unmasked SDR. The extended layout matches composeScene in Surfaces.swift.
-        int stride = scene ? 10 : 5;
+        int stride = scene ? 10 : NativeCompositionLayers.RectLength;
         nint* images = stackalloc nint[layers.Length];
         nint* masks = stackalloc nint[layers.Length];
         int* layout = stackalloc int[layers.Length * stride];
-        MemoryHandle[]? pins = null;
-        int retained = 0, pinned = 0;
+        var pins = new NativeCompositionLayers(layers.Length);
+        int retained = 0;
         try
         {
             for (int i = 0; i < layers.Length; i++)
@@ -164,18 +171,13 @@ public sealed unsafe class AppleVideoFrame : GpuVideoFrame
                 images[i] = RetainNative(((AppleVideoFrame)layer.Frame).Image);
                 retained++;
                 int* rect = layout + i * stride;
-                rect[0] = layer.X; rect[1] = layer.Y; rect[2] = layer.DrawWidth; rect[3] = layer.DrawHeight; rect[4] = layer.Opacity;
+                NativeCompositionLayers.WriteRect(rect, layer);
                 if (!scene) continue;
                 rect[5] = layer.MaskWidth; rect[6] = layer.MaskHeight; rect[7] = BitConverter.SingleToInt32Bits(layer.EffectiveRadius);
                 rect[8] = (int)layer.Format; rect[9] = layer.Alpha.Length;
-                masks[i] = 0;
-                if (!layer.Alpha.IsEmpty)
-                {
-                    pins ??= ArrayPool<MemoryHandle>.Shared.Rent(layers.Length);
-                    pins[pinned] = layer.Alpha.Pin();
-                    masks[i] = (nint)pins[pinned++].Pointer;
-                }
+                masks[i] = (nint)pins.PinAlpha(i, layer.Alpha);
             }
+            GpuVideoDevices.Bind();
             nint image = scene ? ComposeSceneNative(width, height, hlg ? 1 : 0, layers.Length, images, layout, masks)
                                : ComposeNative(width, height, layers.Length, images, layout);
             return new(image, width, height, output);
@@ -183,11 +185,7 @@ public sealed unsafe class AppleVideoFrame : GpuVideoFrame
         finally
         {
             for (int i = 0; i < retained; i++) ReleaseNative(images[i]);
-            if (pins != null)
-            {
-                for (int i = 0; i < pinned; i++) pins[i].Dispose();
-                ArrayPool<MemoryHandle>.Shared.Return(pins, clearArray: true);
-            }
+            pins.Dispose();
         }
     }
 

@@ -58,7 +58,7 @@ public sealed unsafe partial class VulkanVideoCompositor
     {
         lock (gate)
         {
-            if (failed || disposed) return false;
+            if (Unavailable || disposed) return false;
             if (!sharedMemory)
             {
                 // Older pixelforge bridges did not enable external memory.
@@ -109,7 +109,7 @@ public sealed unsafe partial class VulkanVideoCompositor
 
         internal bool Available
         {
-            get { lock (Owner.gate) return !closed && !Owner.failed && !Owner.disposed; }
+            get { lock (Owner.gate) return !closed && !Owner.Unavailable && !Owner.disposed; }
         }
 
         internal bool TryWrite(Picture source)
@@ -117,15 +117,14 @@ public sealed unsafe partial class VulkanVideoCompositor
             lock (Owner.gate)
             {
                 ObjectDisposedException.ThrowIf(closed || source.IsClosed, this);
-                if (source.Owner != Owner || Owner.failed || Owner.disposed ||
+                if (source.Owner != Owner || Owner.Unavailable || Owner.disposed ||
                     source.Width > width || source.Height > height) return false;
                 try
                 {
                     Owner.DispatchTransform(Owner.conversion, source.Buffer, buffer, (uint)source.Width, (uint)source.Height, width, height, true);
                     return true;
                 }
-                catch (Exception error) when (GpuVideoCapabilities.Recoverable(error) ||
-                    error is Silk.NET.Core.Loader.SymbolLoadingException)
+                catch (Exception error) when (OptionalVulkan.Recoverable(error))
                 {
                     Owner.failed = true;
                     return false;
@@ -139,9 +138,9 @@ public sealed unsafe partial class VulkanVideoCompositor
             {
                 if (closed) return;
                 closed = true;
-                buffer.Dispose();
+                try { Owner.ReleaseBuffer(buffer, duringDispose: true); }
+                finally { Owner.ReleaseReference(); }
             }
-            Owner.ReleaseReference();
         }
 
         [DllImport("libc", EntryPoint = "close")] private static extern int Close(int fd);

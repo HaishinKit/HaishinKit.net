@@ -296,15 +296,42 @@ void hk_audio_stop(struct audio *a)
     pw_thread_loop_unlock(a->loop);
 }
 
-int hk_audio_transfer(struct audio *a, uint8_t *pcm, int frames)
+static int transfer(struct audio *a, uint8_t *pcm, int frames, int timeout_ms)
 {
+    int result = 0;
     pw_thread_loop_lock(a->loop);
     while (frames > 0 && !a->stopped) {
         uint32_t n = move_pcm(a, pcm, frames, a->playback);
-        if (!n) pw_thread_loop_wait(a->loop);
+        if (!n && timeout_ms > 0) {
+            // Reuse the same deadline across signals until the queue actually drains.
+            struct timespec deadline;
+            pw_thread_loop_get_time(a->loop, &deadline, (int64_t)timeout_ms * SPA_NSEC_PER_MSEC);
+            while (!a->stopped && a->count == CAPACITY) {
+                int error = pw_thread_loop_timed_wait_full(a->loop, &deadline);
+                if (error < 0 && !a->stopped && a->count == CAPACITY) {
+                    result = error == -ETIMEDOUT ? -2 : -1;
+                    break;
+                }
+            }
+            if (result) break;
+        } else if (!n) {
+            pw_thread_loop_wait(a->loop);
+        }
         frames -= n;
         pcm += n * FRAME_BYTES;
     }
     pw_thread_loop_unlock(a->loop);
-    return frames == 0;
+    return frames == 0 ? 1 : result;
+}
+
+int hk_audio_transfer(struct audio *a, uint8_t *pcm, int frames)
+{
+    return transfer(a, pcm, frames, 0);
+}
+
+// 1 complete, 0 stopped, -2 output stalled, -1 other failure.
+int hk_audio_write(struct audio *a, uint8_t *pcm, int frames, int timeout_ms)
+{
+    if (!a->playback || timeout_ms <= 0) return -1;
+    return transfer(a, pcm, frames, timeout_ms);
 }

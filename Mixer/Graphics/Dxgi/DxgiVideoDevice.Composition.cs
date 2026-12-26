@@ -7,7 +7,7 @@ public sealed partial class DxgiNv12Frame
 {
     /// <summary>Checks layer geometry and device ownership. Shader and texture support are checked on first use.</summary>
     public static bool CanCompose(int width, int height, ReadOnlySpan<GpuVideoLayer> layers)
-        => DxgiVideoDevice.CanBlend(width, height, layers, hlg: false);
+        => GpuVideoCapabilities.CanCompose(width, height, layers);
 
     /// <summary>Composes borrowed NV12 textures in layer order without a CPU readback.
     /// Returns a new owned encoder texture. Inputs must remain live until the call returns.</summary>
@@ -22,17 +22,6 @@ public sealed partial class DxgiNv12Frame
 public sealed unsafe partial class DxgiVideoDevice
 {
     private DxgiBlend? blend, hlgBlend;
-
-    internal static bool CanBlend(int width, int height, ReadOnlySpan<GpuVideoLayer> layers, bool hlg)
-    {
-        if (width is < 2 or > 8192 || height is < 2 or > 8192 || ((width | height) & 1) != 0 ||
-            layers.Length is < 1 or > 128 || layers[0].Frame is not DxgiVideoFrame first) return false;
-        foreach (ref readonly var layer in layers)
-            if (layer.Frame is not DxgiVideoFrame frame || !frame.IsOnDevice(first.Owner) ||
-                frame.Width > 8192 || frame.Height > 8192 || layer.DrawWidth > 8192 ||
-                layer.DrawHeight > 8192 || !layer.IsValid(hlg)) return false;
-        return true;
-    }
 
     private long retryColorAt;
 
@@ -346,6 +335,7 @@ public sealed unsafe partial class DxgiVideoDevice
                     if (source.Pointer != previous)
                     {
                         copy(ctx, input.Texture!.Pointer, 0, 0, 0, 0, source.Pointer, 0, 0);
+                        Interlocked.Increment(ref GpuVideoCounters.GpuCopies);
                         previous = source.Pointer;
                     }
                     data[0] = visible ? layer.X : 0;
@@ -390,6 +380,9 @@ public sealed unsafe partial class DxgiVideoDevice
             writeChroma?.Dispose();
             curves?.Dispose();
             toneMap?.Dispose();
+            bgra?.Dispose();
+            bgraHlg?.Dispose();
+            completed?.Dispose();
             convert?.Dispose();
             constants.Dispose();
             shader.Dispose();

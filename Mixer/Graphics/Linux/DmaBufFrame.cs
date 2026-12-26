@@ -63,7 +63,10 @@ public sealed unsafe class DmaBufFrame : GpuVideoFrame
         try
         {
             VaapiDevice.Configure();
-            if (hk_va_surface_abi() != sizeof(DmaBufLayout)) throw new NotSupportedException("DMA-BUF layout mismatch.");
+            int size = hk_va_surface_abi();
+            if (size != sizeof(DmaBufLayout))
+                throw new NotSupportedException("DMA-BUF layout mismatch.",
+                    new BadImageFormatException($"hkvaapi reported {size} bytes for a {sizeof(DmaBufLayout)}-byte layout."));
             _ = splitNv12.Value;
         }
         catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
@@ -77,16 +80,32 @@ public sealed unsafe class DmaBufFrame : GpuVideoFrame
 
     public DmaBufObject? UVObject { get; }
 
-    internal static bool Validate(Handle image, DmaBufLayout layout, out DmaBufObject? uvObject)
+    // Consumes one native reference. Only a completed frame takes ownership,
+    // even when the bridge throws while describing the UV object.
+    internal static DmaBufFrame? TryAdopt(Handle image, in DmaBufLayout layout,
+        VideoLayerFormat? expectedFormat = null, (int Width, int Height)? expectedSize = null)
     {
-        uvObject = null;
-        if (image.IsInvalid) return false;
-        if (SupportsPlaneObjects(layout.Format))
+        DmaBufFrame? frame = null;
+        try
         {
-            uint size = hk_va_surface_uv_object(image, out ulong modifier);
-            if (size != 0) uvObject = new(size, modifier);
+            if (image.IsInvalid) return null;
+            DmaBufObject? uvObject = null;
+            if (SupportsPlaneObjects(layout.Format))
+            {
+                uint size = hk_va_surface_uv_object(image, out ulong modifier);
+                if (size != 0) uvObject = new(size, modifier);
+            }
+            if (!layout.IsValidFor(uvObject) ||
+                expectedFormat is { } format && layout.Format != format ||
+                expectedSize is { } dimensions && (layout.Width, layout.Height) != dimensions)
+                return null;
+            frame = new DmaBufFrame(image, layout, uvObject);
+            return frame;
         }
-        return layout.IsValidFor(uvObject);
+        finally
+        {
+            if (frame == null) image.Dispose();
+        }
     }
 
     internal DmaBufFrame(Handle image, DmaBufLayout layout, DmaBufObject? uvObject = null)
@@ -168,9 +187,7 @@ public sealed unsafe class DmaBufFrame : GpuVideoFrame
         CheckSocket(connectedSeqpacket);
         RequireBridge();
         var image = hk_va_surface_receive(connectedSeqpacket.SafeHandle, out var layout);
-        if (Validate(image, layout, out var uvObject)) return new DmaBufFrame(image, layout, uvObject);
-        image.Dispose();
-        throw new IOException("No valid, importable DMA-BUF packet available.");
+        return TryAdopt(image, layout) ?? throw new IOException("No valid, importable DMA-BUF packet available.");
     }
 
     [DllImport(Library)] static extern int hk_va_surface_send(Handle image, SafeSocketHandle socket);
@@ -182,7 +199,7 @@ public sealed unsafe class DmaBufFrame : GpuVideoFrame
     {
         if (destination.Length < ByteCount) return false;
         fixed (byte* output = destination)
-            return hk_va_surface_copy(Image, output, destination.Length) == 0;
+            return GpuVideoCounters.Readback(hk_va_surface_copy(Image, output, destination.Length) == 0);
     }
 
     public override void Dispose() => Image.Dispose();
