@@ -45,3 +45,25 @@ tag or replace a package. Correct the source and release a new version.
 If only attachment failed, check existing release assets against the manifest
 and upload missing files from the run artifact. The manifest contains hashes
 of the original archives. NuGet.org adds a signature to its downloads.
+
+## Publish the API reference
+
+[Publish .NET documentation](../.github/workflows/documentation.yml) runs on tag
+creation. Create one tag at a time, using the exact SDK version on `main`.
+For example, `0.1.0` builds the tagged sources with DocFX and publishes to
+[net/0.1.0/](https://docs.haishinkit.com/net/0.1.0/). The newest stable version
+also updates [net/latest/](https://docs.haishinkit.com/net/latest/).
+Previews keep their own URLs. NuGet publishing still requires a published Release.
+
+Before the first tag, add a dedicated write-enabled deploy key to
+`HaishinKit/docs.haishinkit.com` and store its private key as the Actions
+secret `SSH_PRIVATE_KEY` in `HaishinKit/HaishinKit.net`. Restrict tag creation
+and workflow changes to trusted maintainers. Only the publication job uses
+the key. It updates the `net/` subtree on the documentation repository's `main`.
+
+To retry after a failed build or a concurrent documentation push, run
+**Publish .NET documentation** manually from `main` with the existing tag.
+The workflow checks that the tag points into the history of `main` and matches
+`HaishinKitPackageVersion`. It never moves the tag or publishes packages.
+For local checks, [generate the reference](sdk-guide.md#generate-the-api-reference-locally)
+and run `ruby validation/docs/publish_test.rb`.

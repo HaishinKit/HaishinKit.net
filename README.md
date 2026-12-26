@@ -8,7 +8,7 @@
 A C# SDK for capturing, mixing, recording and streaming live audio and video
 on **Windows, Linux and macOS**.
 
-[Sample app](exsample/README.md) · [SDK guide](docs/sdk-guide.md) · [Releases](https://github.com/HaishinKit/HaishinKit.net/releases)
+[Sample app](exsample/README.md) · [SDK guide](docs/sdk-guide.md) · [API reference](https://docs.haishinkit.com/net/latest/) · [Releases](https://github.com/HaishinKit/HaishinKit.net/releases)
 
 ## 🎨 Features
 

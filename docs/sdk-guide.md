@@ -1817,7 +1817,7 @@ Independent encoders/files and publishing queues can use [bounded mixer transfer
 
 ## Generate the API reference locally
 
-With the .NET 10 SDK on Windows, run these commands from the repository root.
+With the .NET 10 SDK, run these commands from the repository root.
 
 ```powershell
 dotnet tool restore

@@ -1,6 +1,6 @@
 # HaishinKit for .NET API Reference
 
-Browse the HaishinKit API reference for .NET 10 on Windows starting
+Browse the HaishinKit API reference for .NET 10 starting
 with the [HaishinKit.Mixer namespace](xref:HaishinKit.Mixer). Use the sidebar
 to find other namespaces and types.
 
