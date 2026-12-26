@@ -61,17 +61,6 @@ standalone packages together.
 3. Use the same version for all HaishinKit packages, restore and rebuild the app.
    The types keep their names and namespaces but now live in separate assemblies.
 
-## Check the application
-
-In a Studio checkout that supports the 15-package feed, run the following with the absolute feed path.
-Studio reads the manifest and verifies the local archives before restoring.
-Append `--native` to exercise software codecs and capture settings on a host
-with the required libraries. Other hosts still need their own runtime tests.
-
-```sh
-bash desktop/Validation/nuget/run.sh /absolute/path/to/feed
-```
-
 ## Individual development feeds
 
 The original scripts still accept a feed directory and optional version.

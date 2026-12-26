@@ -63,18 +63,9 @@ The [ScreenObjects.All project](../Mixer/Screens/All/HaishinKit.ScreenObjects.Al
 - **Windows** embeds `lottie_light.min.js` 5.13.0. Keep [lottie-web's MIT notice](../Mixer/Screens/Lottie/Assets/lottie-web.LICENSE) in the package and published assets. [Microsoft.Web.WebView2 1.0.4022.49](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4022.49) supplies SDK files. Keep its `LICENSE.txt` and `NOTICE.txt` when redistributing the corresponding bits. Review [WebView2 Runtime deployment](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) separately for a bootstrapper, installer or fixed runtime.
 - **Portable** references `Microsoft.Playwright` 1.66.0. Inspect the publish directory for the [MIT .NET binding](https://github.com/microsoft/playwright-dotnet/blob/main/LICENSE), the [Apache-2.0 Playwright driver](https://github.com/microsoft/playwright/blob/main/LICENSE), Node.js and their third-party notices. The package includes `.playwright/node/LICENSE`, `.playwright/package/{LICENSE,NOTICE,ThirdPartyNotices.txt}` and individual `.LICENSE` files under `.playwright/package/lib/`. Review each browser build separately if delivered with the app.
 
-## Local bundles and Studio
+## Local bundles
 
 The Windows `HaishinKit.csharp.Local` and [Linux `HaishinKit.csharp.Linux.Local`](linux-package.md) feeds are separate all-in-one development artifacts. The [Windows pack rules](../HaishinKit.csharp.csproj) take native DLLs and notice files from a local directory. The [Linux rules](../scripts/Pack-LocalLinux.targets) include `libhkopenh264.so`, `libhkv4l2.so` and any staged `extra/*.so`. Check external dependencies and notices for every extra file. Exclude these local artifacts from the modular release set.
-
-Studio has its own release inventory. The following versions come from the desktop build recipes and may differ from deployed binaries. They are not SDK version constraints.
-
-| Studio input | What to verify in the finished application |
-| --- | --- |
-| `desktop/HaishinStudio.csproj` | Include notices for the resolved SDK, Avalonia Desktop and Fluent 12.2.1, Material.Icons.Avalonia 3.0.2 and icon data, SharpGLTF.Core 1.0.7, Silk.NET.Vulkan 2.22.0, transitive packages and bundled .NET or ASP.NET Core runtimes. |
-| Windows `desktop/build-codecs.ps1` | Check libaom 3.12.1, SRT 1.5.6, libdatachannel 0.25.0, Opus 1.6.1, external VPX, mbed TLS, RNNoise and optional Vulkan or NVIDIA bridges. Match packaged notices and source access instructions to the files actually installed. |
-| macOS `desktop/Packaging/macOS/` | `Build-PortableRuntime.py` selects Opus 1.6.1, SRT 1.5.7, OpenSSL 3.5.9 and libdatachannel 0.25.0 with pinned submodules. `Build-VideoCodecs.py` selects libaom 3.12.1 and libvpx 1.16.0. Verify `PAG-Licenses` copied by `desktop/Platforms/MacOS/build-media.sh` for the static libpag 4.5.106 XCFramework, native notices, the optional Vulkan distribution, and runtime texts collected by `Copy-RuntimeLicenses.rb`. |
-| Linux desktop deployment | Separate system-installed packages from shared libraries or bridges shipped with Studio. Capture the linked dependencies and provenance for each supported distro and architecture. |
 
 ## Release checklist
 

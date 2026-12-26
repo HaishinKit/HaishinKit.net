@@ -227,7 +227,7 @@ dotnet run --project validation/video-compositor -c Release -p:HaishinKitEnableV
 dotnet run --project validation/linux-vulkan -c Release -p:HaishinKitEnableVulkan=true
 ```
 
-Run these checks locally on each target OS. CI is disabled for this private repository. Native codec, GPU and device tests need suitable hosts. A cross-build only checks compilation.
+Run these checks locally on each target OS. Native codec, GPU and device tests need suitable hosts. A cross-build only checks compilation.
 
 The `--video-cancellation` check exercises RTMP, SRT and WHEP with synchronous
 test decoders. The WHEP cases feed AVC, VP8 and VP9 frames directly into the
