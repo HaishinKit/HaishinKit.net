@@ -40,8 +40,10 @@ public sealed class VirtualCameraOutput : IFormattedMediaMixerOutput, IDisposabl
     readonly AutoResetEvent wake = new(false);
     readonly CancellationTokenSource stop = new();
     readonly Task worker;
-    readonly byte[] latest;
+    byte[] latest;
     readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly TaskCompletionSource released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    int remainingUsers = 2; // The worker and the first caller of Dispose.
     bool fresh;
     int disposed, connected;
     long written, dropped;
@@ -72,7 +74,7 @@ public sealed class VirtualCameraOutput : IFormattedMediaMixerOutput, IDisposabl
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         if (LastError is { } failure) throw new IOException("Virtual camera output failed.", failure);
-        if (nv12.Length != latest.Length) throw new ArgumentException("Unexpected NV12 frame size.", nameof(nv12));
+        if (nv12.Length != Format.FrameBytes) throw new ArgumentException("Unexpected NV12 frame size.", nameof(nv12));
         if (!Monitor.TryEnter(gate)) { Interlocked.Increment(ref dropped); return false; }
         try
         {
@@ -90,7 +92,7 @@ public sealed class VirtualCameraOutput : IFormattedMediaMixerOutput, IDisposabl
             using var connection = connector.Open(Format, token);
             token.ThrowIfCancellationRequested();
             Volatile.Write(ref connected, 1); ready.TrySetResult();
-            var pixels = new byte[latest.Length]; bool haveFrame = false;
+            var pixels = new byte[Format.FrameBytes]; bool haveFrame = false;
             long last = 0;
             WaitHandle[] waits = [token.WaitHandle, wake];
             while (true)
@@ -106,7 +108,13 @@ public sealed class VirtualCameraOutput : IFormattedMediaMixerOutput, IDisposabl
                 lock (gate)
                 {
                     if (disposed != 0) break;
-                    if (fresh) { latest.CopyTo(pixels, 0); fresh = false; haveFrame = true; }
+                    if (fresh)
+                    {
+                        // Only return the previous buffer to producers once the synchronous write has finished.
+                        (latest, pixels) = (pixels, latest);
+                        fresh = false;
+                        haveFrame = true;
+                    }
                     else if (!haveFrame || !connection.RepeatLastFrame) continue;
                 }
                 if (connection.Write(pixels, token)) Interlocked.Increment(ref written);
@@ -116,7 +124,11 @@ public sealed class VirtualCameraOutput : IFormattedMediaMixerOutput, IDisposabl
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { ready.TrySetCanceled(); }
         catch (Exception failure) { Volatile.Write(ref error, failure); ready.TrySetException(failure); _ = ready.Task.Exception; }
-        finally { Volatile.Write(ref connected, 0); }
+        finally
+        {
+            Volatile.Write(ref connected, 0);
+            ReleaseWaitHandles();
+        }
     }
     void IMediaMixerOutput.OnVideo(TimeSpan time, ReadOnlySpan<byte> nv12, int width, int height)
     {
@@ -127,12 +139,36 @@ public sealed class VirtualCameraOutput : IFormattedMediaMixerOutput, IDisposabl
         catch (ObjectDisposedException) when (Volatile.Read(ref disposed) != 0) { }
     }
     void IFormattedMediaMixerOutput.OnAudio(TimeSpan time, ReadOnlySpan<short> pcm, MixerAudioFormat format) { }
+    /// <summary>Detaches the output and requests cancellation without waiting for the worker.</summary>
+    /// <exception cref="AggregateException">A cancellation callback failed. Cleanup still runs.</exception>
     public void Dispose()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-        mixer?.UnregisterOutput(this); stop.Cancel(); wake.Set();
-        _ = worker.ContinueWith(_ => { wake.Dispose(); stop.Dispose(); }, CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        mixer?.UnregisterOutput(this);
+        mixer = null;
+        // The worker waits on the token's handle, which is signalled before callbacks run.
+        try { stop.Cancel(); }
+        finally { ReleaseWaitHandles(); }
     }
-    public async ValueTask DisposeAsync() { Dispose(); await Completion.ConfigureAwait(false); }
+    void ReleaseWaitHandles()
+    {
+        // The last of Run and Cancel to finish releases the handles directly.
+        // A synchronous Completion observer may itself be waiting for cleanup.
+        if (Interlocked.Decrement(ref remainingUsers) != 0) return;
+        // A writer already inside the gate may still signal wake.
+        lock (gate) wake.Dispose();
+        stop.Dispose();
+        released.SetResult();
+    }
+    /// <summary>Stops the worker and waits for cleanup, including when another caller requested the stop.</summary>
+    /// <exception cref="AggregateException">A cancellation callback failed during this call. Cleanup has finished.</exception>
+    public async ValueTask DisposeAsync()
+    {
+        try { Dispose(); }
+        finally
+        {
+            await worker.ConfigureAwait(false);
+            await released.Task.ConfigureAwait(false);
+        }
+    }
 }

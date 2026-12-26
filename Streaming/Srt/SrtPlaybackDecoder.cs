@@ -1,48 +1,62 @@
 using HaishinKit.Codecs;
 using HaishinKit.Containers.MpegTs;
 using HaishinKit.Playback;
-#if WINDOWS
-using HaishinKit.Codecs.MediaFoundation;
-#endif
 
 namespace HaishinKit.Streaming.Srt;
 
 internal sealed class SrtPlaybackDecoder : IDisposable
 {
+    private const int MaxParameterBytes = 64 * 1024;
     private readonly TransportStreamReader transport;
     private readonly DecodedMediaPlayback playback;
     private readonly VideoCodecRegistry codecs;
-    private VideoCodec? video;
-    private VideoCodec? hevc;
+    private readonly MpegTsAvcRecovery avcRecovery = new();
+    private IVideoDecoder? avc;
+    private IVideoDecoder? hevc;
     private readonly byte[][] hevcParameters = [[], [], []];
-    private bool waitingForHevc = true;
-    private int hevcGeneration = -1;
-    private int videoGeneration;
-    private bool videoNeedsReset;
-    private SrtOpusPlayback? opus;
-#if WINDOWS
-    private MediaFoundationAudioDecoder? native;
-#else
-    private AdtsAacPlayback? aac;
-#endif
+    private readonly MpegTsAudioPlayback audio;
 
     public SrtPlaybackDecoder(DecodedMediaPlayback playback, VideoCodecRegistry codecs, byte videoTrackId, byte audioTrackId)
     {
-        transport = new(videoTrackId, audioTrackId);
+        transport = new(videoTrackId, audioTrackId) { IncludeUntimedAvc = true, IncludeUntimedHevc = true };
         this.playback = playback;
+        audio = new(playback);
         this.codecs = codecs;
         transport.TimelineReset += ResetTimeline;
     }
 
-    public void Push(ReadOnlySpan<byte> message) => transport.Push(message, Decode);
+    internal CancellationToken Cancellation { get; init; }
+
+    public void Push(ReadOnlySpan<byte> message)
+    {
+        transport.Push(message, Decode);
+        // A new PMT can remove the selected video without another video PES.
+        ObserveVideoTrack();
+    }
+
+    private void ObserveVideoTrack()
+    {
+        if (!avcRecovery.ObserveTrack(transport.VideoGeneration)) return;
+
+        // Reset can retain parameter sets inside a decoder. Never carry those
+        // across a PID or codec change, even when the PID later returns.
+        var previous = avc;
+        avc = null;
+        previous?.Dispose();
+        ResetHevc(clearParameters: true);
+        Cancellation.ThrowIfCancellationRequested();
+    }
 
     public void Finish()
     {
+        Cancellation.ThrowIfCancellationRequested();
         transport.Finish(Decode);
-        if (!videoNeedsReset && videoGeneration == transport.VideoGeneration && transport.VideoType == 0x1b)
-            video?.Drain();
-        else if (transport.VideoType == 0x24 && hevcGeneration == transport.VideoGeneration)
-            hevc?.Drain();
+        audio.Finish();
+        if (avcRecovery.Generation != transport.VideoGeneration) return;
+        if (!avcRecovery.WaitingForIdr && transport.VideoType == 0x1b)
+            playback.DrainVideo(avc, Cancellation);
+        else if (transport.VideoType == 0x24)
+            playback.DrainVideo(hevc, Cancellation);
     }
 
     private void Decode(bool isVideo, ReadOnlySpan<byte> data, TimeSpan? pts, TimeSpan? dts, bool discontinuity)
@@ -50,138 +64,134 @@ internal sealed class SrtPlaybackDecoder : IDisposable
         playback.ObserverTimestampOffset = transport.PresentationEpoch;
         if (isVideo)
         {
+            Cancellation.ThrowIfCancellationRequested();
+            ObserveVideoTrack();
             if (transport.VideoType == 0x1b)
             {
                 DecodeAvc(data, pts, dts, discontinuity);
                 return;
             }
-            if (transport.VideoType == 0x24 && pts is { } timestamp)
-                DecodeHevc(data, timestamp, dts, discontinuity);
+            if (transport.VideoType == 0x24)
+                DecodeHevc(data, pts, dts, discontinuity);
             return;
         }
 
-        if (discontinuity)
-            ResetAudio();
-        if (transport.AudioType == 0x06)
-        {
-            (opus ??= new SrtOpusPlayback(playback)).Push(data, pts);
-            return;
-        }
-#if WINDOWS
-        (native ??= new(playback, initializeRuntime: false)).DecodeAdts(data, pts);
-#else
-        (aac ??= new(playback)).Push(data, pts);
-#endif
+        audio.Push(transport.AudioType, data, pts, discontinuity);
     }
 
     private void DecodeAvc(ReadOnlySpan<byte> data, TimeSpan? pts, TimeSpan? dts, bool discontinuity)
     {
-        videoNeedsReset |= discontinuity || (video is not null && videoGeneration != transport.VideoGeneration);
-        videoGeneration = transport.VideoGeneration;
-        if (pts is not { } timestamp)
-            return;
-        video ??= VideoCodec.CreateDecoder(VideoStreamCodec.H264AnnexB,
-            playback.QueueVideo, codecs);
-        if (videoNeedsReset)
+        data = avcRecovery.Prepare(data, pts.HasValue, discontinuity, out var restart);
+        if (pts is not { } timestamp || data.IsEmpty) return;
+        Cancellation.ThrowIfCancellationRequested();
+        avc ??= codecs.CreateDecoder(VideoStreamCodec.H264AnnexB, playback.QueueVideo);
+        if (restart == AvcRestart.Reset)
         {
-            video.Reset();
-            videoNeedsReset = false;
+            Cancellation.ThrowIfCancellationRequested();
+            avc.Reset();
         }
-        video.Push(data, timestamp, dts);
+        playback.PushVideo(avc, data, timestamp, dts, Cancellation);
     }
 
-    private void DecodeHevc(ReadOnlySpan<byte> data, TimeSpan pts, TimeSpan? dts, bool discontinuity)
+    private void DecodeHevc(ReadOnlySpan<byte> data, TimeSpan? pts, TimeSpan? dts, bool discontinuity)
     {
-        bool newVideo = hevcGeneration != transport.VideoGeneration;
-        if (discontinuity || newVideo)
-            ResetHevc(clearParameters: newVideo);
-        hevcGeneration = transport.VideoGeneration;
+        if (discontinuity) ResetHevc(clearParameters: false);
 
         bool irap = false;
         bool hasPicture = false;
         bool changed = false;
-        int parametersInUnit = 0;
+        bool invalidParameter = false;
+        int afterAud = 0, afterVps = 0, afterSps = 0;
+        bool hasPps = false;
         int start = AnnexB.FindStartCode(data, 0, out int prefix);
-        while (start + prefix + 1 < data.Length)
+        while (start + prefix < data.Length)
         {
             int nal = start + prefix;
             int type = (data[nal] >> 1) & 63;
-            int next = AnnexB.FindStartCode(data, nal + 2, out int nextPrefix);
+            int next = AnnexB.FindStartCode(data, nal + 1, out int nextPrefix);
+            var unit = data[nal..next].TrimEnd((byte)0);
+            bool valid = unit.Length > 2 && (unit[0] & 0x80) == 0 && (unit[1] & 7) != 0;
+            // Only headers preceding the first VCL NAL can configure this picture.
+            if (type <= 31)
+            {
+                hasPicture = valid;
+                irap = type is >= 16 and <= 21;
+                break;
+            }
             if (type is >= 32 and <= 34)
             {
-                parametersInUnit |= 1 << (type - 32);
-                var parameter = data[nal..next];
-                if (!parameter.SequenceEqual(hevcParameters[type - 32]))
+                ref var cached = ref hevcParameters[type - 32];
+                // Include the normalized four-byte start code in the per-set cache limit.
+                if (!valid || unit.Length + 4 > MaxParameterBytes)
                 {
-                    hevcParameters[type - 32] = parameter.ToArray();
+                    // Later sets in this PES can still replace or invalidate other cached entries.
+                    cached = [];
+                    invalidParameter = true;
+                }
+                // Ignore Annex B padding and start-code length when comparing repeated sets.
+                else if (cached.Length == 0 || !unit.SequenceEqual(cached.AsSpan(4)))
+                {
+                    cached = [0, 0, 0, 1, .. unit];
                     changed = true;
                 }
+                if (type == 32) afterVps = next;
+                else if (type == 33) afterSps = next;
+                else hasPps = true;
             }
-            if (type <= 31 && !hasPicture)
-            {
-                hasPicture = true;
-                irap = type is >= 16 and <= 21;
-            }
+            else if (type == 35) afterAud = next;
             start = next;
             prefix = nextPrefix;
         }
-        if (changed && hevc is not null)
-            ResetHevc(clearParameters: false);
-        if (!hasPicture)
+        // Only a clean parameter change can drain the previous sequence.
+        if (hevc is not null && (changed || invalidParameter))
+            ResetHevc(clearParameters: false, drain: !invalidParameter);
+        // Stopping inside Dispose must not start the replacement.
+        Cancellation.ThrowIfCancellationRequested();
+        if (invalidParameter || pts is not { } timestamp || !hasPicture)
             return;
-        if (waitingForHevc)
+        if (hevc is null)
         {
             if (!irap || Array.Exists(hevcParameters, parameter => parameter.Length == 0))
                 return;
-            if (parametersInUnit != 7)
-                data = (byte[])[0, 0, 0, 1, .. hevcParameters[0], 0, 0, 0, 1, .. hevcParameters[1],
-                    0, 0, 0, 1, .. hevcParameters[2], .. data];
-            waitingForHevc = false;
+            if (afterVps == 0 || afterSps == 0 || !hasPps)
+            {
+                // Keep the AUD first and avoid duplicating sets already present in the IRAP.
+                var vps = afterVps == 0 ? hevcParameters[0] : [];
+                var sps = afterSps == 0 ? hevcParameters[1] : [];
+                var pps = hasPps ? [] : hevcParameters[2];
+                afterVps = Math.Max(afterAud, afterVps);
+                afterSps = Math.Max(afterVps, afterSps);
+                data = (byte[])[.. data[..afterAud], .. vps, .. data[afterAud..afterVps], .. sps,
+                    .. data[afterVps..afterSps], .. pps, .. data[afterSps..]];
+            }
+            hevc = codecs.CreateDecoder(VideoStreamCodec.HevcAnnexB, playback.QueueVideo);
         }
-        (hevc ??= VideoCodec.CreateDecoder(VideoStreamCodec.HevcAnnexB,
-            playback.QueueVideo, codecs)).Push(data, pts, dts);
+        playback.PushVideo(hevc, data, timestamp, dts, Cancellation);
     }
 
-    private void ResetHevc(bool clearParameters)
+    private void ResetHevc(bool clearParameters, bool drain = false)
     {
-        hevc?.Dispose();
+        using var previous = hevc;
         hevc = null;
-        waitingForHevc = true;
         if (clearParameters)
             Array.Fill(hevcParameters, []);
+        if (drain) playback.DrainVideo(previous, Cancellation);
     }
 
     private void ResetTimeline()
     {
-        videoNeedsReset = true;
+        avcRecovery.Interrupt();
         ResetHevc(clearParameters: true);
-        ResetAudio();
+        audio.Reset();
         playback.Clear();
-    }
-
-    private void ResetAudio()
-    {
-        opus?.Dispose();
-        opus = null;
-#if WINDOWS
-        native?.ResetAudio();
-#else
-        aac?.Dispose();
-        aac = null;
-#endif
     }
 
     public void Dispose()
     {
-        using (video)
+        using (avc)
         using (hevc)
-        using (opus)
         {
-#if WINDOWS
-            native?.Dispose();
-#else
-            aac?.Dispose();
-#endif
+            audio.Dispose();
         }
     }
 }

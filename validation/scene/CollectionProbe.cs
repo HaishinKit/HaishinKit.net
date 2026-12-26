@@ -43,6 +43,17 @@ internal static class CollectionProbe
         Reject(() => SceneCollection.Read(Repack(archive, root => root["scenes"]![0]!["rights"]!["extra"] = true)), "unknown ledger field");
         Reject(() => SceneCollection.Read(Repack(archive, root => root["scenes"]![0]!["resources"]![logical] = paths.First(p => p.EndsWith(".bin")))),
             "extension mismatch");
+        Reject(() => SceneCollection.Read(Repack(archive, root =>
+        {
+            var resources = root["scenes"]![0]!["resources"]!;
+            resources["SAME.bin"] = resources["same.bin"]!.DeepClone();
+        })), "case collision despite identical physical resources");
+        Reject(() => SceneCollection.Read(Repack(archive, root =>
+        {
+            var resources = root["scenes"]![0]!["resources"]!.AsObject();
+            while (resources.Count <= SceneFile.MaximumResourceCount)
+                resources[$"{resources.Count}.bin"] = resources["same.bin"]!.DeepClone();
+        })), "logical resource count limit despite physical deduplication");
         Reject(() => SceneCollection.Read(Repack(archive, root => root["scenes"]![1]!["resources"]!.AsObject().Remove(logical))),
             "unmapped physical resource");
         Reject(() => SceneCollection.Read(Repack(archive, replaceMedia: paths[0])), "physical hash mismatch");

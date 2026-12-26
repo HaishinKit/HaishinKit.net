@@ -7,5 +7,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../HaishinKit.csharp.csproj" />
+    <Compile Include="../macos-aac-decoder/AacPcmReuseCheck.cs" />
+    <Compile Include="../macos-aac-decoder/AacPlaybackCheck.cs" />
   </ItemGroup>
 </Project>

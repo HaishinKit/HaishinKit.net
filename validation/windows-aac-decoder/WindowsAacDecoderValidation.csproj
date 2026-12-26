@@ -8,5 +8,6 @@
   <ItemGroup>
     <ProjectReference Include="../../HaishinKit.csharp.csproj" />
     <Compile Include="../macos-aac-decoder/Program.cs;../macos-aac-decoder/FixtureValidation.cs" />
+    <Compile Include="../macos-aac-decoder/AacPcmReuseCheck.cs" />
   </ItemGroup>
 </Project>

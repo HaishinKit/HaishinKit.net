@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using HaishinKit.Playback;
 using HaishinKit.Mixer.Video;
 using HaishinKit.Mixer.Screens;
@@ -96,6 +97,9 @@ output.OnVideo(playback.Video);
 pixels[0] = 66; alpha[0] = 77;
 Check(sink.GetFrame(0) is { } copy && copy.Pixels.Span[0] == 0 && copy.Alpha.Span[0] == 1 &&
     copy.Format == VideoLayerFormat.Nv12Bt709, "Borrowed callback data was retained");
+output.OnVideo(playback.Video);
+Check(sink.GetFrame(1) is { } updated && updated.Pixels.Span[0] == 66 && updated.Alpha.Span[0] == 77,
+    "Repeated public callbacks must refresh both planes of the same frame");
 sink.Clear();
 Check(sink.GetFrame(1) == null, "Previous callback frame survived reset");
 sink.Dispose();
@@ -108,6 +112,98 @@ Check(screen.VideoAt(4)[0].Format == VideoLayerFormat.P010HlgBt2020, "Replacemen
 video.Dispose();
 Check(screen.VideoAt(5).IsEmpty && playback.DisposeCount == 0, "Placement took ownership of playback");
 Console.WriteLine("PASS: protocol-independent video placement, audio isolation, callback ownership and detach");
+
+CheckBufferedVideo();
+CheckSlowScreen();
+
+[UnsafeAccessor(UnsafeAccessorKind.Method, Name = "HaishinKit.Streaming.IBufferedVideoOutput.OnBufferedVideo")]
+static extern void DeliverBuffered(MediaOutputScreenObject sink, ScreenFrame frame);
+
+[MethodImpl(MethodImplOptions.NoInlining)]
+static WeakReference<ScreenFrame> DeliverTemporary(MediaOutputScreenObject sink)
+{
+    var frame = new ScreenFrame(new byte[6], 2, 2);
+    DeliverBuffered(sink, frame);
+    return new(frame);
+}
+
+static void CheckBufferedVideo()
+{
+    using var sink = new MediaOutputScreenObject();
+    var borrowed = DeliverTemporary(sink);
+    GC.Collect();
+    Check(!borrowed.TryGetTarget(out _) && sink.GetFrame(0) != null, "Screen retained the borrowed frame");
+
+    var pixels = new byte[12];
+    var first = new ScreenFrame(pixels, 2, 2) { Format = VideoLayerFormat.P010HlgBt2020 };
+    DeliverBuffered(sink, first);
+    var retained = sink.GetFrame(0)!;
+    for (int i = 0; i < 32; i++) DeliverBuffered(sink, first);
+    long before = GC.GetAllocatedBytesForCurrentThread();
+    for (int i = 0; i < 1024; i++) DeliverBuffered(sink, first);
+    long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+    Check(allocated == 0 && ReferenceEquals(retained, sink.GetFrame(1)), "Repeated buffered video allocated a new copy");
+
+    pixels[0] = 42;
+    var next = first with { };
+    DeliverBuffered(sink, next);
+    var current = sink.GetFrame(2)!;
+    Check(retained.Pixels.Span[0] == 0 && current.Pixels.Span[0] == 42 && current.Format == first.Format,
+        "New picture in a recycled array was skipped or changed a retained copy");
+
+    IStreamPlaybackOutput output = sink;
+    output.OnVideo(next);
+    pixels[0] = 43;
+    output.OnVideo(next);
+    Check(sink.GetFrame(3)!.Pixels.Span[0] == 43 && current.Pixels.Span[0] == 42,
+        "Public delivery reused an opaque frame or changed its previous copy");
+    output.OnVideo(new ScreenFrame(new byte[6], 2, 2));
+    DeliverBuffered(sink, next);
+    Check(sink.GetFrame(4)!.Pixels.Span[0] == 43, "A different source left stale buffered identity");
+    sink.Clear();
+    DeliverBuffered(sink, next);
+    Check(sink.GetFrame(5)!.Pixels.Span[0] == 43, "Redelivery after clear was skipped");
+    sink.Dispose();
+    DeliverBuffered(sink, first);
+    Check(sink.GetFrame(6) == null, "Buffered video revived a disposed output");
+    Console.WriteLine($"PASS: buffered video ownership and reset, {allocated} bytes for 1024 repeats");
+}
+
+static void CheckSlowScreen()
+{
+    const int width = 1920, height = 1080;
+    using var sink = new MediaOutputScreenObject();
+    var bytes = new byte[width * height * 3 / 2];
+    var inputs = Enumerable.Range(1, 60).Select(_ => new ScreenFrame(bytes, width, height)).ToArray();
+    var held = new ScreenFrame[inputs.Length / 2];
+    long before = GC.GetAllocatedBytesForCurrentThread();
+    for (int i = 0; i < inputs.Length; i++)
+    {
+        bytes.AsSpan().Fill((byte)i);
+        DeliverBuffered(sink, inputs[i]);
+        if (i % 2 == 0) continue;
+        held[i / 2] = sink.GetFrame(i)!;
+        DeliverBuffered(sink, inputs[i]);
+        Check(ReferenceEquals(held[i / 2], sink.GetFrame(i)), "Repeated callback lost the shared screen frame");
+    }
+    long slow = GC.GetAllocatedBytesForCurrentThread() - before;
+    DeliverBuffered(sink, inputs[0]);
+    DeliverBuffered(sink, inputs[1]);
+    before = GC.GetAllocatedBytesForCurrentThread();
+    foreach (var input in inputs)
+    {
+        bytes[0]++;
+        DeliverBuffered(sink, input);
+    }
+    long stalled = GC.GetAllocatedBytesForCurrentThread() - before;
+    Check(sink.GetFrame(60)!.Pixels.Span[0] == bytes[0], "Stalled screen lost its newest picture");
+    sink.Dispose();
+    for (int i = 0; i < held.Length; i++)
+        Check(!held[i].Pixels.Span.ContainsAnyExcept((byte)(i * 2 + 1)), "Previously read screen image changed");
+    Check(slow < (held.Length + 2L) * bytes.Length && stalled < bytes.Length,
+        $"Slow screen allocated {slow} B and stalled screen allocated {stalled} B");
+    Console.WriteLine($"PASS: 1080p CPU playback screen allocated {slow} B for 60 inputs/30 reads and {stalled} B for 60 warmed replacements.");
+}
 
 #if WINDOWS
 // Use a custom scheme to ensure the screen object never depends on the transport type.

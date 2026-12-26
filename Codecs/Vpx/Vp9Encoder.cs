@@ -10,6 +10,7 @@ public sealed unsafe class Vp9Encoder : IDisposable
     private readonly object gate = new();
     private readonly EncoderHandle encoder;
     private readonly int frameBytes;
+    internal bool IsDisposed => encoder.IsClosed;
 
     public Vp9Encoder(int width, int height, int frameRate, int bitrateKbps)
         : this(width, height, frameRate, bitrateKbps, vp8: false) { }

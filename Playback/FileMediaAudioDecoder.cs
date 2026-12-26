@@ -1,11 +1,3 @@
-using System.Buffers.Binary;
-using HaishinKit.Codecs;
-using HaishinKit.Playback;
-using HaishinKit.Streaming;
-#if WINDOWS
-using HaishinKit.Codecs.MediaFoundation;
-#endif
-
 namespace HaishinKit.Playback;
 
 /// <summary>Decodes AAC-LC or MPEG-TS AAC/Opus into a file layer's 48 kHz stereo buffer.</summary>
@@ -14,6 +6,7 @@ public sealed class FileMediaAudioDecoder : IDisposable
 {
     readonly FileMediaAudioBuffer output;
     readonly Action onUnavailable;
+    readonly MpegTsAudioPlayback transport;
 
     public FileMediaAudioDecoder(FileMediaAudioBuffer output, Action onUnavailable)
     {
@@ -21,15 +14,10 @@ public sealed class FileMediaAudioDecoder : IDisposable
         ArgumentNullException.ThrowIfNull(onUnavailable);
         this.output = output;
         this.onUnavailable = onUnavailable;
+        transport = new(output);
     }
 
-#if WINDOWS
-    MediaFoundationAudioDecoder? aac;
-#else
-    AacPlayback? aac;
-    AdtsAacPlayback? adts;
-#endif
-    AudioCodec? opus;
+    IAacPlayback? aac;
     bool unavailable;
 
     /// <summary>Decodes an AAC-LC packet with its AudioSpecificConfig and source timestamp.</summary>
@@ -39,61 +27,40 @@ public sealed class FileMediaAudioDecoder : IDisposable
         try
         {
             if (config.Length < 2 || (config[0] >> 3) != 2) throw new NotSupportedException();
-#if WINDOWS
-            aac ??= new(output);
-            aac.ConfigureAac(MediaFoundationAudioDecoder.AacSampleRate((config[0] & 7) << 1 | config[1] >> 7),
-                (config[1] >> 3) & 15);
-#else
-            aac ??= new(output);
+            aac ??= IAacPlayback.Create(output);
             aac.Configure(config);
-#endif
             aac.DecodeAac(packet, pts);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException) { unavailable = true; onUnavailable(); }
     }
 
-    /// <summary>Decodes MPEG-TS audio payload: stream type 0x0f for ADTS AAC or 0x06 for Opus.</summary>
-    public void Transport(byte type, ReadOnlySpan<byte> data, TimeSpan? pts)
+    /// <summary>Decodes a PES payload of ADTS AAC (0x0f) or MPEG-TS Opus (0x06).</summary>
+    /// <remarks>Supply complete Opus access units. A PTS anchors the first unit.
+    /// Pass null to continue the clock. Recreate the decoder after a discontinuity.</remarks>
+    public void Transport(byte type, ReadOnlySpan<byte> data, TimeSpan? pts) =>
+        Transport(type, data, pts, discontinuity: false);
+
+    internal void Transport(byte type, ReadOnlySpan<byte> data, TimeSpan? pts, bool discontinuity)
     {
         if (unavailable) return;
-        try
-        {
-            if (type == 0x0f)
-            {
-#if WINDOWS
-                (aac ??= new(output)).DecodeAdts(data, pts);
-#else
-                (adts ??= new(output)).Push(data, pts);
-#endif
-                return;
-            }
-            if (type != 0x06 || pts == null) return;
-            opus ??= AudioCodec.CreateDecoder(AudioStreamCodec.Opus);
-            while (data.Length >= 3)
-            {
-                if (data[0] != 0x7f || (data[1] & 0xe0) != 0xe0) throw new InvalidDataException();
-                int i = 2, n = 0;
-                do { n += data[i++]; } while (data[i-1] == 255);
-                int start = (data[1] & 16) != 0 ? BinaryPrimitives.ReadUInt16BigEndian(data[i..]) & 8191 : 0;
-                if ((data[1] & 16) != 0) i += 2;
-                int end = (data[1] & 8) != 0 ? BinaryPrimitives.ReadUInt16BigEndian(data[i..]) & 8191 : 0;
-                if ((data[1] & 8) != 0) i += 2;
-                if ((data[1] & 4) != 0) i += 1 + data[i];
-                var pcm = opus.Decode(data.Slice(i, n), out _, out _) ?? throw new InvalidDataException();
-                output.AddAudio(pts.Value + TimeSpan.FromSeconds(start / 48000d), pcm[(start*2)..^(end*2)]);
-                pts += TimeSpan.FromSeconds(pcm.Length / 96000d);
-                data = data[(i + n)..];
-            }
-        }
+        try { transport.Push(type, data, pts, discontinuity); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { unavailable = true; onUnavailable(); }
+    }
+
+    internal void ResetTransport() => transport.Reset();
+
+    internal void FinishTransport()
+    {
+        if (unavailable) return;
+        try { transport.Finish(); }
         catch (Exception ex) when (ex is not OutOfMemoryException) { unavailable = true; onUnavailable(); }
     }
 
     public void Dispose()
     {
-        aac?.Dispose();
-#if !WINDOWS
-        adts?.Dispose();
-#endif
-        opus?.Dispose();
+        unavailable = true;
+        using var previous = aac;
+        aac = null;
+        transport.Dispose();
     }
 }

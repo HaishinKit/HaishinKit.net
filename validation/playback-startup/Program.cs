@@ -1,9 +1,70 @@
 using System.Reflection;
 using HaishinKit.Playback;
 using HaishinKit.Mixer.Screens;
+using HaishinKit.Streaming;
 
 var type = typeof(MediaPlaybackClock).Assembly.GetType("HaishinKit.Playback.DecodedMediaPlayback")!;
 void Check(bool condition, string message) { if (!condition) throw new Exception(message); }
+await ManagedAudioCheck.Run();
+// RTMP can start on video alone. Managed PCM polling must not drive the
+// video clock until real samples arrive, even when the sample index jumps.
+foreach (bool managed in new[] { false, true })
+{
+    var time = new ManualTime();
+    var playback = Activator.CreateInstance(type, [48000, 2, time])!;
+    object? Call(string method, params object?[] values) => type.GetMethod(method)!.Invoke(playback, values);
+    void Queue(int start)
+    {
+        for (int i = 0; i < 15; i++)
+            Call("AddVideo", TimeSpan.FromMilliseconds(start + i * 20), TimeSpan.FromMilliseconds(20),
+                new ScreenFrame(new byte[] { (byte)i, 0, 0, 0, 128, 128 }, 2, 2), null);
+    }
+    int Picture() => Call("ReadVideo") is ScreenFrame frame ? frame.Pixels.Span[0] : -1;
+    Queue(0);
+    time.Advance(TimeSpan.FromSeconds(1));
+    Check(Picture() == -1, "General playback no longer waits for PCM.");
+    Call("Clear");
+    type.GetProperty("AllowVideoOnly", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(playback, true);
+    Queue(1000);
+    time.Advance(TimeSpan.FromMilliseconds(299));
+    Check(Picture() == -1, "Skipped audio grace period.");
+    time.Advance(TimeSpan.FromMilliseconds(1));
+    Check((bool)type.GetProperty("HasDecodedMedia")!.GetValue(playback)! &&
+        !(bool)type.GetProperty("IsBuffering")!.GetValue(playback)!, "Readiness must advance before the first pull.");
+    Check(Picture() == 0, "Video-only burst never started.");
+    Check(Call("ReadAudio", 0L, 960, managed) == null, "Fabricated audio.");
+    time.Advance(TimeSpan.FromMilliseconds(40));
+    Check(Call("ReadAudio", 48000L, 960, managed) == null && Picture() == 2, "PCM polling moved video-only clock.");
+    time.Advance(TimeSpan.FromMilliseconds(300));
+    Check(Picture() == 14 && (bool)type.GetProperty("IsBuffering")!.GetValue(playback)!, "Video underflow missed.");
+    Queue(2000);
+    Check(Picture() == 0, "Video-only rebuffer failed.");
+    time.Advance(TimeSpan.FromMilliseconds(40));
+    for (int i = 0; i < 15; i++)
+        Call("AddAudio", TimeSpan.FromMilliseconds(2000 + i * 20), Enumerable.Repeat((short)i, 1920).ToArray());
+    Check(Call("ReadAudio", 96000L, 960, managed) is ScreenAudioFrame pcm && pcm.Samples.Span[0] == 2 && Picture() == 2,
+        "Late audio did not join the video timeline.");
+    Call("Clear");
+    Queue(0);
+    Check(Picture() == -1, "A new publisher inherited the previous grace period.");
+    time.Advance(TimeSpan.FromMilliseconds(300));
+    Check(Picture() == 0, "Previous publisher's audio prevented video-only playback.");
+    Call("Clear");
+    void Push(int i) => Call("AddVideo", TimeSpan.FromMilliseconds(i * 40), TimeSpan.FromMilliseconds(40),
+        new ScreenFrame(new byte[] { (byte)i, 0, 0, 0, 128, 128 }, 2, 2), null);
+    Push(0);
+    time.Advance(TimeSpan.FromMilliseconds(300));
+    for (int i = 1; i < 30; ++i) Push(i);
+    var current = Picture();
+    Check(current >= 6, "Burst evicted the video-only clock target.");
+    for (int i = 30; i < 60; ++i)
+    {
+        time.Advance(TimeSpan.FromMilliseconds(40));
+        Push(i);
+        Check(Picture() == ++current, "Video-only clock stalled after a burst.");
+    }
+}
+Console.WriteLine("PASS: RTMP video-only grace, clock, underflow, late PCM and reset");
 // Simulate an exclusive decoder, two independent synchronous readers and a retained public snapshot.
 {
     var time = new ManualTime();
@@ -28,9 +89,14 @@ void Check(bool condition, string message) { if (!condition) throw new Exception
     Check(identity != null && ReferenceEquals(identity, Internal("ReadVideoIdentity")), "Draining changed frame identity.");
     var copy = Read(a);
     var independent = Read(b);
+    var stable = typeof(PlaybackVideoReader).GetMethod("HasStableIdentity", BindingFlags.NonPublic | BindingFlags.Instance)!
+        .CreateDelegate<Func<ScreenFrame, bool>>(a);
+    Check(stable(copy) && !stable(independent) && !stable(copy with { }),
+        "Only this reader's own snapshot may identify a repeated CPU picture.");
     Check(ReferenceEquals(copy, Read(a)) && copy.Pixels.Span[0] == 0, "Repeated read changed the picture.");
     time.Advance(TimeSpan.FromMilliseconds(20));
     var second = Read(a);
+    Check(stable(second) && !stable(copy), "A recycled pixel array kept a previous picture's identity.");
     Check(copy.Pixels.Equals(second.Pixels) && second.Pixels.Span[0] == 1 && independent.Pixels.Span[0] == 0,
         "Readers failed to reuse or isolate their own storage.");
     var recycled = Rent();
@@ -52,7 +118,9 @@ void Check(bool condition, string message) { if (!condition) throw new Exception
     var cropped = new byte[6];
     type.GetMethod("AddAudio")!.Invoke(playback, [TimeSpan.Zero, new short[48000]]);
     for (int i = 0; i < 16; i++) Queue(i == 0 ? cropped : new byte[6], i);
-    Check(Read(a).Pixels.Equals((ReadOnlyMemory<byte>)cropped), "Cropped frame was copied into incompatible storage.");
+    var external = Read(a);
+    Check(external.Pixels.Equals((ReadOnlyMemory<byte>)cropped) && !stable(external),
+        "Cropped frame was copied or incorrectly marked as a reusable snapshot.");
     Console.WriteLine("PASS: exclusive video reuse, independent readers, retained frames, rejection, eviction, crop and resize");
 }
 // A listener outlives individual publishers. A gap must release the reader's previous picture.
@@ -60,21 +128,42 @@ await using (var listener = new HaishinKit.Streaming.Srt.SrtListener())
 {
     var playback = listener.GetType().GetField("playback", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(listener)!;
     var reader = new PlaybackVideoReader();
-    ScreenFrame Publish(byte value)
+    ScreenFrame Publish(byte value, bool retain = false)
     {
         var bytes = (byte[])type.GetMethod("RentPicture", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(playback, [6])!;
         bytes[0] = value;
         type.GetMethod("AddAudio")!.Invoke(playback, [TimeSpan.Zero, new short[48000]]);
         type.GetMethod("AddOwnedVideo", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(playback,
             [new ScreenFrame(bytes, 2, 2), TimeSpan.Zero, TimeSpan.FromMilliseconds(500)]);
+        if (retain) _ = listener.GetVideo();
         return reader.Read(listener) ?? throw new Exception("Missing publisher video.");
     }
     var first = Publish(1);
+    // A public read can withdraw a picture before the reader sees it.
+    type.GetMethod("Clear")!.Invoke(playback, null);
+    Check(Publish(3, retain: true).Pixels.Span[0] == 3, "Missing retained picture.");
     type.GetMethod("Clear")!.Invoke(playback, null);
     Check(reader.Read(listener) == null, "Listener exposed the disconnected publisher.");
     var next = Publish(2);
     Check(!first.Pixels.Equals(next.Pixels) && next.Pixels.Span[0] == 2, "Reader kept storage across publishers.");
     Console.WriteLine("PASS: idle listener releases reader storage between publishers");
+
+    // Simulate a loop tick after removing the last output. No transport pull will
+    // deliver a null frame to clear the reader, even if the publisher disconnects.
+    await using var session = StreamSessionFactory.CreateRtmpListenerSession(0);
+    using var output = new MediaOutputScreenObject();
+    session.RegisterPlaybackOutput(output);
+    session.UnregisterPlaybackOutput(output);
+    var deliver = typeof(StreamSession).GetMethod("DeliverPlayback", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    var audioReader = ManagedAudioCheck.CreateReader(listener);
+    var storage = audioReader.GetType().GetField("buffer", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    storage.SetValue(audioReader, new short[1920]);
+    Check(deliver.Invoke(session, [0L, 960, null, reader, audioReader]) is false && storage.GetValue(audioReader) is null,
+        "Idle loop delivered media or retained PCM.");
+    var resumed = reader.Read(listener)!;
+    Check(!next.Pixels.Equals(resumed.Pixels) && resumed.Pixels.Span[0] == 2,
+        "Playback loop kept reader storage after removing its last output.");
+    Console.WriteLine("PASS: idle playback loop releases reader storage after its last output is removed");
 }
 // The public Streaming SRT input follows a caller that skips a PCM block.
 await using (var listener = new HaishinKit.Streaming.Srt.SrtListener())
@@ -136,21 +225,125 @@ foreach (bool managed in new[] { false, true })
     Run(fps, managed: managed, delayedVideo: false);
 }
 Run(30, silence: true);
-foreach (int blockSamples in OperatingSystem.IsWindows() ? new[] { 960, 480, 240, 120 } : Array.Empty<int>())
+foreach (int blockSamples in new[] { 960, 480, 240, 120 })
+foreach (bool managed in new[] { false, true })
 {
-    // At 15 fps the Windows SRT path can deliver 3.4 s of audio before
-    // the first 0.6 s of video. Evicting the first PCM blocks stalls both.
+    // A decoder can deliver 3.4 s of PCM before the first ten pictures at 15 fps.
     var time = new ManualTime();
     var playback = Activator.CreateInstance(type, [48000, 2, time])!;
     object? Call(string name, params object?[] values) => type.GetMethod(name)!.Invoke(playback, values);
     for (int sample = 0; sample < 48_000 * 34 / 10; sample += blockSamples)
-        Call("AddAudio", TimeSpan.FromSeconds(sample / 48000d), Enumerable.Repeat((short)42, blockSamples * 2).ToArray());
+        Call("AddAudio", TimeSpan.FromSeconds(sample / 48000d),
+            Enumerable.Repeat((short)(1 + sample / 960), blockSamples * 2).ToArray());
     for (int i = 0; i < 10; i++)
-        Call("AddVideo", TimeSpan.FromSeconds(i / 15d), TimeSpan.FromSeconds(1d / 15), new ScreenFrame(new byte[6], 2, 2), null);
-    Check(Call("ReadVideo") is not null && Call("ReadAudio", 0L, 960, false) is ScreenAudioFrame sound &&
-        sound.Samples.Span[0] == 42, "15 fps Windows startup lost audio/video overlap");
-    Console.WriteLine($"PASS: Windows 15 fps SRT startup with delayed video, {blockSamples} samples per channel");
+        Call("AddVideo", TimeSpan.FromSeconds(i / 15d), TimeSpan.FromSeconds(1d / 15),
+            new ScreenFrame(new byte[] { (byte)i, 0, 0, 0, 128, 128 }, 2, 2), null);
+    Check(Call("ReadVideo") is ScreenFrame first && first.Pixels.Span[0] == 0,
+        $"15 fps preview lost the first picture before PCM handoff, block={blockSamples}");
+    for (int tick = 0; tick < 20; tick++)
+    {
+        Check(Call("ReadAudio", tick * 960L, 960, managed) is ScreenAudioFrame sound &&
+            sound.Samples.Length == 1920 && sound.Samples.Span.IndexOfAnyExcept((short)(tick + 1)) < 0 &&
+            Call("ReadVideo") is ScreenFrame picture && picture.Pixels.Span[0] == tick * 15 / 50,
+            $"15 fps delayed video lost sync at tick {tick}, block={blockSamples}, managed={managed}");
+        time.Advance(TimeSpan.FromMilliseconds(20));
+    }
 }
+Console.WriteLine("PASS: 15 fps delayed video with 3.4 s of 2.5, 5, 10 and 20 ms PCM blocks on both clocks");
+// Retaining both sides of a timestamp gap must not make the gap a valid starting point.
+// At 15 fps wait for 300 ms of overlap. At 100 fps the full 24-frame queue needs 40 ms.
+foreach (var (fps, pictures) in new[] { (15, 20), (100, 104) })
+foreach (bool isolatedBlock in new[] { false, true })
+{
+    var playback = Activator.CreateInstance(type, [48000, 2, new ManualTime()])!;
+    object? Call(string name, params object?[] values) => type.GetMethod(name)!.Invoke(playback, values);
+    for (int ms = 0; ms < 5000; ms += 20)
+        if (ms < 400 || ms >= 2000 || (isolatedBlock && ms == 1200))
+            Call("AddAudio", TimeSpan.FromMilliseconds(ms), Enumerable.Repeat((short)(ms + 1), 1920).ToArray());
+    void Picture(int i) => Call("AddVideo", TimeSpan.FromSeconds(1 + i / (double)fps), TimeSpan.FromSeconds(1d / fps),
+        new ScreenFrame(new byte[] { (byte)i, 0, 0, 0, 128, 128 }, 2, 2), null);
+    for (int i = 0; i < pictures - 1; i++) Picture(i);
+    Check(Call("ReadVideo") is null && Call("ReadAudio", 0L, 960, false) is null,
+        $"Started in a retained PCM gap at {fps} fps");
+    Picture(pictures - 1);
+    Check(Call("ReadVideo") is ScreenFrame first && first.Pixels.Span[0] == fps &&
+        Call("ReadAudio", 0L, 960, false) is ScreenAudioFrame pcm && pcm.Samples.Span[0] == 2001,
+        $"Failed to align with the first PCM after a gap at {fps} fps");
+}
+Console.WriteLine("PASS: startup across a retained PCM timestamp gap on regular and full video queues");
+// The first mixer pull can arrive 20 ms after startup. Never spend its reserve on the lead.
+foreach (var (fps, startMs) in new[] { (15, 380), (100, 380), (100, 340) })
+{
+    var time = new ManualTime();
+    var playback = Activator.CreateInstance(type, [48000, 2, time])!;
+    object? Call(string name, params object?[] values) => type.GetMethod(name)!.Invoke(playback, values);
+    for (int ms = 0; ms < 5000; ms += 20)
+        if (ms < 400 || ms >= 2000)
+            Call("AddAudio", TimeSpan.FromMilliseconds(ms), Enumerable.Repeat((short)(ms + 1), 1920).ToArray());
+    for (int i = 0; i < (fps == 15 ? 5 : 24); i++)
+        Call("AddVideo", TimeSpan.FromMilliseconds(startMs) + TimeSpan.FromSeconds(i / (double)fps),
+            TimeSpan.FromSeconds(1d / fps), new ScreenFrame(new byte[6], 2, 2), null);
+    time.Advance(TimeSpan.FromMilliseconds(20));
+    var first = (ScreenAudioFrame?)Call("ReadAudio", 0L, 960, false);
+    if (startMs == 380)
+        Check(first is null && Call("ReadVideo") is null, $"Started with just 20 ms before a gap at {fps} fps");
+    else
+        Check(first is { } pcm && pcm.Samples.Span.IndexOfAnyExcept((short)381) < 0,
+            "Short-queue lead consumed the first mixer block before the gap");
+}
+// Count audio inside the video interval. A dropped packet after the first mixer
+// block should delay startup by its duration, without requiring a lossless stream.
+foreach (bool quantized in new[] { false, true })
+{
+    var playback = Activator.CreateInstance(type, [48000, 2, new ManualTime()])!;
+    object? Call(string name, params object?[] values) => type.GetMethod(name)!.Invoke(playback, values);
+    for (int i = 0; i < (quantized ? 120 : 20); i++)
+        if (quantized || i % 8 != 4)
+            Call("AddAudio", TimeSpan.FromMilliseconds(quantized ? (i * 5 + 1) / 2 : i * 20),
+                new short[quantized ? 240 : 1920]);
+    int count = quantized ? 15 : 17;
+    for (int i = 0; i < count; i++)
+    {
+        Check(Call("ReadVideo") is null, "A missing packet counted towards the PCM reserve");
+        Call("AddVideo", TimeSpan.FromMilliseconds(i * 20), TimeSpan.FromMilliseconds(20), new ScreenFrame(new byte[6], 2, 2), null);
+    }
+    Check(Call("ReadVideo") is not null, $"Audio rounding or packet loss prevented startup, quantized={quantized}");
+}
+Console.WriteLine("PASS: delayed first mixer pull, isolated PCM, packet loss and millisecond timestamps");
+// Queue one second more than the retained PCM. At 1.300 s the pictures first
+// overlap the expected audio head by 300 ms. A marker identifies each block.
+foreach (var (blockSamples, retained) in new[]
+{
+    (48, 1536),    // Trimmed blocks hit the count limit before the time limit.
+    (120, 1536),   // Both limits coincide at 2.5 ms.
+    (480, 384), (960, 192),
+    (1920, 128)    // Long packets keep the original 128 blocks even above 3.84 s.
+})
+{
+    var playback = Activator.CreateInstance(type, [48000, 2, new ManualTime()])!;
+    object? Call(string name, params object?[] values) => type.GetMethod(name)!.Invoke(playback, values);
+    void Picture(int i) => Call("AddVideo", TimeSpan.FromMilliseconds(i * 20), TimeSpan.FromMilliseconds(20),
+        new ScreenFrame(new byte[] { (byte)i, 0, 0, 0, 128, 128 }, 2, 2), null);
+    int dropped = 48_000 / blockSamples;
+    for (int i = 0; i < dropped + retained; i++)
+        Call("AddAudio", TimeSpan.FromTicks((long)i * blockSamples * TimeSpan.TicksPerSecond / 48_000),
+            Enumerable.Repeat((short)(i + 1), blockSamples * 2).ToArray());
+    for (int i = 0; i < 64; i++) Picture(i);
+    Check(Call("ReadVideo") is null && Call("ReadAudio", 0L, 960, false) is null,
+        $"Started before 300 ms of retained overlap, block={blockSamples}");
+    Picture(64);
+    Check(Call("ReadVideo") is ScreenFrame first && first.Pixels.Span[0] == 50 &&
+        Call("ReadAudio", 0L, 960, false) is ScreenAudioFrame pcm && pcm.Samples.Span[0] == dropped + 1,
+        $"Expected {retained} retained PCM blocks of {blockSamples} samples");
+
+    Call("Clear");
+    for (int i = 0; i < 15; i++) Picture(i);
+    Check(Call("ReadVideo") is null, "Reset retained queued PCM.");
+    Call("AddAudio", TimeSpan.Zero, Enumerable.Repeat((short)-1, 14_400 * 2).ToArray());
+    Check(Call("ReadAudio", 0L, 960, false) is ScreenAudioFrame fresh && fresh.Samples.Span[0] == -1 &&
+        Call("ReadVideo") is ScreenFrame next && next.Pixels.Span[0] == 0, "Reset lost the new timeline.");
+}
+Console.WriteLine("PASS: PCM count and duration limits, 300 ms overlap boundary and reset");
 // Media Foundation H.264 and VPx can report a nominal 30 fps duration even with 120 fps timestamps.
 Run(120, delayedVideo: false, reportedDuration: TimeSpan.FromTicks(333333));
 Run(120, managed: true, reset: true, reportedDuration: TimeSpan.FromTicks(333333));

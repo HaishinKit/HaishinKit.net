@@ -31,18 +31,27 @@ Input is tightly packed limited-range BT.601 NV12 with even dimensions, at most
 4096 per side and at most 3840*2160 pixels. Frame rate limits are 1–60 fps.
 Studio uses the canvas dimensions on Linux and keeps 720p/30fps on Windows and macOS.
 
-One latest buffer and one worker buffer are retained. A blocked consumer cannot
-hold the mixer's thread; new frames replace the latest pending frame. Frame
-statistics count submitted/dropped output frames, including backend backpressure.
+Each accepted write copies the input into a pending buffer. The worker swaps
+that buffer with its own when it picks up a new frame. It can repeat the
+current frame while the mixer replaces the pending one. A blocked consumer
+does not hold the mixer's thread. Statistics count written and dropped
+frames, including drops caused by backend backpressure.
 Backends consume worker-owned memory synchronously and must not retain it.
 `IsConnected` means the backend is open, not proof that another application is
 reading its frames. `Ready` completes after open, faults on open failure, and is
 cancelled if stopped before opening. `Completion` completes after teardown;
 permanent open/write/close failures are retained in `LastError` and subsequent
 direct writes fail. When registered with the mixer, a failed camera skips its
-callbacks so other mixer outputs continue. `Dispose` signals cancellation without joining the worker;
-`DisposeAsync` waits for it. A synchronous native callback must return for
-shutdown to finish, so the host must not block its native ABI indefinitely.
+callbacks so other mixer outputs continue.
+
+`Dispose` detaches the output and signals cancellation without joining the worker.
+`DisposeAsync` waits for the worker to close the connection and for the SDK to
+release its wait handles, even after another caller requested the stop. If a
+connector's cancellation callback throws, the caller that requested cancellation
+receives an `AggregateException`. Cleanup still runs, and `DisposeAsync` reports
+the exception after cleanup. A separate close failure remains in `LastError`.
+Do not synchronously wait for `DisposeAsync` from the same output's cancellation
+or native callbacks. Shutdown needs those callbacks to return before it can finish.
 
 ## macOS native bridge
 
@@ -109,8 +118,9 @@ only tests invalid identifiers and the unsupported-platform error.
 
 The common validation covers copied input ownership, a deliberately blocked
 consumer, replacement/drops, frame-rate limit, continuous output, asynchronous
-open/write failure, exclusive restart lease, pending-open cancellation and
-repeated disposal. Studio's macOS queue test exercises its actual native ABI,
+open/write failure, exclusive restart lease, pending-open cancellation,
+throwing cancellation and close callbacks, and concurrent disposal.
+Studio's macOS queue test exercises its actual native ABI,
 renderer, IOSurface and 1800-frame memory check through the shared SDK output;
 no system camera is registered and no physical input is opened. Studio's
 Windows `--virtual-camera-probe` keeps its actual Media Source sample test and

@@ -14,7 +14,7 @@ public sealed unsafe class DmaBufVideoCompositor : IDisposable
 {
     /// <summary>Maximum scene size with the current bridge. Individual VPP passes are smaller.</summary>
     public const int MaximumLayers = 128;
-    readonly int limit;
+    internal int LayerLimit { get; }
     readonly Context context;
     ComputeContext? compute;
     bool checkedCompute;
@@ -25,41 +25,21 @@ public sealed unsafe class DmaBufVideoCompositor : IDisposable
 #endif
     /// <summary>True when the latest TryCompose call used Vulkan on the selected VA render node.</summary>
     public bool UsedVulkan { get; private set; }
-    MemoryHandle[] pins = [];
+    MemoryHandle[] pinBuffer = [];
     readonly int width, height;
     public VideoLayerFormat Format { get; }
 
     /// <summary>Checks for a native composition path and output pool. Does not test caller-owned DMA-BUF imports.</summary>
-    public static bool IsSupported(int width, int height) => ProbeLayerLimit(width, height) != 0;
-
-    internal static int ProbeLayerLimit(int width, int height, DmaBufFrame? input = null,
-        VideoLayerFormat format = VideoLayerFormat.Nv12Bt601, bool compute = false)
+    public static bool IsSupported(int width, int height)
     {
-        if (!OperatingSystem.IsLinux() || !ValidCanvas(width, height)) return 0;
+        if (!OperatingSystem.IsLinux() || !GpuVideoCapabilities.ValidCanvas(width, height)) return false;
         try
         {
-            using var compositor = new DmaBufVideoCompositor(width, height, format);
-            if (compute && (!compositor.SupportsCompute || input == null)) return 0;
-            if (input != null)
-            {
-                var layer = new GpuVideoLayer(input, 0, 0, width, height);
-                var overlay = layer;
-                if (compute)
-                {
-                    var alpha = new byte[width * height];
-                    alpha.AsSpan().Fill(128);
-                    overlay = layer with { Alpha = alpha, CornerRadius = 8 };
-                }
-                using var result = compositor.TryCompose([layer, overlay]);
-                if (result == null) return 0;
-            }
-            return compositor.limit;
+            using var compositor = new DmaBufVideoCompositor(width, height);
+            return compositor.LayerLimit > 0;
         }
-        catch (NotSupportedException) { return 0; }
+        catch (NotSupportedException) { return false; }
     }
-
-    static bool ValidCanvas(int w, int h) =>
-        w is >= 2 and <= 8192 && h is >= 2 and <= 8192 && ((w | h) & 1) == 0;
 
     public DmaBufVideoCompositor(int width, int height) : this(width, height, VideoLayerFormat.Nv12Bt601) { }
 
@@ -72,7 +52,7 @@ public sealed unsafe class DmaBufVideoCompositor : IDisposable
 #if HAISHINKIT_VULKAN
         this.allowVulkan = allowVulkan;
 #endif
-        if (!ValidCanvas(width, height)) throw new ArgumentException("Expected even dimensions in the range 2–8192.");
+        if (!GpuVideoCapabilities.ValidCanvas(width, height)) throw new ArgumentException("Expected even dimensions in the range 2–8192.");
         if (format is not (VideoLayerFormat.Nv12Bt601 or VideoLayerFormat.P010HlgBt2020))
             throw new ArgumentOutOfRangeException(nameof(format));
         DmaBufFrame.RequireBridge();
@@ -92,13 +72,13 @@ public sealed unsafe class DmaBufVideoCompositor : IDisposable
         }
         if (!context.IsInvalid)
         {
-            try { limit = Math.Clamp(hk_va_vpp_max_layers(), 1, MaximumLayers); }
-            catch (EntryPointNotFoundException) { limit = 16; } // Single-pass bridges.
+            try { LayerLimit = Math.Clamp(hk_va_vpp_max_layers(), 1, MaximumLayers); }
+            catch (EntryPointNotFoundException) { LayerLimit = 16; } // Single-pass bridges.
             return;
         }
         if (SupportsCompute)
         {
-            limit = MaximumLayers;
+            LayerLimit = MaximumLayers;
             return;
         }
         context.Dispose();
@@ -112,20 +92,10 @@ public sealed unsafe class DmaBufVideoCompositor : IDisposable
     public static bool CanCompose(int width, int height, ReadOnlySpan<GpuVideoLayer> layers) =>
         CanCompose(width, height, layers, VideoLayerFormat.Nv12Bt601);
 
-    public static bool CanCompose(int width, int height, ReadOnlySpan<GpuVideoLayer> layers, VideoLayerFormat format)
-    {
-        if (!ValidCanvas(width, height) || layers.Length is < 1 or > MaximumLayers ||
-            format is not (VideoLayerFormat.Nv12Bt601 or VideoLayerFormat.P010HlgBt2020)) return false;
-        bool hlg = format == VideoLayerFormat.P010HlgBt2020;
-        foreach (ref readonly var layer in layers)
-        {
-            if (layer.Frame is not DmaBufFrame dma || dma.Image.IsClosed || !layer.IsValid(hlg) ||
-                layer.X is < -8192 or > 8192 || layer.Y is < -8192 or > 8192 ||
-                layer.DrawWidth > 8192 || layer.DrawHeight > 8192 ||
-                layer.MaskWidth > 8192 || layer.MaskHeight > 8192) return false;
-        }
-        return true;
-    }
+    public static bool CanCompose(int width, int height, ReadOnlySpan<GpuVideoLayer> layers, VideoLayerFormat format) =>
+        format is VideoLayerFormat.Nv12Bt601 or VideoLayerFormat.P010HlgBt2020 &&
+        GpuVideoCapabilities.CanCompose(width, height, layers,
+            format == VideoLayerFormat.P010HlgBt2020, VideoSurfaceStorage.DmaBuf);
 
     // Prefer the existing compute sampler on capable drivers. Without
     // VA sharing, opaque P010 may still use verified VPP scaling and clipping.
@@ -183,9 +153,8 @@ public sealed unsafe class DmaBufVideoCompositor : IDisposable
                 candidate = null;
             }
         }
-        catch (Exception error) when (error is Silk.NET.Core.Loader.SymbolLoadingException or TypeInitializationException ||
-            GpuVideoCapabilities.Recoverable(error)) { }
-        finally { candidate?.Dispose(); }
+        catch (Exception error) when (OptionalVulkan.Recoverable(error)) { }
+        finally { OptionalVulkan.Release(ref candidate); }
         return vulkan;
     }
 
@@ -227,15 +196,9 @@ public sealed unsafe class DmaBufVideoCompositor : IDisposable
     {
         ObjectDisposedException.ThrowIf(context.IsClosed, this);
         UsedVulkan = false;
-        if (layers.Length > limit || !CanCompose(width, height, layers, Format)) return null;
-        // Match the CPU, D3D11 and Metal paths. Hidden layers must not cause an
-        // opaque foreground to lose saturated P010 values in an RGB round trip.
-        if (Format == VideoLayerFormat.P010HlgBt2020 &&
-            layers[^1] is { Frame: DmaBufFrame foreground, Format: VideoLayerFormat.P010HlgBt2020,
-                X: 0, Y: 0, Opacity: 255, HasMask: false } top &&
-            foreground.Width == width && foreground.Height == height &&
-            top.DrawWidth == width && top.DrawHeight == height)
-            return foreground.Retain();
+        if (layers.Length > LayerLimit || !CanCompose(width, height, layers, Format)) return null;
+        if (Format == VideoLayerFormat.P010HlgBt2020 && layers[^1].IsOpaqueHlgCanvas(width, height))
+            return ((DmaBufFrame)layers[^1].Frame).Retain();
 
         bool useCompute = context.IsInvalid || NeedsCompute(layers);
         if (useCompute && !SupportsCompute) return null;
@@ -253,8 +216,11 @@ public sealed unsafe class DmaBufVideoCompositor : IDisposable
                 UsedVulkan = result != null;
                 return result;
             }
-            catch (Exception error) when (error is Silk.NET.Core.Loader.SymbolLoadingException ||
-                GpuVideoCapabilities.Recoverable(error)) { }
+            catch (Exception error) when (OptionalVulkan.Recoverable(error))
+            {
+                // A rejected image may be transient. Missing loader functions are permanent.
+                if (OptionalVulkan.LoaderFailure(error)) OptionalVulkan.Release(ref vulkan);
+            }
         }
 #endif
         return null;
@@ -262,34 +228,28 @@ public sealed unsafe class DmaBufVideoCompositor : IDisposable
 
     DmaBufFrame? TryVa(ReadOnlySpan<GpuVideoLayer> layers, bool useCompute)
     {
-        if (useCompute && pins.Length < layers.Length) Array.Resize(ref pins, layers.Length);
+        if (useCompute && pinBuffer.Length < layers.Length) Array.Resize(ref pinBuffer, layers.Length);
+        var pins = new NativeCompositionLayers(layers.Length, pinBuffer);
         var parameters = stackalloc ComputeLayer[useCompute ? layers.Length : 0];
         var images = stackalloc nint[layers.Length];
-        var rects = stackalloc int[layers.Length * 5];
+        var rects = stackalloc int[layers.Length * NativeCompositionLayers.RectLength];
         int held = 0;
         try
         {
             foreach (ref readonly var layer in layers)
             {
                 var dma = (DmaBufFrame)layer.Frame;
-                int* rect = rects + held * 5;
-                rect[0] = layer.X; rect[1] = layer.Y;
-                rect[2] = layer.DrawWidth; rect[3] = layer.DrawHeight;
-                rect[4] = layer.Opacity;
-
                 int index = held;
+                NativeCompositionLayers.WriteRect(rects + index * NativeCompositionLayers.RectLength, layer);
                 images[index] = hk_va_surface_retain(dma.Image);
                 held++;
                 if (useCompute)
                 {
-                    if (!layer.Alpha.IsEmpty)
-                    {
-                        pins[index] = layer.Alpha.Pin();
-                        if (pins[index].Pointer == null) return null;
-                    }
+                    byte* alpha = pins.PinAlpha(index, layer.Alpha);
+                    if (alpha == null && !layer.Alpha.IsEmpty) return null;
                     parameters[index] = new ComputeLayer
                     {
-                        Alpha = (byte*)pins[index].Pointer, AlphaSize = layer.Alpha.Length,
+                        Alpha = alpha, AlphaSize = layer.Alpha.Length,
                         Format = layer.Format, Radius = layer.EffectiveRadius,
                         MaskWidth = layer.MaskWidth, MaskHeight = layer.MaskHeight
                     };
@@ -298,18 +258,16 @@ public sealed unsafe class DmaBufVideoCompositor : IDisposable
             var image = useCompute
                 ? hk_va_compute_compose(compute!, held, images, rects, parameters, out var layout)
                 : hk_va_vpp_compose(context, held, images, rects, out layout);
-            if (DmaBufFrame.Validate(image, layout, out var uvObject) && layout.Width == width &&
-                layout.Height == height && layout.Format == Format) return new DmaBufFrame(image, layout, uvObject);
-            VaapiDevice.Report("VA-API could not import, compose or export this scene.");
-            image.Dispose();
-            return null;
+            var frame = DmaBufFrame.TryAdopt(image, layout, Format, (width, height));
+            if (frame == null) VaapiDevice.Report("VA-API could not import, compose or export this scene.");
+            return frame;
         }
         finally
         {
             for (int i = 0; i < held; i++)
             {
                 hk_va_surface_release(images[i]);
-                if (useCompute) pins[i].Dispose();
+                if (useCompute) pins.Unpin(i);
             }
         }
     }
@@ -317,10 +275,13 @@ public sealed unsafe class DmaBufVideoCompositor : IDisposable
     public void Dispose()
     {
 #if HAISHINKIT_VULKAN
-        vulkan?.Dispose();
+        try { OptionalVulkan.Release(ref vulkan); }
+        finally
 #endif
-        compute?.Dispose();
-        context.Dispose();
+        {
+            try { compute?.Dispose(); }
+            finally { context.Dispose(); }
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]

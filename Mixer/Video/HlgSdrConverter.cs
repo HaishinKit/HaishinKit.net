@@ -43,10 +43,17 @@ public static class HlgSdrConverter
     {
         Validate(frame);
         cancellation.ThrowIfCancellationRequested();
+        var target = new byte[frame.Pixels.Length / 2];
+        ConvertValidatedPixels(frame, target, cancellation);
+        return new ScreenFrame(target, frame.Width, frame.Height, frame.Alpha.IsEmpty ? default : frame.Alpha.ToArray());
+    }
+
+    // Both entry points validate the P010 frame before providing an exact-size NV12 target.
+    internal static void ConvertValidatedPixels(ScreenFrame frame, byte[] target, CancellationToken cancellation)
+    {
         int width = frame.Width;
         int height = frame.Height;
         int luma = width * height;
-        var target = new byte[luma + luma / 2];
         int bands = luma < 640 * 360 ? 1 : Math.Min(4, Environment.ProcessorCount);
         if (bands == 1)
         {
@@ -61,7 +68,6 @@ public static class HlgSdrConverter
                 band => ConvertRows(frame.Pixels, target, width, luma,
                     rowPairs * band / bands * 2, rowPairs * (band + 1) / bands * 2, cancellation));
         }
-        return new ScreenFrame(target, width, height, frame.Alpha.IsEmpty ? default : frame.Alpha.ToArray());
     }
 
     internal static void Validate(ScreenFrame frame)

@@ -67,24 +67,47 @@ public static class X11WindowCapture
 
     internal static bool IsWindow(MediaDevice device) => targets.TryGetValue(device, out _);
 
-    // XCB can block indefinitely. Detach a stalled reader on cancellation, but
-    // drain any active receiver and never let the reader call it again.
+    internal static bool SameWindow(MediaDevice left, MediaDevice right) =>
+        targets.TryGetValue(left, out var a) && targets.TryGetValue(right, out var b) && a == b;
+
     internal static void Read(MediaDevice device, (int Width, int Height)? targetSize, int rate,
         Action<ScreenFrame> receive, CancellationToken token)
     {
-        if (!IsAvailable || !targets.TryGetValue(device, out var target) || target.Missing || !readers.Wait(0))
+        token.ThrowIfCancellationRequested();
+        if (!IsAvailable || !targets.TryGetValue(device, out var target) || target.Missing)
             throw new IOException("X11 window capture unavailable");
+        ReadFrames(targetSize, rate, receive, token,
+            publish => hk_capture_window(target.Handle, target.Pid, publish), TimeProvider.System);
+    }
+
+    // XCB can block indefinitely, even during connection setup. A detached native call
+    // keeps its reader slot until it exits, but must never call the receiver again.
+    private static void ReadFrames((int Width, int Height)? targetSize, int rate,
+        Action<ScreenFrame> receive, CancellationToken token, Func<Frame, int> capture, TimeProvider clock)
+    {
+        var startup = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         DesktopCapture.FrameConverter? converter = new(targetSize);
         var gate = new object();
         Action<ScreenFrame>? sink = receive;
-        var wake = new ManualResetEventSlim();
         Exception? failure = null;
+        if (!readers.Wait(0, token)) throw new IOException("X11 window capture unavailable");
+        var wake = new ManualResetEventSlim();
+        long started = clock.GetTimestamp();
+        void ResolveStartup()
+        {
+            // The XCB thread can deliver a frame or report an error before an
+            // overdue timer runs. Only the first event ends the startup wait.
+            if (!startup.Task.IsCompleted)
+                startup.TrySetResult(clock.GetElapsedTime(started) < ScreenFrameTimeout.Limit);
+        }
         int Publish(nint data, int width, int height)
         {
             try
             {
                 var current = Volatile.Read(ref converter);
                 if (current == null || token.IsCancellationRequested) return 0;
+                ResolveStartup();
+                if (!startup.Task.Result) return 0;
                 long start = Stopwatch.GetTimestamp();
                 var frame = current.ConvertFrame(data, width, height, checked(width * 4));
                 lock (gate)
@@ -97,20 +120,36 @@ public static class X11WindowCapture
             }
             catch (Exception e) { failure = e; return -1; }
         }
-        var pending = Task.Factory.StartNew(() =>
-        {
-            try { return hk_capture_window(target.Handle, target.Pid, Publish); }
-            finally { readers.Release(); }
-        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        Task<int> pending;
         try
         {
+            pending = Task.Factory.StartNew(() =>
+            {
+                try { return capture(Publish); }
+                finally
+                {
+                    ResolveStartup();
+                    readers.Release();
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }
+        catch { readers.Release(); wake.Dispose(); throw; }
+        try
+        {
+            using (clock.CreateTimer(_ => startup.TrySetResult(false), null, ScreenFrameTimeout.Limit, Timeout.InfiniteTimeSpan))
+            {
+                bool ready = startup.Task.WaitAsync(token).GetAwaiter().GetResult();
+                token.ThrowIfCancellationRequested();
+                if (!ready) throw new TimeoutException("The selected X11 window produced no video frames.");
+            }
             int status = pending.WaitAsync(token).GetAwaiter().GetResult();
+            token.ThrowIfCancellationRequested();
             if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
             if (status != 0) throw new IOException("X11 window closed or unavailable");
         }
         finally
         {
-            // A blocked XCB call can retain Publish after cancellation. Only an
+            // A blocked XCB call can retain Publish after cancellation or timeout. Only an
             // in-flight conversion needs to keep the resize buffer alive.
             Volatile.Write(ref converter, null);
             lock (gate) sink = null;

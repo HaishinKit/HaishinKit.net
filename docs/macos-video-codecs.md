@@ -99,6 +99,21 @@ creation failure or first keyframe failure falls back to libaom before any
 frame is delivered. The decoder keeps its backend for dependent frames.
 Reset the decoder to retry hardware after a software fallback.
 
+For both SDR and HLG, `VideoToolboxAv1Decoder` holds standalone sized sequence
+headers, temporal delimiters, metadata and padding until the next picture.
+Only the picture supplies presentation and decode timestamps. The decoder
+rejects more than 65,535 bytes of pending OBUs and discards pending data on
+drain, reset or disposal. A delimiter alone never submits an empty sample.
+
+Check split headers, timestamps and buffer limits with a synthetic bridge on
+macOS, including Macs without AV1 hardware. Run from the SDK root:
+
+```sh
+stub="$(mktemp -d)"
+cc -dynamiclib validation/macos-videotoolbox/av1-auxiliary-stub.c -o "$stub/libhkvt.dylib"
+DYLD_LIBRARY_PATH="$stub" dotnet run -c Release --project validation/macos-videotoolbox -- --av1-auxiliary
+```
+
 To reuse a hardware picture in a mixer, see [native playback](video-surfaces.md).
 AV1 SDR uses NV12 and Main10 HLG uses P010. The latter requires explicit
 VideoToolbox playback and `preferGpuFrames: true` on the HLG decoder registry.
@@ -135,6 +150,7 @@ bash Codecs/VideoToolbox/native/build.sh "$out/libhkvt.dylib"
 bash Codecs/Portable/native/build-macos.sh "$out/libhkvideo.dylib"
 bash validation/macos-videotoolbox/av1-fallback.sh "$out"
 DYLD_LIBRARY_PATH="$out" dotnet run -c Release --project validation/macos-videotoolbox -- --av1
+DYLD_LIBRARY_PATH="$out" dotnet run -c Release -f net10.0 --project validation/desktop-codecs -- --av1-timing
 opus="$(brew --prefix opus)/lib"
 bash Codecs/Opus/native/build.sh "$out/libhkopus.dylib" "$opus/libopus.dylib"
 DYLD_LIBRARY_PATH="$out:$opus" dotnet run -c Release --project validation/macos-videotoolbox -- --av1-hlg-rtmp
@@ -143,7 +159,9 @@ DYLD_LIBRARY_PATH="$out:$opus" dotnet run -c Release --project validation/macos-
 `--av1` reports the actual SDR and HLG backends. On an AV1-capable Mac,
 repeat it with `--hardware-av1` to fail if either decoder uses software.
 The fallback script simulates a positive hardware probe followed by session
-creation failure and checks both formats with real libaom.
+creation failure and checks both formats with real libaom. `--av1-timing` selects
+libaom explicitly and checks SDR and HLG frame durations across frame rate changes,
+timestamp discontinuities and decoder resets.
 
 With the HEVC bridge and Opus available, run `validation/linux-hevc-hlg` with
 `--rtmp` to check HEVC playback and the advertised HLG formats. Run a separate

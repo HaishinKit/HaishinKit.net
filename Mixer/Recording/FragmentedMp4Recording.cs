@@ -1,113 +1,95 @@
-using System.IO;
 using static HaishinKit.Mixer.Recording.Mp4Box;
-using HaishinKit.Codecs;
 using HaishinKit.Streaming;
 
 namespace HaishinKit.Mixer.Recording;
 
 /// <summary>Writes H.264/AAC samples to a new fragmented MP4 without buffering the recording in memory.</summary>
-/// <remarks>The final destination is published only after a successful close; existing destinations are never overwritten.</remarks>
+/// <remarks>Supply Annex B H.264 without B-frames, starting with an IDR. Changes to the SPS or PPS
+/// abort the recording. Calls must be serialized. CloseAsync or Dispose publishes a successful
+/// recording without overwriting an existing file.</remarks>
 public sealed class FragmentedMp4Recording(string path, bool includeAudio) : IStreamSession, IAbortableRecording
 {
-    private readonly string destination = Path.GetFullPath(path);
-    private readonly TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly Mp4RecordingFile recording = new(path);
     private readonly List<StreamSample> earlyAudio = [];
-    private StreamPublishFormat? format;
-    private AvcPacketizer? packetizer;
-    private readonly MemoryStream videoPacket = new();
+    private Mp4VideoSamples? pictures;
+    private AudioStreamFormat? audio;
     private readonly MemoryStream fragment = new(108);
     private Mp4Box? fragmentWriter;
-    private FileStream? file;
-    private string? temporary;
     private uint sequence = 1;
     private long videoEnd;
     private long audioEnd;
-    private bool initialized;
-    private bool closed;
-    private volatile bool mediaWriteFailed;
-    void IAbortableRecording.Abort() => mediaWriteFailed = true;
     private int earlyAudioBytes;
 
-    public bool Saved { get; private set; }
-
-    public Task Completion => completion.Task;
+    public bool Saved => recording.Saved;
+    public Task Completion => recording.Completion;
+    void IAbortableRecording.Abort() => recording.Abort();
 
     public Task PublishAsync(StreamPublishFormat value, CancellationToken cancellation)
     {
         if (value is { IsMultitrack: true })
             throw new NotSupportedException("MP4 recording supports one video and one audio track.");
         cancellation.ThrowIfCancellationRequested();
-        if (closed || format is not null)
-            throw new InvalidOperationException("Create a new MP4 recording session for each file.");
+        recording.CheckCanPublish();
         ArgumentNullException.ThrowIfNull(value);
-        if (value.Video.FrameRate <= 0 || value.Video.FrameRate > Clock || value.Video.Width is < 1 or > ushort.MaxValue || value.Video.Height is < 1 or > ushort.MaxValue)
-            throw new ArgumentOutOfRangeException(nameof(value));
         if (includeAudio && (value.Audio.SampleRate is < 1 or > ushort.MaxValue || value.Audio.Channels is < 1 or > ushort.MaxValue))
             throw new ArgumentOutOfRangeException(nameof(value));
-        if (value.Video.Codec != VideoStreamCodec.H264AnnexB || value.Video.MaxBFrames != 0 ||
-            includeAudio && (value.Audio.Codec != AudioStreamCodec.AacRaw || value.Audio.DecoderConfiguration.Length is < 2 or > 64))
-            throw new NotSupportedException("MP4 recording requires H.264 without B-frames and, when enabled, AAC.");
-        if (File.Exists(destination) || Directory.Exists(destination))
-            throw new IOException("The recording destination already exists.");
-        string staging = Path.Combine(Path.GetDirectoryName(destination)!, $".{Guid.NewGuid():N}.mp4.tmp");
-        file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        temporary = staging;
-        format = value;
-        packetizer = new AvcPacketizer(value.Video.DecoderConfiguration.ToArray());
+        if (includeAudio && (value.Audio.Codec != AudioStreamCodec.AacRaw || value.Audio.DecoderConfiguration.Length is < 2 or > 64))
+            throw new NotSupportedException("Fragmented MP4 requires raw AAC when audio is enabled.");
+        pictures = new(value.Video);
+        audio = includeAudio ? value.Audio : null;
+        recording.Open();
         return Task.CompletedTask;
     }
 
     public Task<bool> SendVideoAsync(StreamSample sample, CancellationToken cancellation)
     {
         if (sample.TrackId != 0) throw new ArgumentException("MP4 accepts only track 0.", nameof(sample));
-        cancellation.ThrowIfCancellationRequested();
-        RequirePublished();
-        videoPacket.SetLength(0);
-        var configuration = packetizer!.WriteFrame(sample.Data, videoPacket, out bool key);
-        if (videoPacket.Length == 0) return Task.FromResult(false);
-        var picture = videoPacket.GetBuffer().AsSpan(0, checked((int)videoPacket.Length));
-        if (!initialized)
+        try
         {
-            WriteHeader(configuration!);
-            initialized = true;
-            foreach (var pending in earlyAudio)
-                WriteAudio(pending);
-            earlyAudio.Clear(); earlyAudioBytes = 0;
+            var file = recording.Active(cancellation);
+            var picture = pictures!.Pack(sample.Data, out bool key, out var entry);
+            if (picture.IsEmpty) return Task.FromResult(false);
+            if (entry != null)
+            {
+                WriteHeader(file, entry);
+                foreach (var pending in earlyAudio)
+                    WriteAudio(file, pending);
+                earlyAudio.Clear(); earlyAudioBytes = 0;
+            }
+            uint duration = Clock / (uint)pictures.Format.FrameRate;
+            WriteSample(file, VideoTrack, sample.PresentationTime.Ticks, duration, picture, key, ref videoEnd);
+            return Task.FromResult(true);
         }
-        uint duration = checked((uint)(Clock / format!.Video.FrameRate));
-        WriteSample(VideoTrack, sample.PresentationTime.Ticks, duration, picture, key, ref videoEnd);
-        return Task.FromResult(true);
+        catch (Exception error) { Finish(error); throw; }
     }
 
     public Task SendAudioAsync(StreamSample sample, CancellationToken cancellation)
     {
         if (sample.TrackId != 0) throw new ArgumentException("MP4 accepts only track 0.", nameof(sample));
-        cancellation.ThrowIfCancellationRequested();
-        RequirePublished();
-        if (!includeAudio)
-            return Task.CompletedTask;
-        if (initialized)
-            WriteAudio(sample);
-        else if (earlyAudio.Count < 128 && sample.Data.Length <= 2 * 1024 * 1024 - earlyAudioBytes)
+        try
         {
-            earlyAudio.Add(sample with { Data = sample.Data.ToArray() });
-            earlyAudioBytes += sample.Data.Length;
+            var file = recording.Active(cancellation);
+            if (!includeAudio)
+                return Task.CompletedTask;
+            if (videoEnd > 0)
+                WriteAudio(file, sample);
+            else if (earlyAudio.Count < 128 && sample.Data.Length <= 2 * 1024 * 1024 - earlyAudioBytes)
+            {
+                earlyAudio.Add(sample with { Data = sample.Data.ToArray() });
+                earlyAudioBytes += sample.Data.Length;
+            }
+            return Task.CompletedTask;
         }
-        return Task.CompletedTask;
+        catch (Exception error) { Finish(error); throw; }
     }
 
-    private void RequirePublished()
+    private void WriteAudio(FileStream file, StreamSample sample)
     {
-        if (closed || format == null) throw new InvalidOperationException("Publish the recording before sending media, and do not send after close.");
+        uint duration = checked((uint)(1024L * Clock / audio!.SampleRate));
+        WriteSample(file, AudioTrack, sample.PresentationTime.Ticks, duration, sample.Data.Span, true, ref audioEnd);
     }
 
-    private void WriteAudio(StreamSample sample)
-    {
-        uint duration = checked((uint)(1024L * Clock / format!.Audio.SampleRate));
-        WriteSample(AudioTrack, sample.PresentationTime.Ticks, duration, sample.Data.Span, true, ref audioEnd);
-    }
-
-    private void WriteSample(uint track, long timestamp, uint duration, ReadOnlySpan<byte> media, bool sync, ref long end)
+    private void WriteSample(FileStream file, uint track, long timestamp, uint duration, ReadOnlySpan<byte> media, bool sync, ref long end)
     {
         long time = Math.Max(timestamp, end);
         long nextEnd = checked(time + duration);
@@ -124,29 +106,21 @@ public sealed class FragmentedMp4Recording(string path, bool includeAudio) : ISt
         b.U32(32); b.Add("trun"u8); b.U32(0x00000701); b.U32(1); b.U32(108);
         b.U32(duration); b.U32(size); b.U32(sync ? 0x02000000u : 0x01010000u);
         b.U32(size + 8); b.Add("mdat"u8);
-        try
-        {
-            file!.Write(fragment.GetBuffer().AsSpan(0, checked((int)fragment.Position)));
-            file.Write(media);
-            end = nextEnd;
-        }
-        catch (IOException)
-        {
-            mediaWriteFailed = true;
-            throw;
-        }
+        file.Write(fragment.GetBuffer().AsSpan(0, checked((int)fragment.Position)));
+        file.Write(media);
+        end = nextEnd;
     }
 
-    private void WriteHeader(byte[] avcConfiguration)
+    private void WriteHeader(FileStream file, byte[] entry)
     {
-        var video = format!.Video;
-        file!.Write(Box("ftyp", b => { b.FourCc("iso6"); b.U32(0); b.FourCc("iso6"); b.FourCc("avc1"); b.FourCc("mp41"); }));
+        var video = pictures!.Format;
+        file.Write(Box("ftyp", b => { b.FourCc("iso6"); b.U32(0); b.FourCc("iso6"); b.FourCc("avc1"); b.FourCc("mp41"); }));
         file.Write(Box("moov", movie =>
         {
             movie.MovieHeader(includeAudio);
-            movie.Track(VideoTrack, video.Width, video.Height, VideoEntry(video, avcConfiguration), EmptyTables);
+            movie.Track(VideoTrack, video.Width, video.Height, entry, EmptyTables);
             if (includeAudio)
-                movie.Track(AudioTrack, 0, 0, AudioEntry(format.Audio), EmptyTables);
+                movie.Track(AudioTrack, 0, 0, AudioEntry(audio!), EmptyTables);
             movie.Add(Box("mvex", mvex =>
             {
                 mvex.Add(Trex(VideoTrack));
@@ -167,33 +141,26 @@ public sealed class FragmentedMp4Recording(string path, bool includeAudio) : ISt
 
     public Task CloseAsync(CancellationToken cancellation)
     {
-        cancellation.ThrowIfCancellationRequested();
-        if (closed)
-            return Task.CompletedTask;
-        Dispose();
-        return Task.CompletedTask;
+        try { return recording.CloseAsync(cancellation, videoEnd > 0); }
+        finally { ReleaseBuffers(); }
     }
 
     public void Dispose()
     {
-        if (closed)
-            return;
-        closed = true;
-        try
-        {
-            file?.Dispose();
-            file = null;
-            if (!mediaWriteFailed && initialized && videoEnd > 0 && temporary is { } staging)
-            {
-                File.Move(staging, destination);
-                temporary = null;
-                Saved = true;
-            }
-        }
-        finally
-        {
-            try { if (temporary is { } staging) File.Delete(staging); }
-            finally { completion.TrySetResult(); }
-        }
+        // Preserve the fragmented writer's implicit close on successful disposal.
+        if (!Completion.IsCompleted) CloseAsync(default);
+    }
+
+    private void Finish(Exception error)
+    {
+        ReleaseBuffers();
+        recording.Finish(error);
+    }
+
+    private void ReleaseBuffers()
+    {
+        earlyAudio.Clear();
+        pictures = null;
+        audio = null;
     }
 }

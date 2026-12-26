@@ -1,3 +1,4 @@
+using HaishinKit.Mixer.Graphics;
 using HaishinKit.Mixer;
 using HaishinKit.Mixer.Audio;
 using HaishinKit.Mixer.Video;
@@ -82,7 +83,22 @@ foreach (bool hlg in new[] { false, true })
         throw new IOException("Steady-state queue allocated after warm-up.");
 }
 
-// Pause inside the first audio callback. The prewarmed buffers must absorb
+// Drain only from the last callback. A queue already draining at Send entry skips warm-up.
+using (var queue = new MediaSendQueue(1920, 1080))
+using (var timeout = new CancellationTokenSource())
+using (var gpu = new NativeFrame(1920, 1080))
+{
+    var sink = new NativeSink(queue);
+    for (int i = 0; i < 6; i++) queue.VideoGpu(TimeSpan.FromTicks(i), gpu);
+    long before = GC.GetAllocatedBytesForCurrentThread();
+    queue.Send(sink, transport, format, timeout, TimeSpan.FromSeconds(5), static _ => { });
+    long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+    if (sink.Count != 6 || bytes >= gpu.ByteCount)
+        throw new IOException($"Native sender processed {sink.Count} frames and allocated {bytes} bytes.");
+    Console.WriteLine($"PASS: 6 native frames, sender {bytes} bytes");
+}
+
+// Switch from native to packed video, then pause inside the first audio callback. The prewarmed buffers must absorb
 // 15 frames and 26 PCM blocks including the one currently owned by the sink.
 using (var queue = new MediaSendQueue(160, 96))
 using (var timeout = new CancellationTokenSource())
@@ -92,6 +108,9 @@ using (var resume = new ManualResetEventSlim())
     var sink = new BlockedSink(entered, resume);
     var frame = new byte[160 * 96 * 3 / 2];
     var block = new short[1920];
+    using var gpu = new NativeFrame(160, 96);
+    queue.VideoGpu(default, gpu);
+    queue.Video(default, frame);
     queue.Audio(default, block);
     var worker = Task.Run(() => queue.Send(sink, transport, format, timeout, TimeSpan.FromSeconds(10), static _ => { }));
     try
@@ -109,7 +128,7 @@ using (var resume = new ManualResetEventSlim())
         resume.Set();
         await worker.WaitAsync(TimeSpan.FromSeconds(10));
     }
-    if (sink.Video != 15 || sink.Audio != 26) throw new IOException("Lost queued media after stall.");
+    if (sink.Native != 1 || sink.Video != 16 || sink.Audio != 26) throw new IOException("Lost queued media after stall.");
     Console.WriteLine("PASS: short sender stall, 15 SDR frames and 26 PCM blocks, 0 B");
 }
 
@@ -167,9 +186,14 @@ sealed class Sink(bool hlg) : IFormattedMediaMixerOutput
     }
 }
 
-sealed class BlockedSink(ManualResetEventSlim entered, ManualResetEventSlim resume) : IFormattedMediaMixerOutput
+sealed class BlockedSink(ManualResetEventSlim entered, ManualResetEventSlim resume) : IFormattedMediaMixerOutput, IGpuVideoOutput
 {
-    public int Video, Audio;
+    public int Native, Video, Audio;
+    public GpuVideoSubmission SubmitGpuVideo(TimeSpan time, GpuVideoFrame frame)
+    {
+        Native++;
+        return GpuVideoSubmission.Accepted;
+    }
     public void OnVideo(TimeSpan time, ReadOnlySpan<byte> bytes, int width, int height) => Video++;
     public void OnAudio(TimeSpan time, ReadOnlySpan<short> samples, MixerAudioFormat format)
     {
@@ -177,4 +201,24 @@ sealed class BlockedSink(ManualResetEventSlim entered, ManualResetEventSlim resu
         entered.Set();
         if (!resume.Wait(7000)) throw new TimeoutException("Sender was never resumed.");
     }
+}
+
+sealed class NativeFrame(int width, int height)
+    : GpuVideoFrame(width, height, VideoLayerFormat.Nv12Bt601, VideoSurfaceStorage.IOSurface)
+{
+    public override GpuVideoFrame Retain() => new NativeFrame(Width, Height);
+    public override bool TryCopyTo(Span<byte> pixels) => throw new InvalidOperationException();
+    public override void Dispose() { }
+}
+
+sealed class NativeSink(MediaSendQueue queue) : IFormattedMediaMixerOutput, IGpuVideoOutput
+{
+    public int Count;
+    public GpuVideoSubmission SubmitGpuVideo(TimeSpan time, GpuVideoFrame frame)
+    {
+        if (++Count == 6) queue.Drain();
+        return GpuVideoSubmission.Accepted;
+    }
+    public void OnVideo(TimeSpan time, ReadOnlySpan<byte> bytes, int width, int height) => throw new InvalidOperationException();
+    public void OnAudio(TimeSpan time, ReadOnlySpan<short> samples, MixerAudioFormat format) => throw new InvalidOperationException();
 }

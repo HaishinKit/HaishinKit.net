@@ -238,15 +238,7 @@ internal static unsafe partial class Mf
     private static void AddBuffer(nint sample, nint buffer) =>
         Check(((delegate* unmanaged[Stdcall]<nint, nint, int>)Slot(sample, 42))(sample, buffer));
 
-    internal static EncodedSample ReadPacket(nint sample)
-    {
-        EncodedPacketWriter writer = default;
-        long? offset = null;
-        ReadPacketInto(sample, ref writer, null, ref offset);
-        return writer.Single!;
-    }
-
-    private static void ReadPacketInto(nint sample, ref EncodedPacketWriter writer,
+    internal static void ReadPacketInto(nint sample, ref EncodedPacketWriter writer,
         long? firstInputTime, ref long? timestampOffset)
     {
         long time;

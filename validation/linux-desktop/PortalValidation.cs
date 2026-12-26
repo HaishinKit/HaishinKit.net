@@ -1,4 +1,5 @@
 using HaishinKit.Mixer.Devices;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 internal sealed class PortalValidation : IPortalRestoreStore
@@ -19,6 +20,70 @@ internal sealed class PortalValidation : IPortalRestoreStore
     }
 
     [DllImport("hkscreen")] static extern int hk_portal_test_stub();
+
+    // Use the same fixture for Linux portal and macOS picker entry points. The Linux
+    // discovery probe also needs libhkscreen.so on LD_LIBRARY_PATH.
+    internal static async Task CheckPickerAsync(string path)
+    {
+        nint stub = NativeLibrary.Load(Path.GetFullPath(path));
+        _ = NativeLibrary.GetExport(stub, "hk_portal_test_stub");
+        NativeLibrary.SetDllImportResolver(typeof(DesktopCapture).Assembly,
+            (name, _, _) => name is "hkscreen" or "hkscreenmac" ? stub : 0);
+        Environment.SetEnvironmentVariable("WAYLAND_DISPLAY", "wayland-validation");
+        const string single = "portal", multiple = "portal:multiple";
+        static async Task Check(string id, int rate, bool sourceSize)
+        {
+            var device = new MediaDevice(id, "Synthetic picker", MediaDeviceKind.Screen);
+            int frames = 0;
+            void Receive(HaishinKit.Mixer.Screens.ScreenFrame _) => frames++;
+            await using var session = sourceSize ? MediaDeviceSession.ScreenAtSourceSize(Receive, rate)
+                : MediaDeviceSession.Screen(Receive, 2, 2, rate);
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(16));
+            var elapsed = Stopwatch.StartNew();
+            await session.SwitchAsync(device);
+            try
+            {
+                await session.Completion.WaitAsync(limit.Token);
+                if (rate is not (22 or 23) || frames != 1)
+                    throw new InvalidOperationException($"Unexpected normal completion at {rate} fps ({frames} frames).");
+            }
+            catch (IOException error) when (rate == 21 && error.Message == "Sharing declined." && frames == 0) { }
+            catch (TimeoutException) when (rate is 24 or 25 && frames == 0)
+            {
+                if (elapsed.Elapsed < TimeSpan.FromSeconds(rate == 24 ? 11 : 10))
+                    throw new InvalidOperationException("Picker setup counted towards the first-frame wait.");
+                if (DesktopCapture.PortalRestoreStore == null)
+                {
+                    await session.SwitchAsync(device);
+                    var retry = session.Completion;
+                    await Task.Delay(150, limit.Token);
+                    if (retry.IsCompleted) throw new InvalidOperationException("Picker failed to restart.");
+                    await session.SwitchAsync(null).WaitAsync(limit.Token);
+                    await retry;
+                }
+            }
+            if (elapsed.Elapsed < TimeSpan.FromSeconds(10))
+                throw new InvalidOperationException($"Picker exited too early at {rate} fps.");
+        }
+
+        // Long-running selection, idle before/after the start marker, and no first frame
+        // after delayed and immediate stream starts. Rate selects the scenario in portal-stub.c.
+        await Task.WhenAll(Check(single, 21, true), Check(single, 22, true), Check(single, 23, false),
+            Check(single, 24, false), Check(OperatingSystem.IsLinux() ? multiple : single, 25, true));
+        if (OperatingSystem.IsLinux())
+        {
+            var store = new PortalValidation();
+            store.tokens[multiple] = "many";
+            DesktopCapture.PortalRestoreStore = () => store;
+            try
+            {
+                await Check(multiple, 25, true);
+                if (store.tokens[multiple] != "renewed") throw new Exception("The restore token was not replaced.");
+            }
+            finally { DesktopCapture.PortalRestoreStore = null; }
+        }
+        Console.WriteLine("PASS synthetic screen picker selection, refusal, first-frame timeout, idle, restart and stop.");
+    }
 
     internal static async Task Run(bool legacy)
     {

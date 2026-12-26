@@ -4,7 +4,7 @@ namespace HaishinKit.Mixer.Audio;
 public sealed class PcmInputBuffer
 {
     readonly short[] buffer;
-    int count;
+    int head, count;
     bool muted;
 
     public PcmInputBuffer() : this(48_000) { }
@@ -18,7 +18,7 @@ public sealed class PcmInputBuffer
         {
             lock (buffer)
             {
-                if (muted != value) count = 0;
+                if (muted != value) head = count = 0;
                 muted = value;
             }
         }
@@ -26,7 +26,7 @@ public sealed class PcmInputBuffer
 
     public void Clear()
     {
-        lock (buffer) count = 0;
+        lock (buffer) head = count = 0;
     }
 
     public void Append(short[] samples)
@@ -41,11 +41,18 @@ public sealed class PcmInputBuffer
         lock (buffer)
         {
             if (muted) return;
-            int incoming = Math.Min(samples.Length, buffer.Length);
-            int keep = Math.Min(count, buffer.Length - incoming);
-            if (keep < count) Array.Copy(buffer, count - keep, buffer, 0, keep);
-            samples[(samples.Length - incoming)..].CopyTo(buffer.AsSpan(keep));
-            count = keep + incoming;
+            if (samples.Length > buffer.Length) samples = samples[^buffer.Length..];
+            int tail = (head + count) % buffer.Length;
+            int first = Math.Min(samples.Length, buffer.Length - tail);
+            samples[..first].CopyTo(buffer.AsSpan(tail));
+            samples[first..].CopyTo(buffer);
+            count += samples.Length;
+            if (count > buffer.Length)
+            {
+                // The write overwrote the oldest samples. The new tail is also the head.
+                head = (tail + samples.Length) % buffer.Length;
+                count = buffer.Length;
+            }
         }
     }
 
@@ -55,10 +62,12 @@ public sealed class PcmInputBuffer
         lock (buffer)
         {
             int take = Math.Min(count, destination.Length);
-            buffer.AsSpan(0, take).CopyTo(destination);
+            int first = Math.Min(take, buffer.Length - head);
+            buffer.AsSpan(head, first).CopyTo(destination);
+            buffer.AsSpan(0, take - first).CopyTo(destination[first..]);
             destination[take..].Clear();
+            head = (head + take) % buffer.Length;
             count -= take;
-            Array.Copy(buffer, take, buffer, 0, count);
         }
     }
 }

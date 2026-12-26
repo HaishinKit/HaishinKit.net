@@ -4,4 +4,8 @@
     <Description>VP8 and VP9 software video encoding and decoding with libvpx.</Description>
     <PackageTags>HaishinKit;streaming;codecs;VP8;VP9;libvpx;video</PackageTags>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Portable/SoftwareDecoderInput.cs" />
+    <Compile Include="../Portable/SoftwareSdrOutput.cs" />
+  </ItemGroup>
 </Project>

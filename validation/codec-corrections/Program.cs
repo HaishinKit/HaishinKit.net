@@ -1,6 +1,6 @@
 using System.Reflection;
+using System.Runtime.InteropServices;
 using HaishinKit.Codecs;
-using HaishinKit.Mixer.Screens;
 using HaishinKit.Streaming;
 
 static void Require(bool value, string error) { if (!value) throw new IOException(error); }
@@ -39,26 +39,20 @@ var assembly = typeof(VideoCodecRegistry).Assembly;
 var cropType = assembly.GetType("HaishinKit.Playback.AvcDisplayCrop")!;
 var crop = Activator.CreateInstance(cropType, true)!;
 var observe = cropType.GetMethod("Observe", BindingFlags.Instance | BindingFlags.NonPublic)!.CreateDelegate<Observe>(crop);
-ScreenFrame Apply(ScreenFrame frame) => (ScreenFrame)cropType.GetMethod("Apply", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(crop, [frame])!;
+var displayRectangle = cropType.GetMethod("DisplayRectangle", BindingFlags.Instance | BindingFlags.NonPublic)!
+    .CreateDelegate<Func<int, int, (int Left, int Top, int Width, int Height)>>(crop);
 var bits = new Bits();
 bits.Write(66,8); bits.Write(0,8); bits.Write(30,8); bits.Ue(0); bits.Ue(0); bits.Ue(0); bits.Ue(0);
 bits.Ue(1); bits.Write(0,1); bits.Ue(39); bits.Ue(22); bits.Write(1,1); bits.Write(1,1);
 bits.Write(1,1); bits.Ue(0); bits.Ue(0); bits.Ue(0); bits.Ue(4); bits.Write(1,1);
 observe([0,0,0,1,0x67,..bits.Bytes(),0,0,0,1,0x68,0x80]);
-var bytes = new byte[640*368*3/2];
-for (int i = 0; i < 640*368; i++) bytes[i] = (byte)(i/640 % 251);
-bytes.AsSpan(640*368).Fill(173);
-var coded = new ScreenFrame(bytes,640,368);
-var displayed = Apply(coded);
-Require(displayed.Width == 640 && displayed.Height == 360, "AVC display extent was not cropped");
-Require(displayed.Pixels.Span[..(640*360)].SequenceEqual(bytes.AsSpan(0,640*360)), "Luma rows changed");
-Require(displayed.Pixels.Span[(640*360)..].ToArray().All(x=>x==173), "Chroma used coded padding as pixels");
-Require(ReferenceEquals(Apply(displayed), displayed), "Already cropped MF frame was cropped twice");
-observe([0,0,1,0x65,1]); Require(Apply(coded).Height == 360, "A slice cleared cached SPS geometry");
+Require(displayRectangle(640, 368) == (0, 0, 640, 360), "AVC display extent was not cropped");
+Require(displayRectangle(640, 360) == (0, 0, 640, 360), "Already cropped MF frame was cropped twice");
+observe([0,0,1,0x65,1]); Require(displayRectangle(640, 368).Height == 360, "A slice cleared cached SPS geometry");
 cropType.GetMethod("Reset", BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(crop, null);
-Require(ReferenceEquals(Apply(coded), coded), "Reset retained old geometry");
-observe([0,0,1,0x67,0]); Require(ReferenceEquals(Apply(coded), coded), "Malformed SPS changed frame geometry");
-Console.WriteLine("PASS: AVC 640x368 coded extent -> 640x360 display, luma/chroma, no double-crop, reset and malformed SPS");
+Require(displayRectangle(640, 368) == (0, 0, 640, 368), "Reset retained old geometry");
+observe([0,0,1,0x67,0]); Require(displayRectangle(640, 368) == (0, 0, 640, 368), "Malformed SPS changed frame geometry");
+Console.WriteLine("PASS: AVC 640x368 coded extent -> 640x360 display, no double-crop, reset and malformed SPS");
 
 var rateType = typeof(OpenH264Codec).Assembly.GetType("HaishinKit.Codecs.OpenH264.OpenH264VideoEncoderFactory+DoubleRateEncoder")!;
 var fake = new Encoder();
@@ -74,6 +68,30 @@ Require(rate.SetTargetBitrate(1_800_000)==1_800_000 && fake.Bitrate==900_000,"60
 rate.RequestKeyFrame(); Require(fake.Key,"Keyframe request was not forwarded");
 Require(rate.Drain().Count==0,"Unexpected delayed OpenH264 frame");
 Console.WriteLine("PASS: all 120 60fps access units keep source PTS/DTS, native clock/bitrate scaling, keyframe and drain");
+
+// Stop at the native create boundary, even on hosts without an OpenH264 bridge.
+var provider = typeof(OpenH264Codec).Assembly;
+var opening = new InvalidOperationException("OpenH264 decoder creation");
+NativeLibrary.SetDllImportResolver(provider, (name, _, _) => name == "hkopenh264" ? throw opening : 0);
+var factoryType = provider.GetType("HaishinKit.Codecs.OpenH264.OpenH264VideoDecoderFactory", true)!;
+var factory = (IVideoDecoderFactory)Activator.CreateInstance(factoryType)!;
+byte[] sps = [0, 0, 1, 0x67, 66, 1, 31, 0x80], pps = [0, 0, 1, 0x68, 0x80], idr = [0, 0, 1, 0x65, 0x81];
+foreach (bool padSps in new[] { true, false })
+{
+    using var decoder = factory.Create(VideoStreamCodec.H264AnnexB, (_, _, _) => throw new IOException());
+    byte[] padded = [.. (padSps ? sps : pps), .. new byte[65536]];
+    void ExpectOpen(byte[] input)
+    {
+        try { decoder.Push(input, TimeSpan.Zero); }
+        catch (InvalidOperationException error) when (error == opening) { return; }
+        throw new IOException("An in-band AVC parameter was discarded at the retention limit.");
+    }
+    ExpectOpen([.. (padSps ? padded : sps), .. (padSps ? pps : padded), .. idr]);
+    decoder.Reset();
+    decoder.Push(idr, TimeSpan.Zero); // The padded set must not survive reset.
+    ExpectOpen([.. padded, .. idr]); // The other set is still cached.
+}
+Console.WriteLine("PASS: OpenH264 accepts in-band SPS/PPS beyond the cache limit without retaining them");
 
 delegate void Observe(ReadOnlySpan<byte> bytes);
 sealed class Bits

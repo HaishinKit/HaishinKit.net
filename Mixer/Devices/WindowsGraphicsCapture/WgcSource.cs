@@ -1,5 +1,5 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Size = HaishinKit.Mixer.Devices.WindowsGraphicsCapture.WgcInterop.Size;
 using static HaishinKit.Interop.Windows.ComInterop;
 using static HaishinKit.Mixer.Devices.WindowsGraphicsCapture.WgcInterop;
 
@@ -8,6 +8,7 @@ namespace HaishinKit.Mixer.Devices.WindowsGraphicsCapture;
 internal sealed class WgcSource : IDisposable
 {
     private readonly CaptureDevice11 device;
+    private readonly WgcFrameWait wait;
     private readonly Closed closed = new();
     private readonly CaptureRect? monitorArea;
     private readonly Size? fixedCanvas;
@@ -17,13 +18,12 @@ internal sealed class WgcSource : IDisposable
     private long? subscription;
     private Size size;
     private CaptureRect area;
-    private long started;
-    private bool restartPending;
     internal bool Ready { get; private set; }
 
-    internal WgcSource(CaptureDevice11 device, nint handle, Size? canvas, CaptureRect? monitorArea)
+    internal WgcSource(CaptureDevice11 device, WgcFrameWait wait, nint handle, Size? canvas, CaptureRect? monitorArea)
     {
         this.device = device;
+        this.wait = wait;
         this.monitorArea = monitorArea;
         fixedCanvas = canvas;
         try
@@ -34,6 +34,7 @@ internal sealed class WgcSource : IDisposable
             pool = CreatePool(device.Direct3D, size);
             session = CreateSession(pool, item);
             Allocate();
+            wait.Start();
             Start(session);
         }
         catch { Dispose(); throw; }
@@ -45,10 +46,24 @@ internal sealed class WgcSource : IDisposable
         staging = device.CreateStaging(size);
         area = monitorArea ?? new CaptureRect(0, 0, size.Width, size.Height).Fit((Canvas.Width, Canvas.Height));
         Ready = false;
-        started = Stopwatch.GetTimestamp();
     }
 
     internal bool Update(byte[] bgra)
+    {
+        bool copied;
+        try { copied = TryRead(bgra); }
+        catch (Exception e) when (wait.Token.IsCancellationRequested && e is COMException or IOException)
+        {
+            // A pending native read may report device loss while the session stops.
+            throw new OperationCanceledException(null, e, wait.Token);
+        }
+        // Even an empty poll or a GPU readback can cross the deadline.
+        wait.Check();
+        if (copied) Ready = true;
+        return copied;
+    }
+
+    private bool TryRead(byte[] bgra)
     {
         if (closed.Stopped)
         {
@@ -56,14 +71,13 @@ internal sealed class WgcSource : IDisposable
             MonitorChanged = true;
             return false;
         }
-        if (!Ready && Stopwatch.GetElapsedTime(started) > TimeSpan.FromSeconds(10))
-            throw new TimeoutException("Windows Graphics Capture did not deliver a frame.");
 
+        wait.Check();
         // At low frame rates a complete frame can already be waiting after resize.
         nint frame = GetObject(pool, 7); // TryGetNextFrame
         if (frame == 0)
         {
-            if (!Ready && restartPending && Stopwatch.GetElapsedTime(started) > TimeSpan.FromMilliseconds(300))
+            if (wait.TryRestart())
             {
                 // Recreate can discard the last update of a static, resized window.
                 // Restart just this session once to request a fresh initial frame.
@@ -74,7 +88,6 @@ internal sealed class WgcSource : IDisposable
                 pool = CreatePool(device.Direct3D, size);
                 session = CreateSession(pool, item);
                 Start(session);
-                restartPending = false;
             }
             return false;
         }
@@ -83,6 +96,7 @@ internal sealed class WgcSource : IDisposable
         Size content;
         try
         {
+            wait.Check();
             nint newer = GetObject(pool, 7);
             if (newer != 0)
             {
@@ -90,12 +104,9 @@ internal sealed class WgcSource : IDisposable
                 frame = newer;
             }
             content = GetSize(frame, 8); // Direct3D11CaptureFrame.ContentSize
+            wait.Check();
             if (content == size)
-            {
-                if (!device.TryCopy(frame, staging, size, bgra, Canvas.Width * 4, area)) return false;
-                Ready = true;
-                return true;
-            }
+                return device.TryCopy(frame, staging, size, bgra, Canvas.Width * 4, area);
         }
         finally { Close(frame); }
 
@@ -113,7 +124,7 @@ internal sealed class WgcSource : IDisposable
         var previous = Canvas;
         Allocate();
         if (previous == Canvas) Array.Clear(bgra);
-        restartPending = true;
+        wait.WindowResized();
         return false;
     }
 

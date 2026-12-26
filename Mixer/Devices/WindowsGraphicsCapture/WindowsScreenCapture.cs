@@ -28,6 +28,10 @@ internal static class WindowsScreenCapture
     }
 
     static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MediaDevice, WindowSource> windows = new();
+    internal static bool SameWindow(MediaDevice left, MediaDevice right) =>
+        windows.TryGetValue(left, out var a) && windows.TryGetValue(right, out var b) &&
+        a.Handle == b.Handle && a.ProcessId == b.ProcessId;
+
     internal static IEnumerable<MediaDevice> ListWindows(bool refreshing = false)
     {
         // Titles can change during capture. Use the same identity as Validate and
@@ -60,6 +64,7 @@ internal static class WindowsScreenCapture
         {
             using var gpu = new CaptureDevice11();
             var sources = new List<WgcSource>();
+            var wait = new WgcFrameWait(TimeProvider.System, token);
             Size? requested = target is { } dimensions ? new Size(dimensions.Width, dimensions.Height) : null;
             Monitor[] monitors = [];
             try
@@ -67,7 +72,7 @@ internal static class WindowsScreenCapture
                 if (window != null)
                 {
                     Validate(window);
-                    sources.Add(new(gpu, window.Handle, requested, null));
+                    sources.Add(new(gpu, wait, window.Handle, requested, null));
                 }
                 else OpenDesktop(SelectedLayout());
 
@@ -99,6 +104,7 @@ internal static class WindowsScreenCapture
                         for (int retry = 0; requested == null && monitors.SequenceEqual(layout) && retry < 20; retry++)
                         {
                             if (token.WaitHandle.WaitOne(50)) return;
+                            wait.Check();
                             layout = SelectedLayout();
                         }
                         if (monitors.SequenceEqual(layout))
@@ -114,6 +120,7 @@ internal static class WindowsScreenCapture
                     }
                     if (changed && sources.TrueForAll(source => source.Ready))
                     {
+                        wait.Complete();
                         var (width, height) = canvas;
                         var pixels = GC.AllocateUninitializedArray<byte>(width * height * 3 / 2);
                         ScreenFrame.CopyOpaqueBgra32ToNv12(bgra, width, height, width * 4, pixels);
@@ -152,8 +159,8 @@ internal static class WindowsScreenCapture
                     var output = bounds.Fit((canvas.Width, canvas.Height));
                     foreach (var monitor in monitors)
                     {
-                        token.ThrowIfCancellationRequested();
-                        sources.Add(new(gpu, monitor.Handle, canvas, monitor.Rect.Project(bounds, output)));
+                        wait.Check();
+                        sources.Add(new(gpu, wait, monitor.Handle, canvas, monitor.Rect.Project(bounds, output)));
                     }
                 }
             }

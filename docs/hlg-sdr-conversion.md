@@ -8,7 +8,9 @@
 
 Use `Request` for an independently readable result. This path uploads packed P010 and reads back NV12 when Vulkan is available. Its host pixels remain accessible after subsequent requests, reset and disposal.
 
-Use `RequestBorrowed` for one synchronous consumer, such as Studio's render worker. The returned `ScreenFrame` is valid until the next request, reset or disposal. Serialize those calls with use of the result. Pass the original pixel memory into the scene. Reading `Pixels.Span`, pinning or copying pixels requests a host image. To keep a native picture longer, retain the layer before the borrow ends and dispose the owned reference after use.
+Use `RequestBorrowed` for one synchronous consumer, such as Studio's render worker. The returned `ScreenFrame` is valid until the next request, reset or disposal. Serialize those calls with use of the result. The worker reuses up to three sets of buffers for a given size. One result can still be borrowed while the next one is ready and a third is being written. CPU and GPU previews reuse storage for the copied alpha mask. Only CPU conversion needs a packed NV12 output buffer. Copy any planes you need to keep before the borrow ends. When switching to `Request`, allow for a null result while the first owned picture is being converted.
+
+For GPU previews, pass the original pixel memory into the scene. Reading `Pixels.Span`, pinning or copying pixels requests a host image. To keep a native picture longer, call `GpuPlaybackDecoderFactory.Retain` before the borrow ends and dispose the owned reference after use. This retains the GPU pixels only. Copy `preview.Alpha` separately if you also need the mask.
 
 ```csharp
 if (worker.RequestBorrowed(frame, generation) is { } preview)

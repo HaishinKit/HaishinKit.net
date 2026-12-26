@@ -11,16 +11,21 @@ public sealed class GpuVideoScaler : IDisposable
 #if !WINDOWS
     // VA pools are tied to one resolution. Reusing one resizable compositor
     // would reopen every pool on every frame of a multi-level stream.
-    private Dictionary<(int Width, int Height), DmaBufVideoCompositor?>? pools;
+    private Dictionary<(int Width, int Height), (DmaBufVideoCompositor? Pool, GpuVideoDiagnostic? Failure)>? pools;
 #endif
     private bool disposed;
 
     /// <summary>Returns null to request CPU scaling if unavailable. Both dimensions
     /// must be half of the input, rounded down to even. The input remains borrowed.</summary>
-    public GpuVideoFrame? TryScale(GpuVideoFrame source, int width, int height)
+    public GpuVideoFrame? TryScale(GpuVideoFrame source, int width, int height) =>
+        TryScale(source, width, height, out _);
+
+    // A supported operation can also be declined without a native exception.
+    internal GpuVideoFrame? TryScale(GpuVideoFrame source, int width, int height, out GpuVideoDiagnostic? failure)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(source);
+        failure = null;
         if (source.Format != VideoLayerFormat.Nv12Bt601 || width < 2 || height < 2 ||
             width != ((source.Width / 2) & ~1) || height != ((source.Height / 2) & ~1)) return null;
         try
@@ -34,22 +39,33 @@ public sealed class GpuVideoScaler : IDisposable
             if (source is DmaBufFrame)
             {
                 pools ??= [];
-                if (!pools.TryGetValue((width, height), out var pool))
+                var size = (width, height);
+                if (!pools.TryGetValue(size, out var entry))
                 {
                     // At most 12 half-size levels for an 8192-pixel canvas.
                     if (pools.Count >= 12) return null;
-                    pools.Add((width, height), null);
-                    pools[(width, height)] = pool = new DmaBufVideoCompositor(width, height);
+                    pools.Add(size, default);
+                    // Only initialization failures persist. A later image may still compose.
+                    try { entry.Pool = new DmaBufVideoCompositor(width, height); }
+                    catch (Exception error) when (OptionalVulkan.Recoverable(error))
+                    {
+                        entry.Failure = GpuVideoReadback.ScalingFallback(error);
+                    }
+                    pools[size] = entry;
                 }
-                return pool?.TryCompose([layer]);
+                failure = entry.Failure;
+                return entry.Pool?.TryCompose([layer]);
             }
 #endif
-            return VideoCompositor.ComposeNative(width, height, [layer]);
+            var result = VideoCompositor.ComposeNative(width, height, [layer], out var diagnostic);
+            if (diagnostic?.Error != null) failure = diagnostic with { Stage = GpuVideoStage.Scaling };
+            return result;
         }
-        catch (Exception error) when (GpuVideoCapabilities.Recoverable(error)) { return null; }
-#if HAISHINKIT_VULKAN
-        catch (Silk.NET.Core.Loader.SymbolLoadingException) { return null; }
-#endif
+        catch (Exception error) when (OptionalVulkan.Recoverable(error))
+        {
+            failure = GpuVideoReadback.ScalingFallback(error);
+            return null;
+        }
     }
 
     public void Dispose()
@@ -58,7 +74,7 @@ public sealed class GpuVideoScaler : IDisposable
         disposed = true;
 #if !WINDOWS
         if (pools != null)
-            foreach (var pool in pools.Values) pool?.Dispose();
+            foreach (var entry in pools.Values) entry.Pool?.Dispose();
 #endif
     }
 }

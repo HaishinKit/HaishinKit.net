@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using HaishinKit.Codecs;
 using HaishinKit.Mixer.Screens;
-using HaishinKit.Containers.MpegTs;
 using HaishinKit.Streaming;
 
 namespace HaishinKit.Playback;
@@ -46,10 +45,11 @@ public sealed class FileMediaPlayer : IDisposable, IAsyncDisposable
             using var input = File.OpenRead(path);
             if (input.Length is <= 0 or > 128 * 1024 * 1024) throw new InvalidDataException();
             var mp4 = Path.GetExtension(path).Equals(".ts", StringComparison.OrdinalIgnoreCase)
-                ? null : new Mp4VideoTrack(input);
+                ? null : new Mp4VideoTrack(input, token);
             audioUnavailable = mp4?.AudioUnavailable == true;
             var clock = new Stopwatch();
             TimeSpan? start = null;
+            TimeSpan remaining = default, segmentEnd = default;
             int count = 0;
             void WaitUntil(TimeSpan target)
             {
@@ -68,84 +68,151 @@ public sealed class FileMediaPlayer : IDisposable, IAsyncDisposable
                     token.WaitHandle.WaitOne(Math.Clamp((int)wait.TotalMilliseconds, 1, 25));
                 }
             }
+            void AdvanceClock(TimeSpan target)
+            {
+                if (target > remaining) throw new InvalidDataException();
+                WaitUntil(target);
+                if (target > segmentEnd) segmentEnd = target;
+            }
             void Frame(ScreenFrame frame, TimeSpan pts, TimeSpan duration)
             {
+                token.ThrowIfCancellationRequested();
                 start ??= pts;
-                var target = pts - start.Value;
-                if (target.TotalSeconds > 3600 || frame.Width > 4096 || frame.Height > 4096)
-                    throw new InvalidDataException();
-                WaitUntil(target);
+                if (frame.Width > 4096 || frame.Height > 4096) throw new InvalidDataException();
+                AdvanceClock(pts - start.Value);
                 Audio.Present(pts);
                 latest = frame;
                 count++;
             }
-            using var decoder = videoDecoders.CreateFileDecoder(VideoStreamCodec.H264AnnexB, Frame);
-            var buffer = new byte[188 * 64];
-            while (!token.IsCancellationRequested)
+            using var decoder = new FileDecoder(videoDecoders, Frame, token);
+            void ResetPresentation()
             {
                 clock.Reset();
-                count = 0;
                 start = null;
+                segmentEnd = default;
                 Audio.Reset();
-                using var audio = new HaishinKit.Playback.FileMediaAudioDecoder(Audio, () => audioUnavailable = true);
-                if (mp4 != null) mp4.Decode(decoder, audio, token);
+            }
+            void PaceAudio(TimeSpan timestamp)
+            {
+                if (start is { } origin && Audio.Decoded)
+                    AdvanceClock(timestamp - origin);
+            }
+            void RestartPresentation()
+            {
+                if (decoder.HasInput)
+                {
+                    if (start != null)
+                    {
+                        // The one-hour limit covers the whole pass, excluding pauses.
+                        var hold = TimeSpan.FromMilliseconds(33);
+                        remaining -= segmentEnd + hold;
+                        if (remaining < TimeSpan.Zero) throw new InvalidDataException();
+                        WaitUntil(clock.Elapsed + hold);
+                    }
+                    decoder.Reset();
+                }
+                ResetPresentation();
+            }
+            var buffer = new byte[188 * 64];
+            Action onAudioError = () =>
+            {
+                audioUnavailable = true;
+                mp4?.SkipRemainingAudio();
+            };
+            while (!token.IsCancellationRequested)
+            {
+                ResetPresentation();
+                remaining = TimeSpan.FromHours(1);
+                count = 0;
+                using var audio = new FileMediaAudioDecoder(Audio, onAudioError);
+                bool changedTrack = false;
+                if (mp4 != null)
+                {
+                    mp4.Decode(decoder.ForInput(), audio, token, onAudioError);
+                    decoder.Drain();
+                }
                 else
                 {
-                    input.Position = 0;
-                    var reader = new TransportStreamReader();
-                    // A TS audio PES may follow several video pictures. Decode audio as
-                    // it arrives and defer compressed pictures before entering the
-                    // blocking presentation callback. Bound even malformed timelines.
-                    var pictures = new Queue<(byte[] Data, TimeSpan Pts, TimeSpan? Dts)>();
-                    int queuedBytes = 0;
-                    void SubmitPicture()
-                    {
-                        token.ThrowIfCancellationRequested();
-                        var picture = pictures.Dequeue();
-                        queuedBytes -= picture.Data.Length;
-                        decoder.Push(picture.Data, picture.Pts, picture.Dts);
-                    }
-                    void Push(bool video, ReadOnlySpan<byte> data, TimeSpan? pts, TimeSpan? dts, bool discontinuity)
-                    {
-                        if (!video)
-                        {
-                            audio.Transport(reader.AudioType, data, pts);
-                            return;
-                        }
-                        if (reader.VideoType != 0x1b || pts == null) throw new InvalidDataException();
-                        var time = dts ?? pts.Value;
-                        const int maxBytes = 8 * 1024 * 1024;
-                        while (pictures.TryPeek(out var first) &&
-                            (pictures.Count >= 32 || data.Length > maxBytes - queuedBytes ||
-                             time - (first.Dts ?? first.Pts) >= TimeSpan.FromMilliseconds(500)))
-                            SubmitPicture();
-                        if (data.Length > maxBytes)
-                            decoder.Push(data, pts.Value, dts);
-                        else
-                        {
-                            pictures.Enqueue((data.ToArray(), pts.Value, dts));
-                            queuedBytes += data.Length;
-                        }
-                    }
-                    while (input.Read(buffer) is var n && n != 0)
-                    {
-                        token.ThrowIfCancellationRequested();
-                        reader.Push(buffer.AsSpan(0, n), Push);
-                    }
-                    reader.Finish(Push);
-                    while (pictures.Count > 0) SubmitPicture();
+                    var transport = new FileMpegTsPlayback(decoder, audio, PaceAudio, RestartPresentation, token);
+                    transport.Decode(input, buffer);
+                    changedTrack = transport.ChangedTrack;
                 }
-                decoder.Drain();
                 if (count == 0) throw new InvalidDataException();
                 Interlocked.Increment(ref completedLoops);
                 if (!loop) break;
                 WaitUntil(clock.Elapsed + TimeSpan.FromMilliseconds(33));
-                decoder.Reset();
+                // A custom decoder can retain the last PID's headers on Reset.
+                if (changedTrack) decoder.Release();
+                else if (decoder.HasInput) decoder.Reset();
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex) when (ex is not OutOfMemoryException) { failed = true; }
         finally { if (token.IsCancellationRequested) { latest = null; Audio.Reset(); } }
+    }
+
+    // Keep the file decoder and all lifecycle calls on the presentation worker.
+    internal sealed class FileDecoder(VideoCodecRegistry registry, VideoDecoderOutput output, CancellationToken token) : IDisposable
+    {
+        IVideoDecoder? current;
+        bool drained;
+        public bool HasInput { get; private set; }
+
+        IVideoDecoder Get()
+        {
+            token.ThrowIfCancellationRequested();
+            current ??= registry.CreateFileDecoder(VideoStreamCodec.H264AnnexB, output);
+            token.ThrowIfCancellationRequested();
+            return current;
+        }
+
+        public IVideoDecoder ForInput(AvcRestart restart = AvcRestart.None)
+        {
+            // The restart travels with its IDR. Earlier queued pictures and
+            // delayed output still belong to the previous decoder state.
+            if (restart != AvcRestart.None)
+            {
+                Drain();
+                if (restart == AvcRestart.NewTrack) Release();
+                // An Opus timeline reset may already have reset this decoder.
+                else if (HasInput || current == null) Reset();
+            }
+            var decoder = Get();
+            HasInput = true;
+            drained = false;
+            return decoder;
+        }
+
+        public void Drain()
+        {
+            // A synchronous Push or Drain may finish after cancellation
+            // without a final callback to observe it.
+            token.ThrowIfCancellationRequested();
+            // The old segment may already have drained during a long IDR wait.
+            if (HasInput && !drained)
+            {
+                current!.Drain(token);
+                drained = true;
+            }
+            token.ThrowIfCancellationRequested();
+        }
+
+        public void Reset()
+        {
+            Get().Reset();
+            HasInput = false;
+            token.ThrowIfCancellationRequested();
+        }
+
+        public void Release()
+        {
+            var previous = current;
+            current = null;
+            HasInput = false;
+            previous?.Dispose();
+        }
+
+        public void Dispose() => Release();
     }
 
     public void Dispose()

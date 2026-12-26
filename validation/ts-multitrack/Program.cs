@@ -66,6 +66,29 @@ try
     Check(255, 0, 77, 22);
     Check(1, 1, 0, 0);
 
+    // Opting into AVC recovery must not expose untimed HEVC to existing TS consumers.
+    var packets = bytes.Chunk(188).ToArray();
+    var first = packets.First(p => (p[1] & 0x5f) == 0x41 && p[2] == 0); // HEVC on PID 0x100
+    int pes = 5 + first[4];
+    first[pes + 7] = 0;
+    first.AsSpan(pes + 9, first[pes + 8]).Fill(0xff);
+    byte[] untimed = [.. packets.SelectMany(p => p)];
+    foreach (var reader in new[] { new TransportStreamReader(0, 0),
+        new TransportStreamReader(0, 0) { IncludeUntimedAvc = true },
+        new TransportStreamReader(0, 0) { IncludeUntimedHevc = true } })
+    {
+        int withoutPts = 0, withPts = 0;
+        void Count(bool video, ReadOnlySpan<byte> data, TimeSpan? pts, TimeSpan? dts, bool lost)
+        {
+            if (!video) return;
+            if (pts.HasValue) withPts++;
+            else if (!dts.HasValue) withoutPts++;
+        }
+        reader.Push(untimed, Count);
+        reader.Finish(Count);
+        Require(withPts == 2 && withoutPts == (reader.IncludeUntimedHevc ? 1 : 0), "Unexpected untimed HEVC output.");
+    }
+
     void Check(byte videoId, byte audioId, byte picture, byte sound)
     {
         var reader = new TransportStreamReader(videoId, audioId);

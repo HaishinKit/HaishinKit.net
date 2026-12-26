@@ -1,12 +1,9 @@
-using HaishinKit.Mixer.Screens;
-
 namespace HaishinKit.Playback;
 
 // MF can expose coded macroblock dimensions instead of the AVC display aperture.
 internal sealed class AvcDisplayCrop
 {
     Crop? crop;
-    internal ScreenFrame Apply(ScreenFrame source) => crop?.Apply(source) ?? source;
     internal (int Left, int Top, int Width, int Height) DisplayRectangle(int width, int height) =>
         crop is { } c && c.Width == width && c.Height == height
             ? (c.Left, c.Top, c.W, c.H) : (0, 0, width, height);
@@ -24,21 +21,7 @@ internal sealed class AvcDisplayCrop
             break;
         }
     }
-    readonly record struct Crop(int Width, int Height, int Left, int Top, int W, int H)
-    {
-        public ScreenFrame Apply(ScreenFrame source)
-        {
-            if (source.Width != Width || source.Height != Height || source.Pixels.Length != Width*Height*3/2 ||
-                !source.Alpha.IsEmpty) return source;
-            var result = new byte[W*H*3/2];
-            for (int y = 0; y < H + H/2; y++)
-            {
-                int row = y < H ? Top+y : Height+Top/2+y-H;
-                source.Pixels.Span.Slice(row*Width+Left,W).CopyTo(result.AsSpan(y*W));
-            }
-            return source with { Pixels = result, Width = W, Height = H };
-        }
-    }
+    readonly record struct Crop(int Width, int Height, int Left, int Top, int W, int H);
 
     // Parse H.264 7.3.2.1.1 through frame_cropping_flag. Leave unsupported
     // chroma formats and scaling matrices to the underlying decoder.

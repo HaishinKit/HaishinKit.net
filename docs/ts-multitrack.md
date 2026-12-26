@@ -45,6 +45,46 @@ The receiver decodes one video and one audio stream. Both IDs default to zero.
 Playback waits for both selected tracks to buffer. If one ID is absent,
 playback cannot start. Sending an undeclared ID throws an argument exception.
 
+After an H.264 continuity gap or timestamp reset on the same track, SRT and
+[MPEG-TS file playback](file-media-player.md#mpeg-ts-video-recovery)
+wait for a timestamped IDR picture. The receiver keeps the most
+recent SPS and PPS and inserts any missing sets before that picture. A change
+of video PID or codec releases the previous decoder and discards both sets.
+The new H.264 track must supply its own SPS and PPS. These may arrive in
+separate PES packets, including packets without timestamps.
+
+During H.264 recovery, SRT, MPEG-TS file playback and WHEP check Annex B framing and the
+`forbidden_zero_bit` of SPS, PPS and IDR slices. Excluding start codes and
+trailing zeros, SPS must contain at least five bytes and PPS at least two.
+Each cached set is limited to 64 KiB including its original start code and
+padding. An invalid set clears its cached copy and disqualifies that access
+unit. Later valid sets before the first slice can still update the cache.
+Every slice in the recovery picture must be an IDR with a nonempty payload.
+The receiver skips a recovery picture if a start code has no NAL unit or if
+SPS or PPS appears after the first slice. Such late sets do not enter the cache.
+The decoder interprets the contents of the sets and slices. Uninterrupted
+SRT and file startup still pass timestamped data directly to the decoder.
+
+SRT playback collects HEVC VPS, SPS and PPS from separate PES packets, even
+without timestamps. It skips pictures without a PTS. Before caching a set,
+the receiver checks that `forbidden_zero_bit` is zero and
+`nuh_temporal_id_plus1` is nonzero in the NAL header. The payload must be
+nonempty after removing trailing zeros. Each set must fit in 64 KiB including
+a four-byte start code. The decoder interprets the parameter set contents.
+
+If a set fails these checks, the receiver clears its cached copy, skips the
+current picture and releases the decoder without draining it. It still
+processes subsequent sets before the first picture in the PES for recovery.
+
+If the checks pass and a cached set changes during continuous playback, the
+receiver drains the outgoing decoder once and releases it. Identical sets keep the
+decoder active. Playback resumes on a timestamped random access picture (IRAP)
+with all three sets available.
+
+A continuity gap discards delayed HEVC pictures and keeps the parameter sets
+for recovery on the same track. A video PID change, codec change or timeline
+reset discards both the delayed pictures and the cached sets.
+
 * IDs are scoped to the media kind. Video PID is `0x100 + 2 * TrackId`, audio
   PID is `0x101 + 2 * TrackId`, PCR PID is `0x100`, and PMT PID is `0x1000`.
 * The PMT lists primary video and audio first, then additional video and audio
@@ -63,6 +103,17 @@ playback cannot start. Sending an undeclared ID throws an argument exception.
 ## Local checks
 
 Run `dotnet run --project validation/ts-multitrack` for managed packet tests.
+Run `dotnet run --project validation/srt-playback -- --opus` to check Opus
+timing and trim in SRT and file playback, including an audio track that
+disappears from the PMT and returns before its next timestamp.
+Run `dotnet run --project validation/srt-playback -- --avc-recovery` to check
+SRT and file H.264 recovery after packet loss, timestamp resets and PID changes,
+including split parameter sets, file read-ahead, SRT codec changes and cancellation.
+Run `dotnet run --project validation/srt-playback -- --hevc-drain` to check HEVC
+recovery with split and untimed headers, parameter changes, timestamps, loss
+and cleanup with a delayed test decoder.
+These checks run without native libraries or a network connection.
+
 For the optional SRT loopback, install the platform's native SRT, H.264 and AAC
 dependencies and run the following with new output paths. The test reads an
 untagged FFmpeg fixture, publishes both pairs, verifies the second picture size
@@ -81,3 +132,21 @@ ffmpeg -v error -xerror -i recording.ts -map 0 -f streamhash -hash sha256 -
 
 All four decoded stream hashes should match in order. The second AAC stream
 should report language `jpn`.
+
+### H.264 recovery over local SRT
+
+With libsrt, Opus and a platform H.264 decoder available, create a new
+five-second fixture and run both checks from the repository root.
+
+```sh
+ffmpeg -f lavfi -i testsrc2=s=160x96:r=25 -f lavfi -i sine=frequency=440:sample_rate=48000 \
+  -t 5 -c:v libx264 -preset ultrafast -tune zerolatency -g 10 -bf 0 \
+  -x264-params repeat-headers=1:scenecut=0 -c:a libopus -ac 2 -f mpegts recovery.ts
+dotnet run --project validation/srt-playback -c Release -- recovery.ts --session
+dotnet run --project validation/srt-playback -c Release -- recovery.ts --verify-reset
+```
+
+The session check uses automatic decoder selection. The reset check drops a
+packet from the first IDR and repeats the stream to force a timestamp reset.
+It checks for decoded NV12 and non-silent stereo PCM using VideoToolbox on
+macOS, Media Foundation on Windows or OpenH264 on Linux.

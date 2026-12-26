@@ -50,7 +50,10 @@ try
             throw new IOException("Invalid asset retained audio or video.");
     }
     Console.WriteLine("PASS: empty/malformed file failure, completion and repeated disposal");
-    await CheckFileRegistry(Path.Combine(folder, "registered.ts"));
+    var ts = Path.Combine(folder, "registered.ts");
+    await CheckFileRegistry(ts);
+    await FileDrainCheck.Run(ts);
+    await FilePictureCheck.Run(Path.Combine(folder, "pictures.ts"));
     if (args.Length == 0) return;
     var registry = args.Length > 1
         ? CodecCapabilities.CreateHardwareDecoderRegistry(args[1], VideoStreamCodec.H264AnnexB)

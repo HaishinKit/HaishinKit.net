@@ -15,14 +15,11 @@ public sealed class VideoToolboxFileDecoderFactory : IVideoDecoderFactory
     const string Library = "hkvtfile";
     public string Identifier => "video-toolbox-file";
     public IReadOnlyCollection<VideoStreamCodec> Codecs => [VideoStreamCodec.H264AnnexB];
-    public bool IsAvailable(VideoStreamCodec codec)
-    {
-        if (!OperatingSystem.IsMacOS() || codec != VideoStreamCodec.H264AnnexB ||
-            !NativeLibrary.TryLoad(Library, typeof(VideoToolboxFileDecoderFactory).Assembly, null, out var library)) return false;
-        try { return new[] { "create", "free", "reset", "push", "drain", "read" }
-            .All(name => NativeLibrary.TryGetExport(library, "hk_vt_file_" + name, out _)); }
-        finally { NativeLibrary.Free(library); }
-    }
+    public bool IsAvailable(VideoStreamCodec codec) =>
+        OperatingSystem.IsMacOS() && codec == VideoStreamCodec.H264AnnexB &&
+        NativeBridgeProbe.Inspect(Library, typeof(VideoToolboxFileDecoderFactory).Assembly, static bridge =>
+            bridge.HasExports("hk_vt_file_create", "hk_vt_file_free", "hk_vt_file_reset", "hk_vt_file_push",
+                "hk_vt_file_drain", "hk_vt_file_read"));
     public IVideoDecoder Create(VideoStreamCodec codec, VideoDecoderOutput output)
     {
         ArgumentNullException.ThrowIfNull(output);
@@ -41,12 +38,16 @@ public sealed class VideoToolboxFileDecoderFactory : IVideoDecoderFactory
             if (handle.IsInvalid) { handle.Dispose(); throw new InvalidOperationException("Unable to create the VideoToolbox file decoder."); }
             return handle;
         }
-        public void Push(ReadOnlySpan<byte> data, TimeSpan pts, TimeSpan? dts = null)
+        public unsafe void Push(ReadOnlySpan<byte> data, TimeSpan pts, TimeSpan? dts = null)
         {
             ObjectDisposedException.ThrowIf(handle.IsClosed, this);
             if (drained) throw new InvalidOperationException("Reset the drained file decoder before providing input.");
             if (data.IsEmpty) throw new ArgumentException("Expected one Annex B access unit.", nameof(data));
-            Check(PushNative(handle, data.ToArray(), data.Length, pts.Ticks, (dts ?? pts).Ticks));
+            // The bridge copies parameter sets and sample bytes before returning. Unpin before callbacks.
+            int status;
+            fixed (byte* input = data)
+                status = PushNative(handle, input, data.Length, pts.Ticks, (dts ?? pts).Ticks);
+            Check(status);
             Read();
         }
         void Read()
@@ -72,7 +73,9 @@ public sealed class VideoToolboxFileDecoderFactory : IVideoDecoderFactory
         {
             ObjectDisposedException.ThrowIf(handle.IsClosed, this);
             if (drained) return;
-            Check(DrainNative(handle)); drained = true; Read();
+            drained = true;
+            Check(DrainNative(handle));
+            Read();
         }
         public void Dispose() { generation++; handle.Dispose(); }
     }
@@ -88,7 +91,7 @@ public sealed class VideoToolboxFileDecoderFactory : IVideoDecoderFactory
     [DllImport(Library, EntryPoint="hk_vt_file_create")] static extern nint CreateNative();
     [DllImport(Library, EntryPoint="hk_vt_file_free")] static extern void FreeNative(nint handle);
     [DllImport(Library, EntryPoint="hk_vt_file_reset")] static extern int ResetNative(DecoderHandle handle);
-    [DllImport(Library, EntryPoint="hk_vt_file_push")] static extern int PushNative(DecoderHandle handle, byte[] data, int size, long pts, long dts);
+    [DllImport(Library, EntryPoint="hk_vt_file_push")] static extern unsafe int PushNative(DecoderHandle handle, byte* data, int size, long pts, long dts);
     [DllImport(Library, EntryPoint="hk_vt_file_drain")] static extern int DrainNative(DecoderHandle handle);
     [DllImport(Library, EntryPoint="hk_vt_file_read")] static extern int ReadNative(DecoderHandle handle, [Out] byte[] data, int capacity, out int w, out int h, out long pts);
 }

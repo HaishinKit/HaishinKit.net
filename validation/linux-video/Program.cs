@@ -31,6 +31,9 @@ if (OperatingSystem.IsLinux())
         if (decoded != pictures.Count) throw new InvalidDataException("Missing HEVC pictures.");
     }
     Console.WriteLine("HEVC software playback, timestamps, reset and drain passed.");
+    PlaybackPictureReuseCheck.Run("libde265 HEVC",
+        output => new VideoCodecRegistry().CreateDecoder(VideoStreamCodec.HevcAnnexB, output, "linux-software"),
+        pictures[0]);
 }
 
 {

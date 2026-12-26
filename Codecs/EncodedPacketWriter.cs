@@ -27,6 +27,16 @@ internal sealed class EncodedPacketBuffer
     internal StreamSample this[int index] => slots[index].Sample;
     internal void Clear() => Count = 0;
 
+    // A synchronous capture worker consumes each native packet before writing another.
+    internal StreamSample TakeSingle(int maximumRetainedBytes)
+    {
+        if (Count != 1) throw new InvalidOperationException();
+        var sample = slots[0].Sample;
+        if (slots[0].Bytes.Length > maximumRetainedBytes) slots[0] = default;
+        Clear();
+        return sample;
+    }
+
     // Some encoders provide headers separately. Only the latest output can still
     // change, before the worker starts consuming the batch.
     internal void DiscardLast() => Count--;

@@ -7,23 +7,11 @@ namespace HaishinKit.Codecs;
 
 public sealed partial class VideoCodecRegistry
 {
-    // Keep the explicit P010 factories and their device-specific probes in one place.
-    // The order here is also used when reporting the preferred decoder.
-    private CodecCapabilities.HlgSelection[] HlgCandidates(VideoStreamCodec codec)
-    {
-        var candidates = new List<CodecCapabilities.HlgSelection>(3);
-        foreach (var (backend, format) in CodecCapabilities.HlgHardwareDecoders)
-        {
-            if (format != codec) continue;
-            candidates.Add(CodecCapabilities.AutomaticHlgSelection(backend, codec, this));
-        }
-        return candidates.ToArray();
-    }
-
     internal IVideoDecoder CreateHlgDecoder(VideoStreamCodec codec, VideoDecoderOutput output)
     {
         if (HlgFactory(codec) is { } selected) return selected.Create(codec, output);
-        return new AutomaticVideoDecoder(codec, HlgCandidates(codec), host => CreateHostHlg(codec, host), output);
+        return new AutomaticVideoDecoder(codec, PlaybackCandidates(codec, hlg: true),
+            host => CreateHostHlg(codec, host), output, hlg: true, DecoderSelectionProgress);
     }
 
     private static IVideoDecoder CreateHostHlg(VideoStreamCodec codec, VideoDecoderOutput output)
@@ -94,9 +82,10 @@ public sealed partial class VideoCodecRegistry
                 : HasHostHlg(codec)) return true;
         }
         catch (Exception error) when (AutomaticVideoDecoder.Unavailable(error)) { }
-        foreach (var candidate in HlgCandidates(codec))
+        foreach (var backend in CodecCapabilities.GetPlaybackHardware(codec, hlg: true))
         {
             startup?.ThrowIfCancellationRequested();
+            var candidate = VideoHardware.Current.BindAutomaticHlgDecoder(backend, codec, this);
             try
             {
                 if (startup is { } token

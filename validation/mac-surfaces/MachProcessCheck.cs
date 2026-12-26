@@ -80,7 +80,7 @@ internal static class MachProcessCheck
         var path = Environment.ProcessPath!;
         var argv = new List<string?> { path };
         if (Path.GetFileNameWithoutExtension(path).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
-            argv.Add(typeof(Program).Assembly.Location);
+            argv.Add(Environment.GetCommandLineArgs()[0]);
         argv.AddRange(["--mach-send", ack, seed.ToString(), null]);
         var env = new List<string?>();
         foreach (var key in new[] { "HOME", "PATH", "DOTNET_ROOT", "DYLD_LIBRARY_PATH", "TMPDIR" })

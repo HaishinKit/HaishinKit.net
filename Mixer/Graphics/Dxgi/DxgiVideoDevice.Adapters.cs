@@ -42,7 +42,7 @@ public sealed unsafe partial class DxgiVideoDevice
     {
         if (selection is null && devices is null) return null;
         Guid factoryInterface = new("770aae78-f26f-4dba-a829-253c83d1b387");
-        Check(CreateDXGIFactory1(factoryInterface, out var pointer));
+        CheckResourceCreation(CreateDXGIFactory1(factoryInterface, out var pointer));
         using var factory = new ComObject(pointer);
         var enumerate = (delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)Slot(pointer, 12); // EnumAdapters1
         for (uint index = 0; ; index++)

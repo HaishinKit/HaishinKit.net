@@ -27,6 +27,7 @@ public sealed partial class MediaMixerOutput : IMediaTrackOutput, IGpuVideoOutpu
 
     private readonly EncodedPacketBuffer? videoPackets;
     private readonly IVideoEncoder? video;
+    private volatile GpuVideoDiagnostic? lastGpuReadback;
     private readonly IAudioEncoder? audio;
     private readonly IStreamSession? recording;
     private readonly IAbortableRecording? stagedRecording;
@@ -50,7 +51,19 @@ public sealed partial class MediaMixerOutput : IMediaTrackOutput, IGpuVideoOutpu
 
     /// <summary>Backend chosen by automatic GPU selection at startup. Null when
     /// using the standard encoder, a registration or an explicitly selected route.</summary>
-    public string? SelectedVideoHardware { get; }
+    public string? SelectedVideoHardware => VideoEncoderSelection?.Backend;
+
+    /// <summary>Automatic selection for the main video track, including rejected hardware candidates.
+    /// Null if automatic selection was bypassed. Use <see cref="GetVideoTrackDiagnostics"/>
+    /// for independent selections on additional tracks.</summary>
+    public VideoCodecSelection? VideoEncoderSelection { get; }
+
+    /// <summary>Why the last completed SubmitGpuVideo call requested packed input for the main video track.
+    /// Null initially and after Accepted or Skipped. Safe to read from another thread.</summary>
+    /// <remarks>Host deliveries, renditions and calls that throw leave the decision unchanged.
+    /// A request does not indicate whether a readback succeeded. Use <see cref="GetVideoTrackDiagnostics"/>
+    /// to inspect rendition scaling and readback decisions.</remarks>
+    public GpuVideoDiagnostic? LastGpuReadbackDiagnostic => lastGpuReadback;
 
     /// <summary>Completion of this output's transport, including any connection failure.</summary>
     public Task TransportCompletion { get; }
@@ -160,8 +173,8 @@ public sealed partial class MediaMixerOutput : IMediaTrackOutput, IGpuVideoOutpu
             videoDuration = TimeSpan.TicksPerSecond / settings.FrameRate;
             var registry = videoRegistry ?? VideoCodecRegistry.Shared;
             video = OpenEncoder(settings, mixer.Width, mixer.Height, settings.VideoBitrate, registry,
-                createRecording == null, out var selected, out h264Probe, out liveHeader);
-            SelectedVideoHardware = selected;
+                createRecording == null, out var selection, out h264Probe, out liveHeader);
+            VideoEncoderSelection = selection;
             registry.AutomaticHlgOutput?.SetPublishingBackend(SelectedVideoHardware);
         }
         try
@@ -367,15 +380,26 @@ public sealed partial class MediaMixerOutput : IMediaTrackOutput, IGpuVideoOutpu
             ArgumentOutOfRangeException or IOException or InvalidOperationException and not ObjectDisposedException) { }
     }
 
+    /// <summary>Offers a borrowed GPU image to the primary encoder on the output thread.</summary>
+    /// <returns>Only Readback requests packed input. See LastGpuReadbackDiagnostic for the reason.</returns>
     public GpuVideoSubmission SubmitGpuVideo(TimeSpan presentationTime, GpuVideoFrame surface)
     {
         ArgumentNullException.ThrowIfNull(surface);
         if (disposed || video == null || session is { IsConnected: false } || TransportCompletion.IsCompleted ||
-            (negotiated != null && (negotiated.AcceptedTracks & WhipMediaTracks.Video) == 0)) return GpuVideoSubmission.Skipped;
+            (negotiated != null && (negotiated.AcceptedTracks & WhipMediaTracks.Video) == 0))
+            return Complete(GpuVideoSubmission.Skipped);
         CheckActive();
-        if (surface.Width != mixer.Width || surface.Height != mixer.Height ||
-            video is not IGpuVideoEncoder gpu || !gpu.CanEncode(surface)) return GpuVideoSubmission.Readback;
-        return EncodeVideo(presentationTime, default, surface) ? GpuVideoSubmission.Accepted : GpuVideoSubmission.Skipped;
+        if (surface.Width != mixer.Width || surface.Height != mixer.Height)
+            return Complete(GpuVideoSubmission.Readback, GpuVideoReadback.SizeMismatch);
+        if (video is not IGpuVideoEncoder gpu || !gpu.CanEncode(surface))
+            return Complete(GpuVideoSubmission.Readback, GpuVideoReadback.EncoderFallback(video));
+        return Complete(EncodeVideo(presentationTime, default, surface) ? GpuVideoSubmission.Accepted : GpuVideoSubmission.Skipped);
+
+        GpuVideoSubmission Complete(GpuVideoSubmission result, GpuVideoDiagnostic? diagnostic = null)
+        {
+            lastGpuReadback = diagnostic;
+            return result;
+        }
     }
 
     void IMediaMixerOutput.OnVideo(TimeSpan presentationTime, ReadOnlySpan<byte> nv12, int width, int height) =>

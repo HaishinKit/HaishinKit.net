@@ -5,6 +5,9 @@
     <PackageTags>HaishinKit;streaming;codecs;HEVC;H265;libde265;video</PackageTags>
   </PropertyGroup>
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <Compile Include="../Portable/P010Hlg.cs" />
+    <Compile Include="../Portable/SoftwareDecoderInput.cs" />
+    <Compile Include="../Portable/SoftwareSdrOutput.cs" />
     <Compile Include="../Portable/LinuxVideo.cs" />
   </ItemGroup>
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">

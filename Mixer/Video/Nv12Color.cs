@@ -2,15 +2,19 @@ namespace HaishinKit.Mixer.Video;
 
 internal static class Nv12Color
 {
+    // Keep the original entry point for existing software codec packages.
     internal static unsafe Screens.ScreenFrame Pack420(int width, int height, byte** planes, int* strides,
-        bool fullRange, bool bt709)
+        bool fullRange, bool bt709) => Pack420(width, height, planes, strides, fullRange, bt709, default);
+
+    internal static unsafe Screens.ScreenFrame Pack420(int width, int height, byte** planes, int* strides,
+        bool fullRange, bool bt709, Codecs.AutomaticVideoDecoder.HostOutput output)
     {
         // The mixer uses even NV12 dimensions. Extend the edge luma samples and
         // copy the decoder's ceiling-sized chroma planes without resampling.
         int paddedWidth = checked(width + (width & 1));
         int paddedHeight = checked(height + (height & 1));
         int luma = checked(paddedWidth * paddedHeight);
-        byte[] nv12 = new byte[checked(luma + luma / 2)];
+        byte[] nv12 = output.Rent(checked(luma + luma / 2));
         for (int y = 0; y < paddedHeight; y++)
         {
             Span<byte> row = nv12.AsSpan(y * paddedWidth, paddedWidth);

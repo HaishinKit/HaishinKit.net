@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using HaishinKit.Interop.Windows;
+using HaishinKit.Mixer.Audio;
 using static HaishinKit.Interop.Windows.ComInterop;
 
 namespace HaishinKit.Mixer.Devices.Wasapi;
@@ -9,6 +10,7 @@ namespace HaishinKit.Mixer.Devices.Wasapi;
 internal static unsafe class WasapiAudioOutput
 {
     internal const string Prefix = "wasapi:";
+    const string Backend = "WASAPI";
     const uint Render = 0, Multimedia = 1, Active = 1;
     const uint EventCallback = 0x40000, AutoConvertPcm = 0x80000000, SrcDefaultQuality = 0x08000000;
 
@@ -17,8 +19,10 @@ internal static unsafe class WasapiAudioOutput
     // Preserve the audio-specific IOException contract for endpoint failures.
     static void Check(int result)
     {
-        if (result < 0) throw new IOException($"Windows audio output failed (HRESULT 0x{result:X8}).");
+        if (result < 0) throw Failure(result);
     }
+
+    static IOException Failure(int result) => new($"Windows audio output failed (HRESULT 0x{result:X8}).", result);
 
     // The COM slots below follow mmdeviceapi.h, propsys.h and audioclient.h.
     static ComObject CreateEnumerator()
@@ -29,9 +33,11 @@ internal static unsafe class WasapiAudioOutput
         return new(enumerator);
     }
 
-    internal static IReadOnlyList<MediaDevice> ListDevices()
+    internal static void Discover(EndpointDiscovery scan) =>
+        scan.Probe(Backend, () => Enumerate(scan), MediaDeviceKind.Speaker);
+
+    static void Enumerate(EndpointDiscovery scan)
     {
-        var devices = new List<MediaDevice>();
         Check(CoInitializeEx(0, 0));
         try
         {
@@ -43,25 +49,22 @@ internal static unsafe class WasapiAudioOutput
             uint count;
             Check(((delegate* unmanaged[Stdcall]<nint, uint*, int>)Slot(collection, 3))(collection, &count));
             for (uint index = 0; index < count; ++index)
-            {
-                // A device may disappear between taking the snapshot and reading its ID.
-                nint device, idPointer;
-                if (((delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)Slot(collection, 4))(collection, index, &device) < 0)
-                    continue;
-                using var endpoint = new ComObject(device);
-                if (((delegate* unmanaged[Stdcall]<nint, nint*, int>)Slot(device, 5))(device, &idPointer) < 0)
-                    continue;
-                string? id;
-                try { id = Marshal.PtrToStringUni(idPointer); }
-                finally { Marshal.FreeCoTaskMem(idPointer); }
-                if (string.IsNullOrWhiteSpace(id)) continue;
-                string? name = FriendlyName(device);
-                devices.Add(new(Prefix + id, string.IsNullOrWhiteSpace(name) ? id : name, MediaDeviceKind.Speaker));
-            }
+                scan.Probe(Backend, () => ReadEndpoint(scan, endpoints.Pointer, index), MediaDeviceKind.Speaker);
         }
-        catch (IOException) { } // A stopped audio service must not hide cameras and screens.
         finally { CoUninitialize(); }
-        return devices;
+    }
+
+    // A device may disappear between taking the snapshot and reading its ID.
+    static void ReadEndpoint(EndpointDiscovery scan, nint collection, uint index)
+    {
+        nint device, idPointer;
+        Check(((delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)Slot(collection, 4))(collection, index, &device));
+        using var endpoint = new ComObject(device);
+        Check(((delegate* unmanaged[Stdcall]<nint, nint*, int>)Slot(device, 5))(device, &idPointer));
+        string? id;
+        try { id = Marshal.PtrToStringUni(idPointer); }
+        finally { Marshal.FreeCoTaskMem(idPointer); }
+        scan.AddWindowsEndpoint(Backend, MediaDeviceKind.Speaker, Prefix, id, () => FriendlyName(endpoint.Pointer));
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -77,15 +80,14 @@ internal static unsafe class WasapiAudioOutput
     static string? FriendlyName(nint device)
     {
         nint store;
-        if (((delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)Slot(device, 4))(device, 0, &store) < 0)
-            return null;
+        Check(((delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)Slot(device, 4))(device, 0, &store));
         using var properties = new ComObject(store);
         var key = new PropertyKey { Format = new("A45C254E-DF1C-4EFD-8020-67D146A850E0"), Id = 14 }; // PKEY_Device_FriendlyName
         PropVariant value = default;
         try
         {
-            int result = ((delegate* unmanaged[Stdcall]<nint, PropertyKey*, PropVariant*, int>)Slot(store, 5))(store, &key, &value);
-            return result >= 0 && value.Type == 31 ? Marshal.PtrToStringUni(value.Text) : null;
+            Check(((delegate* unmanaged[Stdcall]<nint, PropertyKey*, PropVariant*, int>)Slot(store, 5))(store, &key, &value));
+            return value.Type == 31 ? Marshal.PtrToStringUni(value.Text) : null;
         }
         finally { PropVariantClear(&value); }
     }
@@ -142,6 +144,13 @@ internal static unsafe class WasapiAudioOutput
         finally { CoUninitialize(); }
     }
 
+    static uint CurrentPadding(nint client)
+    {
+        uint queued;
+        Check(((delegate* unmanaged[Stdcall]<nint, uint*, int>)Slot(client, 6))(client, &queued));
+        return queued;
+    }
+
     static void RenderPcm(nint client, AutoResetEvent ready, Func<CancellationToken, short[]> next, CancellationToken token)
     {
         var format = new WaveFormat
@@ -153,49 +162,47 @@ internal static unsafe class WasapiAudioOutput
         Check(((delegate* unmanaged[Stdcall]<nint, uint, uint, long, long, WaveFormat*, Guid*, int>)Slot(client, 3))(
             client, 0, EventCallback | AutoConvertPcm | SrcDefaultQuality, 0, 0, &format, null));
         Check(((delegate* unmanaged[Stdcall]<nint, nint, int>)Slot(client, 13))(client, ready.SafeWaitHandle.DangerousGetHandle()));
-        uint capacity;
-        Check(((delegate* unmanaged[Stdcall]<nint, uint*, int>)Slot(client, 4))(client, &capacity));
+        uint bufferSize;
+        Check(((delegate* unmanaged[Stdcall]<nint, uint*, int>)Slot(client, 4))(client, &bufferSize));
+        uint capacity = bufferSize;
         Guid rendererId = new("F294ACFC-3146-4483-A7BF-ADDCA7C260E2");
-        nint renderer;
-        Check(((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)Slot(client, 14))(client, &rendererId, &renderer));
-        using var service = new ComObject(renderer);
+        nint renderService;
+        Check(((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)Slot(client, 14))(client, &rendererId, &renderService));
+        using var service = new ComObject(renderService);
         WaitHandle[] waits = [token.WaitHandle, ready];
         bool started = false;
         try
         {
-            while (!token.IsCancellationRequested)
+            // A source can wait indefinitely, even before Start. Only a failed
+            // IAudioClient call indicates a problem while waiting for PCM.
+            using var source = new SpeakerSource(next, token, 250, () => CurrentPadding(client));
+            source.Run(samples =>
             {
-                var samples = next(token);
-                if (samples.Length is 0 or > 2048 || samples.Length % 2 != 0)
-                    throw new ArgumentException("Expected 1 to 1024 stereo frames.");
-                int offset = 0;
-                while (offset < samples.Length && !token.IsCancellationRequested)
+                nint renderer = service.Pointer;
+                var progress = new SpeakerWriteProgress(samples, nameof(next));
+                while (progress.HasRemaining && !token.IsCancellationRequested)
                 {
-                    uint queued;
-                    Check(((delegate* unmanaged[Stdcall]<nint, uint*, int>)Slot(client, 6))(client, &queued));
+                    uint queued = CurrentPadding(client);
                     if (queued >= capacity)
                     {
-                        int signal = WaitHandle.WaitAny(waits, 3000);
-                        if (signal == 0) return;
-                        if (signal == WaitHandle.WaitTimeout) throw new IOException("The Windows speaker stopped responding.");
+                        if (WaitHandle.WaitAny(waits, progress.WaitMilliseconds("Windows", token)) == 0) return;
                         continue;
                     }
 
                     // Never call the source or wait while a packet is checked out.
-                    uint frames = Math.Min(capacity - queued, (uint)(samples.Length - offset) / 2);
-                    int length = (int)frames * 2;
+                    var chunk = progress.Writable(capacity - queued, out uint frames);
                     short* buffer;
                     Check(((delegate* unmanaged[Stdcall]<nint, uint, short**, int>)Slot(renderer, 3))(renderer, frames, &buffer));
-                    samples.AsSpan(offset, length).CopyTo(new Span<short>(buffer, length));
+                    chunk.CopyTo(new Span<short>(buffer, chunk.Length));
                     Check(((delegate* unmanaged[Stdcall]<nint, uint, uint, int>)Slot(renderer, 4))(renderer, frames, 0));
-                    offset += length;
+                    progress.Advance(frames);
                     if (!started)
                     {
                         Check(((delegate* unmanaged[Stdcall]<nint, int>)Slot(client, 10))(client));
                         started = true;
                     }
                 }
-            }
+            });
         }
         finally
         {

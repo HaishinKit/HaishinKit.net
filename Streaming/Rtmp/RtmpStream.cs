@@ -47,7 +47,7 @@ public sealed partial class RtmpStream : IStreamPlayback, IBufferedPlayback, ICo
         set { lock (gate) { RequireIdle(); field = value; } }
     }
 
-    private readonly DecodedMediaPlayback playback = new(48000, 2, TimeProvider.System);
+    private readonly DecodedMediaPlayback playback = new(48000, 2, TimeProvider.System) { AllowVideoOnly = true };
     private readonly object gate = new();
     private readonly RtmpMediaEvents mediaEvents = new();
     private RtmpColorInfo? colorInfo;
@@ -131,8 +131,8 @@ public sealed partial class RtmpStream : IStreamPlayback, IBufferedPlayback, ICo
     }
 
     /// <summary>Reports the decoded playback scheduler's readiness.</summary>
-    /// <remarks>Playback starts once both tracks are buffered. It buffers again when the
-    /// playback clock reaches the end of both buffered tracks.</remarks>
+    /// <remarks>Playback starts on buffered audio and video, or on buffered video alone
+    /// if no PCM arrives during the initial jitter window. Late audio joins the running clock.</remarks>
     public RtmpPlaybackState PlaybackState
     {
         get
@@ -501,24 +501,23 @@ public sealed partial class RtmpStream : IStreamPlayback, IBufferedPlayback, ICo
             if (recipient is not { } owner || owner.current?.Route != this || IsClosed) return;
             if (command is [string method, ..])
             {
-                var status = method is "onStatus" or "_error"
-                    ? RtmpStatusEventArgs.FromCommand(command,
-                        method == "_error" || RtmpPublisher.StatusField(command, "level") == "error"
-                            ? "NetStream.Failed" : null)
-                    : null;
+                var action = RtmpStatusEventArgs.ClassifyStreamCommand(command, playing, out var status);
                 if (status != null)
                     RtmpStatusEventArgs.Raise(owner, owner.StatusChanged, status);
                 else if (method is not ("_result" or "_error" or "close" or "closeStream" or "deleteStream" or "onStatus"))
                     RtmpDataEventArgs.Raise(owner, owner.CommandReceived, method, command.Count > 3 ? command[3..].AsReadOnly() : []);
-                string? code = status?.Code;
-                if (code == (playing ? "NetStream.Play.Start" : "NetStream.Publish.Start"))
-                    ready.TrySetResult();
-                else if (method is "_error" || status?.Level == "error" ||
-                    code is "NetStream.Publish.BadName" or "NetStream.Play.StreamNotFound" or "NetStream.Play.Failed")
-                    Complete(new IOException($"RTMP stream rejected the operation ({code ?? "server error"})."));
-                else if (method is "close" or "closeStream" or "deleteStream" ||
-                    code is "NetStream.Play.Stop" or "NetStream.Play.Complete" or "NetStream.Unpublish.Success")
-                    Complete();
+                switch (action)
+                {
+                    case RtmpStreamAction.Start:
+                        ready.TrySetResult();
+                        break;
+                    case RtmpStreamAction.Fail:
+                        Complete(new IOException($"RTMP stream rejected the operation ({status?.Code ?? "server error"})."));
+                        break;
+                    case RtmpStreamAction.Stop:
+                        Complete();
+                        break;
+                }
             }
             else if (Media is not null && message.Type is 8 or 9 or 22 or 18 or 15)
             {

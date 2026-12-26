@@ -25,6 +25,8 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
     private readonly DxgiVideoDevice? device;
     public GpuPlaybackDecoderFactory(VideoStreamCodec codec, DxgiVideoDevice device) : this(codec) =>
         this.device = device ?? throw new ArgumentNullException(nameof(device));
+#else
+    internal IProgress<VideoCodecSelection>? Av1SelectionProgress { get; init; }
 #endif
 
     public GpuPlaybackDecoderFactory(VideoStreamCodec codec)
@@ -47,8 +49,15 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
         init => field = value > 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
     } = DefaultMaximumRetainedBytes;
 
+    /// <summary>Only for sessions whose sole video consumer is VideoPreviewOutput.
+    /// Early eviction can keep a CPU snapshot for pictures still awaiting presentation.
+    /// Do not access ScreenFrame pixels directly or attach other video consumers.</summary>
+    public bool PreviewOnly { get; init; }
+
     public string Identifier => "gpu-playback";
     public IReadOnlyCollection<VideoStreamCodec> Codecs => [codec];
+    /// <summary>Checks registration eligibility. H.264 and HEVC checks on macOS and Linux
+    /// leave device selection open. Initialization and stream-specific checks can still fail.</summary>
     public bool IsAvailable(VideoStreamCodec candidate)
     {
         if (candidate != codec) return false;
@@ -60,30 +69,37 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
                 HaishinKit.Codecs.MediaFoundation.MediaFoundationDxgiDecoder.IsAv1Supported(device);
         if (codec == VideoStreamCodec.HevcAnnexB)
             return OperatingSystem.IsWindows() && HaishinKit.Interop.MediaFoundation.Mf.HasHevcDecoder();
+        return OperatingSystem.IsWindows();
 #else
         if (codec == VideoStreamCodec.Av1)
             return OperatingSystem.IsMacOS()
                 ? AppleVideoFrame.IsSupported && HaishinKit.Codecs.VideoToolbox.VideoToolboxAv1Decoder.IsHardwareSupported
                 : new HaishinKit.Codecs.Linux.VaapiVideoDecoderFactory().IsAvailable(codec);
+        try
+        {
+            if (OperatingSystem.IsMacOS())
+                return HaishinKit.Codecs.VideoToolbox.VideoToolboxDecoderFactory.IsHardwarePlaybackAvailable(codec, surfaces: true);
+            return OperatingSystem.IsLinux() && HaishinKit.Codecs.Linux.VaapiVideoDecoderFactory.IsPlaybackAvailable(codec);
+        }
+        catch (Exception error) when (GpuVideoCapabilities.Recoverable(error)) { return false; }
 #endif
-        return true;
     }
 
     public IVideoDecoder Create(VideoStreamCodec candidate, VideoDecoderOutput output)
     {
         ArgumentNullException.ThrowIfNull(output);
         if (candidate != codec) throw new NotSupportedException();
-        return CreatePlayback(output, Open, MaximumRetainedBytes);
+        return CreatePlayback(output, Open, MaximumRetainedBytes, PreviewOnly);
     }
 
     internal static IVideoDecoder CreatePlayback(VideoDecoderOutput output,
         Func<GpuVideoDecoderOutput, VideoDecoderOutput, (IVideoDecoder Decoder, int Capacity)> open,
-        int maximumRetainedBytes)
+        int maximumRetainedBytes, bool previewOnly = false)
     {
         ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(open);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumRetainedBytes);
-        return new Decoder(output, open, maximumRetainedBytes);
+        return new Decoder(output, open, maximumRetainedBytes, previewOnly);
     }
 
     (IVideoDecoder, int) Open(GpuVideoDecoderOutput output, VideoDecoderOutput host)
@@ -95,7 +111,7 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
         {
             if (codec == VideoStreamCodec.Av1 && !RequireHardware && AppleVideoFrame.IsSupported)
                 return (new HaishinKit.Codecs.VideoToolbox.VideoToolboxAv1Decoder(host, hlg: false,
-                    requireHardware: false, gpuOutput: output), MaximumPictures);
+                    requireHardware: false, gpuOutput: output) { SelectionProgress = Av1SelectionProgress }, MaximumPictures);
             return (HaishinKit.Codecs.VideoToolbox.VideoToolboxDecoderFactory.CreateGpu(codec, output, fallback: host), MaximumPictures);
         }
         if (OperatingSystem.IsLinux())
@@ -122,6 +138,22 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
     public static bool HasVulkanBuffer(VideoLayer layer) =>
         MemoryMarshal.TryGetMemoryManager<byte, Image>(layer.Pixels, out var image, out int offset, out _) &&
             offset == 0 && image.HasVulkanBuffer(layer);
+
+    // Do not touch Pixels.Span to identify a managed playback image.
+    internal static void CountReupload(ReadOnlyMemory<byte> pixels)
+    {
+        if (MemoryMarshal.TryGetMemoryManager<byte, Image>(pixels, out var image) && image.ReadbackSucceeded)
+            Interlocked.Increment(ref GpuVideoCounters.PlaybackReuploads);
+    }
+
+    internal static bool IsExpiredPreview(ReadOnlyMemory<byte> pixels) =>
+        MemoryMarshal.TryGetMemoryManager<byte, Image>(pixels, out var image) && image.IsExpired;
+
+    // Each decoded GPU picture has its own memory manager, even after eviction.
+    // Inspecting the manager must not trigger a readback.
+    internal static bool IsPlaybackImage(ReadOnlyMemory<byte> pixels) =>
+        MemoryMarshal.TryGetMemoryManager<byte, Image>(pixels, out var image, out int offset, out int length) &&
+        offset == 0 && length == image.Size;
 
     internal static GpuVideoFrame? RetainVulkan(VideoLayer layer) =>
         MemoryMarshal.TryGetMemoryManager<byte, Image>(layer.Pixels, out var image, out int offset, out _) &&
@@ -161,14 +193,25 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
         public void Dispose() => GC.KeepAlive(owner);
     }
 
-    internal static byte[] ReadNv12(GpuVideoFrame source, out bool success)
+    // Resolve the memory manager once per layer and fetch pixels only for visible
+    // samples. Hold the descriptor until all synchronous readers finish.
+    internal readonly struct LayerSource
     {
-        var pixels = GC.AllocateUninitializedArray<byte>(source.ByteCount);
-        success = ReadPixels(source, pixels);
-        return pixels;
+        internal readonly VideoLayer Layer;
+        readonly Image? owner;
+        readonly int offset;
+
+        internal LayerSource(VideoLayer layer)
+        {
+            Layer = layer;
+            MemoryMarshal.TryGetMemoryManager<byte, Image>(layer.Pixels, out owner, out offset, out _);
+        }
+
+        internal ReadOnlySpan<byte> Span => owner == null
+            ? Layer.Pixels.Span : owner.Borrow().Slice(offset, Layer.Pixels.Length);
     }
 
-    static bool ReadPixels(GpuVideoFrame source, Span<byte> pixels)
+    internal static bool ReadPixels(GpuVideoFrame source, Span<byte> pixels)
     {
         try
         {
@@ -180,6 +223,7 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
         {
             // Device loss is local to this input. Never expose a partial readback.
         }
+        Interlocked.Increment(ref GpuVideoCounters.PlaybackReadbackFailures);
         // Always overwrite a failed or partial readback, including a reused slot.
         int luma = source.Width * source.Height;
         if (source.Format == VideoLayerFormat.P010HlgBt2020)
@@ -197,9 +241,25 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
         return false;
     }
 
-    // ScreenFrame has no release callback. Only reuse a private copy once the GC
-    // has proved that its memory manager is unreachable. Do not rely on a finalizer:
-    // spans and pin handles can keep the underlying array live independently.
+    // Only the built-in playback queue and synchronous readers can give back a
+    // picture explicitly. Public outputs still require the weak owner check.
+    internal static bool IsGpuPicture(ScreenFrame frame) =>
+        MemoryMarshal.TryGetMemoryManager<byte, Image>(frame.Pixels, out _);
+
+    internal static bool AcquirePicture(ScreenFrame frame)
+    {
+        if (!MemoryMarshal.TryGetMemoryManager<byte, Image>(frame.Pixels, out var image)) return false;
+        Interlocked.Increment(ref image.Users);
+        return true;
+    }
+
+    internal static bool ReleasePicture(ScreenFrame frame)
+    {
+        if (!MemoryMarshal.TryGetMemoryManager<byte, Image>(frame.Pixels, out var image)) return false;
+        Interlocked.Decrement(ref image.Users);
+        return true;
+    }
+
     sealed class ReadbackPool
     {
         const int MaxBytes = 48 * 1024 * 1024;
@@ -218,7 +278,7 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
                 for (int i = 0; i < entries.Count; i++)
                 {
                     var entry = entries[i];
-                    if (entry.Pixels == null || entry.Owner.TryGetTarget(out _)) continue;
+                    if (entry.Pixels == null || (entry.Owner.TryGetTarget(out var owner) && !owner.Retired)) continue;
                     entries[i] = (entry.Owner, null);
                     return entry.Pixels;
                 }
@@ -276,10 +336,17 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
     {
         readonly object gate = new();
         GpuVideoFrame? frame;
-        byte[]? host;
+        volatile byte[]? host;
         volatile byte[]? exposed;
+        // The initial reference stays outstanding permanently if GetVideo or
+        // a custom callback can retain this picture. Span and Pin detach in Read.
+        internal int Users = 1;
+        internal bool Retired => Volatile.Read(ref Users) == 0;
         internal readonly int Size;
         internal bool Borrowed { get; init; }
+        private bool presented;
+        internal volatile bool ReadbackSucceeded;
+        internal bool IsExpired { get { lock (gate) return Borrowed && host == null && frame == null; } }
         ReadbackPool? pool;
         internal Image(GpuVideoFrame source) : this(source, null) { }
         internal Image(GpuVideoFrame source, ReadbackPool? pool)
@@ -307,9 +374,14 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
         internal GpuVideoFrame? Retain(VideoLayer layer, bool vulkanOnly = false)
         {
             lock (gate)
-                return frame != null && (!vulkanOnly || frame.Storage == VideoSurfaceStorage.VulkanBuffer) &&
-                    layer.Width == frame.Width && layer.Height == frame.Height &&
-                    layer.Format == frame.Format && layer.Pixels.Length == Size ? frame.Retain() : null;
+            {
+                if (frame == null || (vulkanOnly && frame.Storage != VideoSurfaceStorage.VulkanBuffer) ||
+                    layer.Width != frame.Width || layer.Height != frame.Height ||
+                    layer.Format != frame.Format || layer.Pixels.Length != Size) return null;
+                var result = frame.Retain();
+                presented = true;
+                return result;
+            }
         }
 
         byte[] Read(bool expose = false)
@@ -325,6 +397,7 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
             var source = frame;
             var pixels = pool?.Rent(Size) ?? GC.AllocateUninitializedArray<byte>(Size);
             bool success = ReadPixels(source, pixels);
+            ReadbackSucceeded = success;
             host = pixels;
             if (!success)
             {
@@ -337,11 +410,15 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
         internal bool Overlaps(Span<byte> destination) =>
             exposed != null && exposed.AsSpan().Overlaps(destination);
 
-        internal ReadOnlySpan<byte> Borrow() { lock (gate) return Read(); }
+        // Parallel HLG readers sample per pixel. Once published, the completed
+        // readback is immutable while its owner is in use.
+        internal ReadOnlySpan<byte> Borrow() => host ?? FirstRead();
+        byte[] FirstRead() { lock (gate) return Read(); }
+
         byte[] Expose()
         {
-            // Parallel compositors can request Span for every pixel. Only publish
-            // after the readback is complete and permanently detached from the pool.
+            // Public spans and pins require permanent detachment even if an
+            // internal reader already materialized the readback.
             if (exposed is { } pixels) return pixels;
             lock (gate) return exposed = Read(expose: true);
         }
@@ -350,14 +427,20 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
         public override void Unpin() { }
         protected override void Dispose(bool disposing) => Evict();
 
-        internal void Evict()
+        internal void Evict(bool early = false)
         {
             lock (gate)
             {
                 if (frame == null) return;
                 try
                 {
-                    if (Borrowed) return;
+                    if (Retired)
+                    {
+                        // A synchronous compositor may have read this before eviction.
+                        if (host != null) pool?.Track(this, host);
+                        return;
+                    }
+                    if (Borrowed && (!early || presented)) return;
                     var pixels = Read();
                     pool?.Track(this, pixels);
                 }
@@ -366,22 +449,33 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
         }
     }
 
+    // A built-in decoder that fills rented host pictures can transfer them through
+    // this adapter. A raw callback (or any wrapper around it) can retain its array.
+    internal static (Func<int, byte[]> Rent, VideoDecoderOutput Deliver)? BindHost(VideoDecoderOutput? output) =>
+        output?.Target is Decoder decoder && output == decoder.DeliverHost
+            ? (decoder.RentHost, decoder.DeliverOwnedHost) : null;
+
     sealed class Decoder : ICancellableVideoDecoder
     {
         // Match playback startup without increasing latency or the PCM/video queues.
         static readonly long Window = (Playback.DecodedMediaPlayback.BufferTime + TimeSpan.FromMilliseconds(40)).Ticks;
         readonly Queue<(Image Image, long Pts)> images = new(MaximumPictures);
         readonly ReadbackPool readbacks = new();
+        readonly bool previewOnly;
         readonly int capacity, budget;
         readonly VideoDecoderOutput output;
+        readonly AutomaticVideoDecoder.HostOutput playback;
         readonly IVideoDecoder decoder;
         int bytes;
+        bool drained;
 
         internal Decoder(VideoDecoderOutput output,
             Func<GpuVideoDecoderOutput, VideoDecoderOutput, (IVideoDecoder Decoder, int Capacity)> open,
-            int maximumRetainedBytes)
+            int maximumRetainedBytes, bool previewOnly)
         {
+            this.previewOnly = previewOnly;
             this.output = output;
+            playback = new(output);
             budget = maximumRetainedBytes;
             (decoder, capacity) = open(Deliver, DeliverHost);
             if (capacity is < 1 or > MaximumPictures)
@@ -401,12 +495,28 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
             long window = duration > TimeSpan.FromMilliseconds(40)
                 ? Math.Min(TimeSpan.TicksPerSecond, Math.Min(duration.Ticks, TimeSpan.TicksPerSecond) * 12)
                 : Window;
+            // Allow the managed audio clock to catch up after bursts. The same
+            // picture and byte caps apply even when presentation runs late.
+            if (previewOnly) window = TimeSpan.TicksPerSecond;
             while (images.TryPeek(out var first) && (images.Count >= capacity || bytes > budget - incoming ||
                 (Int128)pts - first.Pts > window))
-                ReleaseOldest();
+            {
+                // A small surface pool or UHD byte limit can be shorter than the
+                // actual A/V startup delay. Keep unseen pictures readable until
+                // the preview window expires, including when PCM starts late.
+                ReleaseOldest(previewOnly && (Int128)pts - first.Pts < window);
+            }
         }
 
-        void DeliverHost(ScreenFrame picture, TimeSpan pts, TimeSpan duration)
+        internal byte[] RentHost(int length) => playback.Rent(length);
+
+        internal void DeliverOwnedHost(ScreenFrame picture, TimeSpan pts, TimeSpan duration)
+        {
+            Trim(pts.Ticks, 0, duration);
+            playback.Deliver(picture, pts, duration);
+        }
+
+        internal void DeliverHost(ScreenFrame picture, TimeSpan pts, TimeSpan duration)
         {
             // Even a run of non-exportable pictures must let decoder pool entries expire.
             Trim(pts.Ticks, 0, duration);
@@ -416,33 +526,45 @@ public sealed class GpuPlaybackDecoderFactory : IVideoDecoderFactory
         void Deliver(GpuVideoFrame frame, TimeSpan pts, TimeSpan duration)
         {
             Trim(pts.Ticks, frame.ByteCount, duration);
-            var image = new Image(frame, readbacks);
+            var image = new Image(frame, readbacks) { Borrowed = previewOnly };
             images.Enqueue((image, pts.Ticks));
             bytes += image.Size;
-            output(new ScreenFrame(image.Pixels, frame.Width, frame.Height) { Format = frame.Format }, pts, duration);
+            Interlocked.Add(ref GpuVideoCounters.BufferedPlaybackBytes, image.Size);
+            playback.Deliver(new ScreenFrame(image.Pixels, frame.Width, frame.Height) { Format = frame.Format }, pts, duration);
         }
 
-        void ReleaseOldest()
+        void ReleaseOldest(bool early = false)
         {
             var image = images.Dequeue().Image;
             bytes -= image.Size;
-            image.Evict();
+            Interlocked.Add(ref GpuVideoCounters.BufferedPlaybackBytes, -image.Size);
+            image.Evict(early);
         }
 
-        public void Push(ReadOnlySpan<byte> data, TimeSpan presentationTime, TimeSpan? decodeTime = null) =>
+        public void Push(ReadOnlySpan<byte> data, TimeSpan presentationTime, TimeSpan? decodeTime = null)
+        {
+            drained = false;
             decoder.Push(data, presentationTime, decodeTime);
-        public void Drain() => decoder.Drain();
-        public void Drain(CancellationToken cancellationToken) => decoder.Drain(cancellationToken);
+        }
+        public void Drain() => Drain(default);
+        public void Drain(CancellationToken cancellationToken)
+        {
+            decoder.Drain(cancellationToken);
+            // A sequence boundary can retire this decoder while its last
+            // pictures are still queued on the session's presentation clock.
+            drained = previewOnly && !cancellationToken.IsCancellationRequested;
+        }
         public void Reset()
         {
-            while (images.Count != 0) ReleaseOldest();
+            while (images.Count != 0) ReleaseOldest(drained);
+            drained = false;
             decoder.Reset();
         }
         public void Dispose()
         {
             try
             {
-                while (images.Count != 0) ReleaseOldest();
+                while (images.Count != 0) ReleaseOldest(drained);
             }
             finally
             {

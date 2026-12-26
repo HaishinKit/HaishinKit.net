@@ -5,7 +5,7 @@ namespace HaishinKit.Codecs.MediaFoundation;
 public sealed partial class MediaFoundationDxgiVideoCodec : IGpuVideoEncoder
 {
     public bool CanEncode(GpuVideoFrame frame) =>
-        transform is { Pointer: not 0 } && device is { DevicePointer: not 0 } &&
+        !input.Drained && transform is { Pointer: not 0 } && device is { DevicePointer: not 0 } &&
         (hlgSamples == null ? frame is DxgiNv12Frame : frame is DxgiP010Frame) &&
         frame is DxgiVideoFrame { Pointer: not 0 } texture && ReferenceEquals(texture.Owner, device) &&
         texture.Width == width && texture.Height == height;

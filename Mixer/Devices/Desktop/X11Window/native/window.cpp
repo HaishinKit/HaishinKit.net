@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <unistd.h>
 
 namespace {
@@ -24,13 +25,19 @@ struct Display {
         return version && (version->major_version || version->minor_version >= 2) && it.rem ? it.data : nullptr;
     }
 
-    xcb_atom_t atom(const char* name) {
+    // With only_if_exists, a valid reply may contain XCB_ATOM_NONE.
+    std::optional<xcb_atom_t> atom(const char* name) {
         auto r = own(xcb_intern_atom_reply(c, xcb_intern_atom(c, 1, std::strlen(name), name), nullptr));
-        return r ? r->atom : 0;
+        if (!r) return std::nullopt;
+        return r->atom;
+    }
+
+    auto propertyReply(xcb_window_t w, xcb_atom_t key, xcb_atom_t type, int size) {
+        return own(xcb_get_property_reply(c, xcb_get_property(c, 0, w, key, type, 0, size), nullptr));
     }
 
     auto property(xcb_window_t w, xcb_atom_t key, xcb_atom_t type, uint8_t format, int size) {
-        auto result = own(xcb_get_property_reply(c, xcb_get_property(c, 0, w, key, type, 0, size), nullptr));
+        auto result = propertyReply(w, key, type, size);
         if (result && (result->type != type || result->format != format)) result.reset();
         return result;
     }
@@ -57,19 +64,29 @@ extern "C" int hk_windows(Found found) {
     Display d;
     auto screen = d.screen();
     if (!screen || !found) return -1;
-    auto clients = d.property(screen->root, d.atom("_NET_CLIENT_LIST"), XCB_ATOM_WINDOW, 32, 512);
-    if (!clients) return 0;
+    // Only a successful root query can establish that the list is absent or empty.
+    auto list = d.atom("_NET_CLIENT_LIST");
+    if (!list) return -1;
+    if (*list == XCB_ATOM_NONE) return 0;
+    auto clients = d.propertyReply(screen->root, *list, XCB_ATOM_WINDOW, 512);
+    if (!clients) return -1;
+    if (clients->type == XCB_ATOM_NONE) return 0;
+    if (clients->type != XCB_ATOM_WINDOW || clients->format != 32) return -1;
+    if (!clients->value_len) return 0;
     auto windows = static_cast<uint32_t*>(xcb_get_property_value(clients.get()));
     auto pid = d.atom("_NET_WM_PID"), name = d.atom("_NET_WM_NAME"), utf8 = d.atom("UTF8_STRING");
+    if (!pid || !name || !utf8) return -1;
+    if (!*pid || !*name || !*utf8) return 0;
     for (uint32_t i = 0; i < clients->value_len; ++i) {
         auto w = windows[i];
-        auto process = d.owner(w, pid);
+        auto process = d.owner(w, *pid);
         if (!process || process == static_cast<uint32_t>(getpid()) || !d.visible(w)) continue;
-        auto title = d.property(w, name, utf8, 8, 256);
+        auto title = d.property(w, *name, *utf8, 8, 256);
         if (title && title->value_len)
             found(w, process, static_cast<char*>(xcb_get_property_value(title.get())), title->value_len);
     }
-    return 0;
+    // Let the caller discard partial callbacks and retain the last complete list.
+    return xcb_connection_has_error(d.c) ? -1 : 0;
 }
 
 // The connection owns the redirection and pixmaps and releases them on every exit.
@@ -81,7 +98,7 @@ extern "C" int hk_capture_window(uint32_t window, uint32_t process, Frame receiv
     auto c = d.c;
     uint32_t mask = XCB_EVENT_MASK_STRUCTURE_NOTIFY;
     if (!d.success(xcb_change_window_attributes_checked(c, window, XCB_CW_EVENT_MASK, &mask)) ||
-        d.owner(window, d.atom("_NET_WM_PID")) != process || !d.visible(window) ||
+        d.owner(window, d.atom("_NET_WM_PID").value_or(XCB_ATOM_NONE)) != process || !d.visible(window) ||
         !d.success(xcb_composite_redirect_window_checked(c, window, XCB_COMPOSITE_REDIRECT_AUTOMATIC))) return -1;
     auto pixmap = xcb_generate_id(c);
     for (;;) {

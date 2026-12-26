@@ -61,7 +61,7 @@ static void Validate(VideoEncoderSettings settings)
         decoded.Add(pts.Ticks);
     });
     var sent = new List<long>();
-    byte[]? first = null, saved = null;
+    byte[]? first = null, saved = null, dependent = null;
     int lastKey = -1;
     int fps = settings.FrameRate, gop = (int)(settings.GopSize ?? (uint)(fps * 2));
     for (int i = 0; i < Math.Max(48, gop + 12); i++)
@@ -79,6 +79,7 @@ static void Validate(VideoEncoderSettings settings)
             Check(Profile(sample.Data) == expectedProfile && HasNal(sample.Data, 8), "Missing or incorrect in-band SPS/PPS");
             lastKey = i;
         }
+        else dependent ??= sample.Data;
         Check(i - lastKey < gop, "GOP limit");
         first ??= sample.Data;
         saved ??= first.ToArray();
@@ -89,11 +90,44 @@ static void Validate(VideoEncoderSettings settings)
     Check(encoder.Drain().Count == 0, "No delayed frames expected");
     decoder.Drain();
     Check(decoded.SequenceEqual(sent), "Decoded timing and count");
+    ValidateDecoder(first!, dependent ?? throw new Exception("No dependent picture."));
     Expect<InvalidOperationException>(() => encoder.Encode(picture, 0, 1));
     Check(another.Encode(picture, 0, 1).Single().IsKeyFrame == true, "Independent encoder");
     another.Dispose();
     Expect<ObjectDisposedException>(() => another.Drain());
     Console.WriteLine($"OpenH264 profile {expectedProfile}, {fps} fps: {decoded.Count} frames, NV12, timestamps, GOP, forced IDR, bitrate and lifecycle passed.");
+}
+
+static void ValidateDecoder(byte[] keyFrame, byte[] dependent)
+{
+    // Bypass both automatic hardware selection and VideoCodec's own disposal guard.
+    var frames = new List<(long Pts, long Duration)>();
+    using var decoder = new VideoCodecRegistry().CreateDecoder(codec, (_, pts, duration) =>
+        frames.Add((pts.Ticks, duration.Ticks)), "openh264");
+    decoder.Drain();
+    decoder.Drain();
+    Expect<InvalidOperationException>(() => decoder.Push(keyFrame, TimeSpan.Zero));
+
+    decoder.Reset();
+    decoder.Push(keyFrame, TimeSpan.Zero);
+    decoder.Push(dependent, TimeSpan.FromMilliseconds(40));
+    decoder.Drain();
+    decoder.Drain();
+    Expect<InvalidOperationException>(() => decoder.Push(dependent, TimeSpan.Zero));
+
+    // Resume at an IDR without in-band SPS/PPS, with fresh duration history.
+    decoder.Reset();
+    decoder.Push(dependent, TimeSpan.FromMilliseconds(60));
+    decoder.Push(keyFrame.AsSpan(FindNal(keyFrame, 5) - 3), TimeSpan.FromMilliseconds(80));
+    decoder.Drain();
+    Check(frames.SequenceEqual([(0L, 333_333L), (400_000L, 400_000L), (800_000L, 333_333L)]),
+        "Explicit OpenH264 drain, IDR recovery and frame duration");
+
+    decoder.Dispose();
+    decoder.Dispose();
+    Expect<ObjectDisposedException>(() => decoder.Push(keyFrame, TimeSpan.Zero));
+    Expect<ObjectDisposedException>(decoder.Drain);
+    Expect<ObjectDisposedException>(decoder.Reset);
 }
 
 static int Profile(byte[] bytes)
@@ -120,6 +154,6 @@ static void Check(bool condition, string label)
 static void Expect<T>(Action action) where T : Exception
 {
     try { action(); }
-    catch (T) { return; }
+    catch (T error) when (error.GetType() == typeof(T)) { return; }
     throw new InvalidOperationException($"Expected {typeof(T).Name}.");
 }

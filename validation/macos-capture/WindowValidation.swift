@@ -23,7 +23,7 @@ struct WindowValidation {
         window.title = "HaishinKit resize fixture"
         window.orderFrontRegardless()
         let number = CGWindowID(window.windowNumber)
-        let id = "window:\(number)"
+        let id = "window:\(number):\(ProcessInfo.processInfo.processIdentifier)"
         do {
             // WindowServer may not publish the new window immediately.
             for _ in 0..<20 {

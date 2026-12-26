@@ -58,6 +58,7 @@ internal sealed class VideoToolboxEncoderFactory(bool requireHardware = false) :
             try
             {
                 int gop = settings.GopSize is { } size ? checked((int)size) : checked(2 * settings.FrameRate);
+                GpuVideoDevices.Bind();
                 int status = hlg && hardware
                     ? CreateNativeHlgHardware(settings.Width, settings.Height, settings.FrameRate, settings.Bitrate, gop, out nint native)
                     : hlg

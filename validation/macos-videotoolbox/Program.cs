@@ -1,8 +1,24 @@
 using HaishinKit.Codecs;
+using HaishinKit.Codecs.VideoToolbox;
+using HaishinKit.Mixer.Graphics;
 using HaishinKit.Streaming;
 
 if (!OperatingSystem.IsMacOS()) throw new PlatformNotSupportedException();
-if (args is ["--av1-gpu"] or ["--av1-gpu-fallback"]) { Av1GpuPlayback.Run(args[0] == "--av1-gpu-fallback"); return; }
+if (args is ["--av1-auxiliary"]) { Av1Validation.Auxiliary(); return; }
+if (args is ["--av1-gpu"] or ["--av1-gpu-fallback"])
+{
+    bool fallback = args[0] == "--av1-gpu-fallback";
+    Av1GpuPlayback.Run(fallback);
+    if (fallback)
+    {
+        var factory = new GpuPlaybackDecoderFactory(VideoStreamCodec.Av1);
+        PlaybackPictureReuseCheck.Run("VideoToolbox to libaom AV1",
+            output => factory.Create(VideoStreamCodec.Av1, output), Av1GpuPlayback.Sdr);
+        PlaybackPictureReuseCheck.Run("VideoToolbox to libaom AV1",
+            output => new VideoToolboxAv1Decoder(output, hlg: true), Av1GpuPlayback.Hlg, hlg: true);
+    }
+    return;
+}
 if (args is ["--av1"] or ["--hardware-av1"]) { Av1Validation.Run(args[0] == "--hardware-av1"); return; }
 if (args.FirstOrDefault() == "--hlg-rtmp") { await HlgEncoderValidation.Loopback(VideoStreamCodec.HevcAnnexB); return; }
 if (args.FirstOrDefault() == "--av1-hlg-rtmp") { await HlgEncoderValidation.Loopback(VideoStreamCodec.Av1); return; }

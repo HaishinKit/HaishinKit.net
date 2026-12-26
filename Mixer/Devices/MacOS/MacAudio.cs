@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using HaishinKit.Mixer.Audio;
 using Microsoft.Win32.SafeHandles;
 
 namespace HaishinKit.Mixer.Devices;
@@ -6,49 +7,63 @@ namespace HaishinKit.Mixer.Devices;
 /// <summary>macOS CoreAudio endpoints and bounded 48 kHz stereo PCM16 device streams.</summary>
 internal static class MacAudio
 {
-    internal const string DefaultOutput = "default:mac";
     private const string Library = "hkmacaudio";
     private const string InputPrefix = "mac-audio-in:";
     internal const string OutputPrefix = "mac-audio-out:";
     private delegate void Device([MarshalAs(UnmanagedType.LPUTF8Str)] string id,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string name, int playback);
+    private delegate void OutputUid([MarshalAs(UnmanagedType.LPUTF8Str)] string uid);
     private delegate void Disconnect();
     private delegate int Cancelled();
 
-    internal static IReadOnlyList<MediaDevice> ListDevices()
+    internal static IReadOnlyList<MediaDevice> EnumerateDevices()
     {
-        if (!OperatingSystem.IsMacOS()) return [];
         var devices = new List<MediaDevice>();
-        try
+        int result = ListNative((id, name, playback) =>
         {
-            int result = ListNative((id, name, playback) =>
-            {
-                if (!string.IsNullOrWhiteSpace(id))
-                    devices.Add(new(id, name, playback != 0 ? MediaDeviceKind.Speaker : MediaDeviceKind.Microphone));
-            });
-            if (result != 0) throw new IOException($"CoreAudio device discovery failed ({result}).");
-            return devices;
+            if (!string.IsNullOrWhiteSpace(id))
+                devices.Add(new(id, name, playback != 0 ? MediaDeviceKind.Speaker : MediaDeviceKind.Microphone));
+        });
+        if (result != 0) throw new IOException($"CoreAudio device discovery failed ({result}).");
+        return devices;
+    }
+
+    // Enumeration order is only a display preference. A failed lookup must never select another speaker.
+    internal static string ResolveDefaultOutput(IReadOnlyList<MediaDevice> devices)
+    {
+        string? uid = null;
+        int status;
+        try { status = DefaultOutputNative(value => uid = value); }
+        catch (Exception error) when (Missing(error))
+        {
+            throw new IOException("Rebuild libhkmacaudio.dylib to resolve the CoreAudio default output.", error);
         }
-        catch (Exception error) when (Missing(error)) { return []; }
+        if (status != 0) throw new IOException($"CoreAudio default output lookup failed ({status}).");
+        string id = OutputPrefix + uid;
+        if (string.IsNullOrWhiteSpace(uid) || !devices.Any(d => d.Kind == MediaDeviceKind.Speaker && d.Id == id))
+            throw new IOException("The CoreAudio default output does not identify an available speaker.");
+        return id;
     }
 
     /// <summary>Permission status without requesting access: 0 undetermined, 1 restricted, 2 denied, 3 authorized.</summary>
     internal static int MicrophoneAuthorization => OperatingSystem.IsMacOS() ? AuthorizationNative() : -1;
 
-    internal static unsafe void Read(string id, Action<short[]> receive, CancellationToken cancellation)
+    internal static void Read(string id, Action<short[]> receive, CancellationToken cancellation) =>
+        ReadSession(id, receive, cancellation, reuseBuffer: false);
+
+    internal static unsafe void ReadSession(string id, Action<short[]> receive, CancellationToken cancellation, bool reuseBuffer)
     {
         ArgumentNullException.ThrowIfNull(receive);
-        StreamAudio(id, false, cancellation, (stream, token) =>
+        StreamAudio(id, false, cancellation, (stream, notification) =>
         {
-            while (!token.IsCancellationRequested)
+            MicrophoneTimeout.ReadBlocks(receive, cancellation, pcm =>
             {
-                var pcm = new short[960 * 2];
                 int result;
-                fixed (short* samples = pcm) result = TransferNative(stream, samples, 960);
-                if (result == 0) return;
+                fixed (short* samples = pcm) result = TransferNative(stream, samples, pcm.Length / 2);
+                if (result == 0) return false;
                 CheckTransfer(result);
-                if (!token.IsCancellationRequested) receive(pcm);
-            }
+                return true;
+            }, () => StopNative(stream), TimeProvider.System, notification.Token, reuseBuffer);
         });
     }
 
@@ -56,39 +71,26 @@ internal static class MacAudio
     internal static unsafe void Play(string id, Func<CancellationToken, short[]> next, CancellationToken cancellation)
     {
         ArgumentNullException.ThrowIfNull(next);
-        if (id == DefaultOutput)
+        if (id == MediaDevices.DefaultMac)
         {
             cancellation.ThrowIfCancellationRequested();
-            // The native bridge enumerates the preferred CoreAudio output first.
-            // Requery here so a settings snapshot does not pin a disconnected device.
-            id = ListDevices().FirstOrDefault(d => d.Kind == MediaDeviceKind.Speaker)?.Id
-                ?? throw new IOException("No macOS audio output is available.");
+            try { id = ResolveDefaultOutput(EnumerateDevices()); }
+            catch (Exception error) when (Missing(error)) { throw BridgeError(error); }
         }
-        StreamAudio(id, true, cancellation, (stream, token) =>
+        StreamAudio(id, true, cancellation, (stream, notification) =>
         {
-            while (!token.IsCancellationRequested)
+            int Write(short[] pcm, int offset, int frames, int timeoutMs)
             {
-                var pcm = next(token);
-                if (token.IsCancellationRequested) return;
-                if (pcm is null || pcm.Length == 0 || (pcm.Length & 1) != 0)
-                    throw new ArgumentException("Expected non-empty interleaved stereo PCM16.", nameof(next));
-                fixed (short* samples = pcm)
-                {
-                    for (int offset = 0; offset < pcm.Length && !token.IsCancellationRequested;)
-                    {
-                        int frames = Math.Min(960, (pcm.Length - offset) / 2);
-                        int result = TransferNative(stream, samples + offset, frames);
-                        if (result == 0) return;
-                        CheckTransfer(result);
-                        offset += frames * 2;
-                    }
-                }
+                fixed (short* samples = &pcm[offset])
+                    return timeoutMs == 0 ? TransferNative(stream, samples, frames) :
+                        WriteNative(stream, samples, frames, timeoutMs);
             }
+            notification.RunBlocking(next, "CoreAudio", Write, maxFrames: 960);
         });
     }
 
     private static void StreamAudio(string id, bool playback, CancellationToken cancellation,
-        Action<AudioHandle, CancellationToken> transfer)
+        Action<AudioHandle, SpeakerSource.DeviceDisconnect> transfer)
     {
         if (!OperatingSystem.IsMacOS()) throw new PlatformNotSupportedException("macOS audio devices require macOS.");
         cancellation.ThrowIfCancellationRequested();
@@ -96,9 +98,9 @@ internal static class MacAudio
         string prefix = playback ? OutputPrefix : InputPrefix;
         if (!id.StartsWith(prefix, StringComparison.Ordinal) || id.Length == prefix.Length || id.Contains('\0'))
             throw new ArgumentException("Choose a macOS endpoint returned by MediaDevices.ListDevices().", nameof(id));
-        using var stopped = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        Task notification = Task.CompletedTask;
-        Disconnect disconnect = () => Interlocked.Exchange(ref notification, stopped.CancelAsync());
+        using var link = SpeakerSource.LinkDevice(cancellation, playback, out var stopped);
+        var notification = new SpeakerSource.DeviceDisconnect(cancellation, playback, stopped);
+        Disconnect disconnect = notification.Notify;
         Cancelled cancelled = () => cancellation.IsCancellationRequested ? 1 : 0;
         AudioHandle stream;
         try
@@ -111,14 +113,11 @@ internal static class MacAudio
             }
             stream = new(native);
         }
-        catch (Exception error) when (Missing(error))
-        {
-            throw new IOException("Build and place libhkmacaudio.dylib beside the macOS application.", error);
-        }
+        catch (Exception error) when (Missing(error)) { throw BridgeError(error); }
         try
         {
             using var registration = cancellation.Register(() => StopNative(stream));
-            transfer(stream, stopped.Token);
+            transfer(stream, notification);
         }
         catch (OperationCanceledException) when (stopped.IsCancellationRequested) { }
         finally
@@ -127,10 +126,9 @@ internal static class MacAudio
             stream.Dispose();
             GC.KeepAlive(disconnect);
             GC.KeepAlive(cancelled);
-            notification.GetAwaiter().GetResult();
+            notification.WaitAfterClose();
         }
-        cancellation.ThrowIfCancellationRequested();
-        throw new IOException("The selected macOS audio endpoint stopped or changed configuration.");
+        notification.ThrowDisconnected("The selected macOS audio endpoint stopped or changed configuration.");
     }
 
     private static Exception OpenError(int status) => status switch
@@ -145,6 +143,8 @@ internal static class MacAudio
         if (result != 1) throw new IOException($"macOS audio transfer failed ({result}).");
     }
     private static bool Missing(Exception error) => error is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException;
+    private static IOException BridgeError(Exception error) =>
+        new("Build and place libhkmacaudio.dylib beside the macOS application.", error);
 
     private sealed class AudioHandle : SafeHandleZeroOrMinusOneIsInvalid
     {
@@ -153,6 +153,8 @@ internal static class MacAudio
     }
     [DllImport(Library, EntryPoint = "hk_mac_audio_list")]
     private static extern int ListNative(Device device);
+    [DllImport(Library, EntryPoint = "hk_mac_audio_default_output")]
+    private static extern int DefaultOutputNative(OutputUid uid);
     [DllImport(Library, EntryPoint = "hk_mac_audio_authorization")]
     private static extern int AuthorizationNative();
     [DllImport(Library, EntryPoint = "hk_mac_audio_open")]
@@ -160,6 +162,8 @@ internal static class MacAudio
         Disconnect disconnect, Cancelled cancelled, out int status);
     [DllImport(Library, EntryPoint = "hk_mac_audio_transfer")]
     private static extern unsafe int TransferNative(AudioHandle stream, short* pcm, int frames);
+    [DllImport(Library, EntryPoint = "hk_mac_audio_write")]
+    private static extern unsafe int WriteNative(AudioHandle stream, short* pcm, int frames, int timeoutMs);
     [DllImport(Library, EntryPoint = "hk_mac_audio_stop")]
     private static extern void StopNative(AudioHandle stream);
     [DllImport(Library, EntryPoint = "hk_mac_audio_close")]

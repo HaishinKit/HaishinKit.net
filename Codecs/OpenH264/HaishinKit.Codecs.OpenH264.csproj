@@ -3,5 +3,9 @@
   <PropertyGroup>
     <Description>H.264 software video support on Linux with OpenH264.</Description>
     <PackageTags>HaishinKit;streaming;codecs;H264;AVC;OpenH264;video;Linux</PackageTags>
+    <DefineConstants>$(DefineConstants);HK_OPENH264</DefineConstants>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../AvcParameterSets.cs" Link="AvcParameterSets.cs" />
+  </ItemGroup>
 </Project>

@@ -11,6 +11,13 @@ public enum CodecProbeStatus { Available, LibraryMissing, Unsupported, Initializ
 public sealed record CodecProbeResult(CodecProbeStatus Status, Exception? Error = null)
 {
     public bool Available => Status == CodecProbeStatus.Available;
+
+    internal static CodecProbeStatus Classify(Exception error) => error.GetBaseException() switch
+    {
+        DllNotFoundException or EntryPointNotFoundException or BadImageFormatException => CodecProbeStatus.LibraryMissing,
+        NotSupportedException or ArgumentException => CodecProbeStatus.Unsupported,
+        _ => CodecProbeStatus.InitializationFailed
+    };
 }
 
 /// <summary>How the provider selects its implementation. Auto includes application registrations.</summary>
@@ -43,13 +50,7 @@ public static partial class CodecCapabilities
         }
         catch (Exception error) when (error is not (OutOfMemoryException or OperationCanceledException))
         {
-            var status = error.GetBaseException() switch
-            {
-                DllNotFoundException or EntryPointNotFoundException or BadImageFormatException => CodecProbeStatus.LibraryMissing,
-                NotSupportedException or ArgumentException => CodecProbeStatus.Unsupported,
-                _ => CodecProbeStatus.InitializationFailed
-            };
-            return new(status, error);
+            return new(CodecProbeResult.Classify(error), error);
         }
     }
 
@@ -71,24 +72,12 @@ public static partial class CodecCapabilities
     public static (string FactoryIdentifier, int MaxBFrames)? GetBFrameEncoder(VideoStreamCodec codec,
         string? hardware = null)
     {
-        if (codec is not (VideoStreamCodec.H264AnnexB or VideoStreamCodec.HevcAnnexB)) return null;
-#if WINDOWS
-        if (OperatingSystem.IsWindows() && hardware is null) return ("media-foundation", 16);
-        if (OperatingSystem.IsWindows() && hardware == "media-foundation")
-            return (MediaFoundation.MediaFoundationHardwareEncoderFactory.FactoryIdentifier, 16);
-        if (OperatingSystem.IsWindows() && hardware == "nvenc")
-            return ("media-foundation-nvenc", 4);
-#else
-        if (OperatingSystem.IsMacOS() && hardware is null or "video-toolbox")
-            return (hardware is null ? "video-toolbox" : "video-toolbox-hardware", 16);
-        if (OperatingSystem.IsLinux())
-            return hardware switch
-            {
-                "nvenc" => ("nvenc", 4),
-                "vaapi" => ("vaapi", 16),
-                _ => null
-            };
-#endif
+        var routes = NativeVideoRoutes.Current;
+        int limit = routes.MaxBFrames(codec, hardware);
+        if (limit == 0) return null;
+        if (hardware == null) return routes.DefaultEncoder is { } standard ? (standard, limit) : null;
+        foreach (var entry in VideoHardware.Current.Encoders)
+            if (entry.Backend == hardware) return (entry.Factory.Identifier, limit);
         return null;
     }
 
@@ -99,13 +88,10 @@ public static partial class CodecCapabilities
     {
         if (!Enum.IsDefined(codec) || hardware != null && !HardwareEncoders.Contains((hardware, codec)))
             return null;
-#if WINDOWS
-        if (!OperatingSystem.IsWindows()) return null;
-#else
-        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS()) return null;
-#endif
+        if (NativeVideoRoutes.Current.Storage == null) return null;
         if (hardware == null && !SoftwareVideoCodecs.HasEncoder(codec)) return null;
-        bool avc = codec == VideoStreamCodec.H264AnnexB && hardware is null or "video-toolbox" or "nvenc" or "vaapi" or "media-foundation";
+        bool avc = codec == VideoStreamCodec.H264AnnexB &&
+            hardware is null or "video-toolbox" or "nvenc" or "vaapi" or "media-foundation";
         return new(avc, avc, GetBFrameEncoder(codec, hardware)?.MaxBFrames ?? 0,
             codec is VideoStreamCodec.Vp8 or VideoStreamCodec.Vp9 ? 2 : null, SupportsLiveBitrate: true)
         {
@@ -121,16 +107,14 @@ public static partial class CodecCapabilities
     /// All current HLG routes require MaxBFrames = 0, including those with SDR reorder support.</summary>
     public static VideoEncoderOptions? GetHlgVideoEncoderOptions(VideoStreamCodec codec, string? hardware = null)
     {
-        if (HlgVideoOutput.FindFactory(codec, hardware) == null) return null;
+        if (VideoHardware.Current.FindHlgEncoder(codec, hardware) == null) return null;
         return new(false, false, 0, null, SupportsLiveBitrate: true) { SupportsKeyFrameRequest = true };
     }
 
     /// <summary>Explicit HLG routes.</summary>
-    public static IReadOnlyList<(string Backend, VideoStreamCodec Codec)> HlgEncoders =>
-        new[] { "nvenc", "media-foundation", "vaapi", "video-toolbox", "vulkan" }
-            .SelectMany(backend => new[] { VideoStreamCodec.HevcAnnexB, VideoStreamCodec.Av1 }
-                .Where(codec => HlgVideoOutput.FindFactory(codec, backend) != null)
-                .Select(codec => (backend, codec))).ToList().AsReadOnly();
+    public static IReadOnlyList<(string Backend, VideoStreamCodec Codec)> HlgEncoders { get; } =
+        VideoHardware.Current.HlgEncoders.SelectMany(entry => entry.Factory.Codecs.Select(codec => (entry.Backend, codec)))
+            .ToList().AsReadOnly();
 
     /// <summary>Checks the built-in Main10 HLG encoders on a worker thread. Each route
     /// encodes a black P010 keyframe. This does not probe HLG playback or live controls.</summary>
@@ -179,7 +163,9 @@ public static partial class CodecCapabilities
         var decoders = ProbeHlgDecoderProviders();
         foreach (var codec in new[] { VideoStreamCodec.Av1, VideoStreamCodec.HevcAnnexB })
         {
-            var preferred = decoders.FirstOrDefault(row => row.Codec == codec && row.Decoder?.Available == true);
+            var ordered = GetPlaybackHardware(codec, hlg: true)
+                .Select(backend => decoders.First(row => row.Codec == codec && row.Backend == backend)).ToArray();
+            var preferred = ordered.FirstOrDefault(row => row.Decoder?.Available == true);
             if (preferred != null)
             {
                 AddDecoder(new(codec, preferred.Provider, CodecProviderMode.Auto, null, preferred.Decoder));
@@ -191,7 +177,7 @@ public static partial class CodecCapabilities
                 if (!VideoCodecRegistry.HasHostHlg(codec))
                     throw new NotSupportedException($"Default {codec} HLG playback is unavailable.");
             });
-            if (!result.Available && decoders.FirstOrDefault(row => row.Codec == codec) is { } first)
+            if (!result.Available && ordered.FirstOrDefault() is { } first)
             {
                 provider = new(first.Provider, CodecProviderMode.Auto);
                 if (first.Decoder?.Status == CodecProbeStatus.LibraryMissing) result = first.Decoder;
@@ -220,20 +206,28 @@ public static partial class CodecCapabilities
         var registry = hardware == null ? VideoCodecRegistry.Shared : CreateHardwareRegistry(hardware, codec);
         using var encoder = registry.CreateEncoder(codec, settings, ProbeFactory(codec, settings, hardware));
         if (hardware == null && settings.MaxBFrames == 0 && settings.H264Level == null) return;
-        CheckFirstPicture(encoder, settings);
+        CheckFirstPicture(encoder, settings, hlg: false);
     });
 
-    private static void CheckFirstPicture(IVideoEncoder encoder, VideoEncoderSettings settings)
+    internal static void CheckFirstPicture(IVideoEncoder encoder, VideoEncoderSettings settings, bool hlg)
     {
+        var pixels = hlg ? HlgVideoOutput.BlackFrame(settings) : BlackNv12(settings);
+        var packets = encoder.Encode(pixels, 0, TimeSpan.TicksPerSecond / settings.FrameRate);
+        // Media Foundation may hold the first picture until drain. Windows NVENC
+        // may omit SDR keyframe metadata, but HLG requires a confirmed keyframe.
+        if (packets.Concat(encoder.Drain()).Any(packet =>
+            packet.Data.Length > 0 && (hlg ? packet.IsKeyFrame == true : packet.IsKeyFrame != false))) return;
+        if (hlg) throw new InvalidOperationException("Missing HLG keyframe.");
+        throw new IOException("The requested encoder did not return an initial picture.");
+    }
 
+    private static byte[] BlackNv12(VideoEncoderSettings settings)
+    {
         var pixels = new byte[Nv12Size.ByteCount(settings.Width, settings.Height)];
         int luma = settings.Width * settings.Height;
         pixels.AsSpan(0, luma).Fill(16);
         pixels.AsSpan(luma).Fill(128);
-        var packets = encoder.Encode(pixels, 0, TimeSpan.TicksPerSecond / settings.FrameRate);
-        // Windows NVENC can delay the first picture until drain and omit keyframe metadata.
-        if (!packets.Concat(encoder.Drain()).Any(packet => packet.Data.Length > 0 && packet.IsKeyFrame != false))
-            throw new IOException("The requested encoder did not return an initial picture.");
+        return pixels;
     }
 
     /// <summary>Display name for an explicit encoder or decoder backend.</summary>
@@ -265,7 +259,7 @@ public static partial class CodecCapabilities
             var encode = Probe(() =>
             {
                 using var instance = registry.CreateEncoder(codec, settings, ProbeFactory(codec, settings, null), out encoder);
-                if (settings.MaxBFrames != 0 || settings.H264Level != null) CheckFirstPicture(instance, settings);
+                if (settings.MaxBFrames != 0 || settings.H264Level != null) CheckFirstPicture(instance, settings, hlg: false);
             });
             if (encoder == null && !SoftwareVideoCodecs.HasEncoder(codec))
             {
@@ -345,8 +339,6 @@ public static partial class CodecCapabilities
         };
     }
 
-    static readonly (string Backend, IVideoEncoderFactory Factory)[] Hardware = GetHardware();
-
     // A portable net10.0 caller on Windows can register Vulkan directly even when
     // the platform-specific provider list is empty. Never match user factories by name.
     internal static bool IsHardwareEncoder(IVideoEncoderFactory factory) =>
@@ -354,7 +346,7 @@ public static partial class CodecCapabilities
         factory is MediaFoundation.MediaFoundationDxgiEncoderFactory ||
 #endif
         factory is RequiredHardware or VulkanVideo.VulkanVideoEncoderFactory ||
-        Hardware.Any(entry => entry.Factory.GetType() == factory.GetType());
+        VideoHardware.Current.Encoders.Any(entry => entry.Factory.GetType() == factory.GetType());
 
     /// <summary>Checks an explicit H.264 GPU route including the SPS and PPS needed for a WHIP offer.
     /// Run on a worker thread. No peer or network connection is created.</summary>
@@ -362,28 +354,10 @@ public static partial class CodecCapabilities
         Probe(() => H264Configuration.Read(settings,
             CreateHardwareRegistry(hardware, VideoStreamCodec.H264AnnexB)));
 
-    static (string Backend, IVideoEncoderFactory Factory)[] GetHardware()
-    {
-#if WINDOWS
-        if (OperatingSystem.IsWindows())
-            return [("nvenc", new MediaFoundation.MediaFoundationNvencEncoderFactory { IncludeAv1 = true }),
-                    ("media-foundation", new MediaFoundation.MediaFoundationHardwareEncoderFactory()),
-                    ("vulkan", new VulkanVideo.VulkanVideoEncoderFactory(inputBt601: true))];
-#else
-        if (OperatingSystem.IsLinux())
-            return [("nvenc", new Linux.LinuxHardwareVideoEncoderFactory("nvenc")),
-                    ("vulkan", new VulkanVideo.VulkanVideoEncoderFactory(inputBt601: true)),
-                    ("vaapi", new Linux.LinuxHardwareVideoEncoderFactory("vaapi"))];
-        if (OperatingSystem.IsMacOS())
-            return [("video-toolbox", new VideoToolbox.VideoToolboxEncoderFactory(requireHardware: true))];
-#endif
-        return [];
-    }
-
     /// <summary>Explicit SDR hardware choices on this target. Probe each pair to test the actual device.
     /// Explicit video-toolbox requires hardware. The macOS default keeps automatic selection.</summary>
     public static IReadOnlyList<(string Backend, VideoStreamCodec Codec)> HardwareEncoders { get; } =
-        Hardware.SelectMany(entry => entry.Factory.Codecs.Select(codec => (entry.Backend, codec)))
+        VideoHardware.Current.Encoders.SelectMany(entry => entry.Factory.Codecs.Select(codec => (entry.Backend, codec)))
             .ToList().AsReadOnly();
 
     /// <summary>Creates a dedicated registry for publishing the requested codec from BT.601 NV12.
@@ -391,9 +365,7 @@ public static partial class CodecCapabilities
     public static VideoCodecRegistry CreateHardwareRegistry(string hardware, VideoStreamCodec codec)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hardware);
-        var factory = Hardware.FirstOrDefault(entry => entry.Backend == hardware).Factory
-            ?? throw new PlatformNotSupportedException($"Hardware encoder '{hardware}' is not defined on this target.");
-        return CreateHardwareRegistry(hardware, codec, factory);
+        return CreateHardwareRegistry(hardware, codec, VideoHardware.Current.BindSdrEncoder(hardware));
     }
 
 #if WINDOWS
@@ -403,13 +375,7 @@ public static partial class CodecCapabilities
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hardware);
         ArgumentNullException.ThrowIfNull(device);
-        IVideoEncoderFactory factory = hardware switch
-        {
-            "media-foundation" => new MediaFoundation.MediaFoundationHardwareEncoderFactory(device),
-            "nvenc" => new MediaFoundation.MediaFoundationNvencEncoderFactory(device, includeH264AndHevc: true),
-            _ => throw new NotSupportedException($"Hardware encoder '{hardware}' does not support DXGI input.")
-        };
-        return CreateHardwareRegistry(hardware, codec, factory);
+        return CreateHardwareRegistry(hardware, codec, VideoHardware.BindDxgiSdrEncoder(hardware, device));
     }
 #endif
 
@@ -422,86 +388,10 @@ public static partial class CodecCapabilities
         return registry;
     }
 
-    static (string Backend, IVideoDecoderFactory Factory)[] GetDecoderHardware()
-    {
-#if WINDOWS
-        if (OperatingSystem.IsWindows())
-            return [("vulkan", new VulkanVideo.VulkanAv1DecoderFactory()), ("nvdec", new NvdecVideoDecoderFactory()),
-                    ("media-foundation", new GpuPlaybackDecoderFactory(VideoStreamCodec.Av1) { RequireHardware = true }),
-                    ("media-foundation", new GpuPlaybackDecoderFactory(VideoStreamCodec.H264AnnexB) { RequireHardware = true }),
-                    ("media-foundation", new GpuPlaybackDecoderFactory(VideoStreamCodec.HevcAnnexB) { RequireHardware = true })];
-#else
-        if (OperatingSystem.IsWindows()) return [("vulkan", new VulkanVideo.VulkanAv1DecoderFactory())];
-        if (OperatingSystem.IsLinux())
-            return [("vulkan", new VulkanVideo.VulkanAv1DecoderFactory()), ("nvdec", new NvdecVideoDecoderFactory()),
-                    ("vaapi", new Linux.VaapiVideoDecoderFactory())];
-        if (OperatingSystem.IsMacOS())
-            return [("video-toolbox", new VideoToolbox.VideoToolboxDecoderFactory(requireHardware: true))];
-#endif
-        return [];
-    }
-
-    static readonly (string Backend, IVideoDecoderFactory Factory)[] DecoderHardware = GetDecoderHardware();
-
-    private static (string Backend, IVideoDecoderFactory Factory)[] GetHlgHardware()
-    {
-#if WINDOWS
-        if (OperatingSystem.IsWindows())
-            return [("media-foundation", new MediaFoundation.MediaFoundationHlgDecoderFactory(VideoStreamCodec.Av1)),
-                ("media-foundation", new MediaFoundation.MediaFoundationHlgDecoderFactory(VideoStreamCodec.HevcAnnexB)),
-                ("nvdec", new NvdecVideoDecoderFactory(hlg: true)),
-                ("vulkan", new VulkanVideo.VulkanAv1DecoderFactory(hlg: true))];
-#else
-        if (OperatingSystem.IsLinux())
-            return [("vaapi", new Linux.VaapiVideoDecoderFactory(hlg: true)),
-                ("nvdec", new NvdecVideoDecoderFactory(hlg: true)),
-                ("vulkan", new VulkanVideo.VulkanAv1DecoderFactory(hlg: true))];
-        if (OperatingSystem.IsMacOS())
-            return [("video-toolbox", new MacAv1HlgFactory()),
-                ("video-toolbox", new VideoToolboxHevcHlgDecoder(requireHardware: true))];
-#endif
-        return [];
-    }
-
-#if !WINDOWS
-    sealed class MacAv1HlgFactory : IVideoDecoderFactory
-    {
-        public string Identifier => "video-toolbox-av1-hlg";
-        public IReadOnlyCollection<VideoStreamCodec> Codecs => [VideoStreamCodec.Av1];
-        public bool IsAvailable(VideoStreamCodec codec) => codec == VideoStreamCodec.Av1 &&
-            VideoToolbox.VideoToolboxAv1Decoder.IsHardwareSupported;
-        public IVideoDecoder Create(VideoStreamCodec codec, VideoDecoderOutput output) => IsAvailable(codec)
-            ? new VideoToolbox.VideoToolboxAv1Decoder(output, hlg: true, requireHardware: true)
-            : throw new NotSupportedException("AV1 HLG hardware decoding is unavailable.");
-    }
-#endif
-
-    static readonly (string Backend, IVideoDecoderFactory Factory)[] HlgHardware = GetHlgHardware();
-
     /// <summary>Selectable P010 decoders for HLG playback. Probe separately for driver support.</summary>
     public static IReadOnlyList<(string Backend, VideoStreamCodec Codec)> HlgHardwareDecoders { get; } =
-        HlgHardware.SelectMany(entry => entry.Factory.Codecs.Select(codec => (entry.Backend, codec)))
+        VideoHardware.Current.HlgDecoders.Select(entry => (entry.Backend, entry.Codec))
             .ToList().AsReadOnly();
-
-    private static readonly Dictionary<(string, VideoStreamCodec), HlgSelection> HlgSelections =
-        HlgHardware.SelectMany(entry => entry.Factory.Codecs.Select(codec =>
-            (Key: (entry.Backend, codec), Selection: new HlgSelection(entry.Factory, codec))))
-            .ToDictionary(pair => pair.Key, pair => pair.Selection);
-
-    internal static HlgSelection AutomaticHlgSelection(string backend, VideoStreamCodec codec, VideoCodecRegistry registry)
-    {
-        int budget = registry.HlgMaximumRetainedBytes;
-#if WINDOWS
-        if (registry.HlgPlaybackDevice is { } device)
-        {
-            if (backend == "media-foundation") return DxgiHlgSelection(device, codec).WithGpuFrames(budget);
-            if (backend == "nvdec")
-                return new HlgSelection(new NvdecVideoDecoderFactory(hlg: true)
-                    { Device = device, MaximumRetainedBytes = budget }, codec, HlgSelections[(backend, codec)], budget);
-        }
-#endif
-        return HlgSelections[(backend, codec)].WithGpuFrames(budget);
-    }
 
     /// <summary>Requires a P010 decoder for one HLG codec. Other codecs retain their defaults.
     /// Enable HlgPlayback on the RTMP input.</summary>
@@ -520,9 +410,10 @@ public static partial class CodecCapabilities
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hardware);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumRetainedBytes);
-        if (!HlgSelections.TryGetValue((hardware, codec), out var selection))
-            throw new NotSupportedException($"No {hardware} HLG decoder for {codec} on this platform.");
-        return new VideoCodecRegistry { HlgDecoder = preferGpuFrames ? selection.WithGpuFrames(maximumRetainedBytes) : selection };
+        return new VideoCodecRegistry
+        {
+            HlgDecoder = VideoHardware.Current.BindHlgDecoder(hardware, codec, preferGpuFrames ? maximumRetainedBytes : null)
+        };
     }
 
     internal sealed class HlgSelection(IVideoDecoderFactory factory, VideoStreamCodec selected,
@@ -530,7 +421,7 @@ public static partial class CodecCapabilities
     {
         private readonly object gate = new();
         private Task<bool>? pending;
-        private readonly int budget = maximumRetainedBytes ?? GpuPlaybackDecoderFactory.DefaultHlgMaximumRetainedBytes;
+        internal int? MaximumRetainedBytes { get; } = maximumRetainedBytes;
 
         // Only an unfinished driver call is shared. A fresh connection rechecks the device.
         internal Task<bool> ProbeForSession()
@@ -544,18 +435,6 @@ public static partial class CodecCapabilities
             }
         }
 
-        internal string Provider => HardwareProviderName(factory switch
-        {
-            VulkanVideo.VulkanAv1DecoderFactory => "vulkan",
-            NvdecVideoDecoderFactory => "nvdec",
-#if WINDOWS
-            _ => "media-foundation"
-#else
-            Linux.VaapiVideoDecoderFactory => "vaapi",
-            _ => "video-toolbox"
-#endif
-        });
-
         public string Identifier => factory.Identifier;
         public IReadOnlyCollection<VideoStreamCodec> Codecs => [selected];
         // The shared Vulkan factory caches its first result. HLG sessions must retry after a driver failure.
@@ -565,36 +444,23 @@ public static partial class CodecCapabilities
 #if WINDOWS
         internal bool UsesMediaFoundation => factory is MediaFoundation.MediaFoundationHlgDecoderFactory;
 #endif
-        internal HlgSelection WithGpuFrames(int maximumRetainedBytes)
-        {
-            if (factory is VulkanVideo.VulkanAv1DecoderFactory)
-                return new HlgSelection(new VulkanVideo.VulkanAv1DecoderFactory(hlg: true)
-                    { MaximumRetainedBytes = maximumRetainedBytes }, selected, this, maximumRetainedBytes);
-#if WINDOWS
-            if (factory is MediaFoundation.MediaFoundationHlgDecoderFactory)
-#else
-            if (factory is NvdecVideoDecoderFactory)
-                return new HlgSelection(new NvdecVideoDecoderFactory(hlg: true)
-                    { MaximumRetainedBytes = maximumRetainedBytes }, selected, this, maximumRetainedBytes);
-            if (factory is Linux.VaapiVideoDecoderFactory or VideoToolboxHevcHlgDecoder or MacAv1HlgFactory)
-#endif
-                return new HlgSelection(factory, selected, this, maximumRetainedBytes);
-            return this;
-        }
+        internal IVideoDecoderFactory Factory => factory;
+        internal HlgSelection WithGpuFrames(int limit, IVideoDecoderFactory? playback = null) =>
+            new(playback ?? factory, selected, this, limit);
 
         public IVideoDecoder Create(VideoStreamCodec codec, VideoDecoderOutput output)
         {
             if (codec != selected) throw new NotSupportedException($"Expected {selected}.");
 #if WINDOWS
-            if (probeOwner != null && factory is MediaFoundation.MediaFoundationHlgDecoderFactory mf)
+            if (MaximumRetainedBytes is int budget && factory is MediaFoundation.MediaFoundationHlgDecoderFactory mf)
                 return mf.CreatePlayback(output, budget);
 #else
-            if (probeOwner != null)
+            if (MaximumRetainedBytes is int budget)
             {
                 if (factory is Linux.VaapiVideoDecoderFactory va)
                     return GpuPlaybackDecoderFactory.CreatePlayback(output,
                         (gpu, host) => va.CreatePlayback(codec, gpu, host), budget);
-                if (factory is VideoToolboxHevcHlgDecoder or MacAv1HlgFactory && AppleVideoFrame.IsSupported)
+                if (factory is VideoToolboxHevcHlgDecoder or VideoHardware.MacAv1HlgFactory && AppleVideoFrame.IsSupported)
                     return GpuPlaybackDecoderFactory.CreatePlayback(output,
                         (gpu, host) => (VideoToolbox.VideoToolboxDecoderFactory.CreateGpu(codec, gpu, hlg: true, fallback: host),
                             GpuPlaybackDecoderFactory.MaximumPictures), budget);
@@ -627,7 +493,7 @@ public static partial class CodecCapabilities
 
     /// <summary>Explicit SDR decoder choices. Probe separately to check the driver and native bridge.</summary>
     public static IReadOnlyList<(string Backend, VideoStreamCodec Codec)> HardwareDecoders { get; } =
-        DecoderHardware.SelectMany(entry => entry.Factory.Codecs.Select(codec => (entry.Backend, codec)))
+        VideoHardware.Current.Decoders.SelectMany(entry => entry.Factory.Codecs.Select(codec => (entry.Backend, codec)))
             .ToList().AsReadOnly();
 
     /// <summary>Checks hardware initialization. Stream-specific configuration is deferred until the first picture.</summary>
@@ -643,11 +509,6 @@ public static partial class CodecCapabilities
         CreateHardwareDecoderRegistry(hardware, codec, null);
 
 #if WINDOWS
-    // A cancelled RTMP connection stops waiting but cannot interrupt the MFT.
-    // Share only outstanding probes across retries without rooting the device.
-    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DxgiVideoDevice, HlgSelection>
-        DxgiAv1HlgSelections = new(), DxgiHevcHlgSelections = new();
-
     /// <summary>Request Media Foundation HEVC or AV1 Main10 HLG playback on a shared D3D11 device.
     /// The caller keeps the device alive until all decoders have stopped.</summary>
     public static VideoCodecRegistry CreateDxgiHlgPlaybackRegistry(DxgiVideoDevice device, VideoStreamCodec codec,
@@ -655,19 +516,10 @@ public static partial class CodecCapabilities
     {
         ArgumentNullException.ThrowIfNull(device);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumRetainedBytes);
-        return new VideoCodecRegistry { HlgDecoder = DxgiHlgSelection(device, codec).WithGpuFrames(maximumRetainedBytes) };
-    }
-
-    private static HlgSelection DxgiHlgSelection(DxgiVideoDevice device, VideoStreamCodec codec)
-    {
-        var selections = codec switch
+        return new VideoCodecRegistry
         {
-            VideoStreamCodec.Av1 => DxgiAv1HlgSelections,
-            VideoStreamCodec.HevcAnnexB => DxgiHevcHlgSelections,
-            _ => throw new NotSupportedException("Expected HEVC or AV1 Main10.")
+            HlgDecoder = VideoHardware.Current.BindDxgiHlgDecoder("media-foundation", codec, device, maximumRetainedBytes)
         };
-        return selections.GetValue(device, shared =>
-            new HlgSelection(new MediaFoundation.MediaFoundationHlgDecoderFactory(codec, shared), codec));
     }
 
     /// <summary>Request NVDEC playback on the mixer's D3D11 device. A failed CUDA interop
@@ -677,13 +529,13 @@ public static partial class CodecCapabilities
     {
         ArgumentNullException.ThrowIfNull(device);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumRetainedBytes);
-        var factory = new NvdecVideoDecoderFactory(hlg) { Device = device, MaximumRetainedBytes = maximumRetainedBytes };
-        if (!factory.Codecs.Contains(codec)) throw new NotSupportedException($"Unsupported NVDEC playback codec: {codec}.");
         if (hlg)
             return new VideoCodecRegistry
             {
-                HlgDecoder = new HlgSelection(factory, codec, HlgSelections[("nvdec", codec)], maximumRetainedBytes)
+                HlgDecoder = VideoHardware.Current.BindDxgiHlgDecoder("nvdec", codec, device, maximumRetainedBytes)
             };
+        var factory = new NvdecVideoDecoderFactory() { Device = device, MaximumRetainedBytes = maximumRetainedBytes };
+        if (!factory.Codecs.Contains(codec)) throw new NotSupportedException($"Unsupported NVDEC playback codec: {codec}.");
         var registry = new VideoCodecRegistry();
         registry.Register(new RequiredDecoder(factory, codec));
         return registry;
@@ -710,26 +562,7 @@ public static partial class CodecCapabilities
     private static VideoCodecRegistry CreateHardwareDecoderRegistry(string hardware, VideoStreamCodec codec, int? maximumRetainedBytes)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hardware);
-        var factory = DecoderHardware.FirstOrDefault(entry =>
-            entry.Backend == hardware && entry.Factory.Codecs.Contains(codec)).Factory;
-        if (factory == null)
-        {
-            if (!DecoderHardware.Any(entry => entry.Backend == hardware))
-                throw new PlatformNotSupportedException($"Hardware decoder '{hardware}' is not defined on this target.");
-            throw new NotSupportedException($"Hardware decoder '{hardware}' does not support {codec}.");
-        }
-        if (maximumRetainedBytes is int vulkanBudget && factory is VulkanVideo.VulkanAv1DecoderFactory)
-            factory = new VulkanVideo.VulkanAv1DecoderFactory { MaximumRetainedBytes = vulkanBudget };
-#if WINDOWS
-        if (maximumRetainedBytes is int budget && factory is GpuPlaybackDecoderFactory)
-            factory = new GpuPlaybackDecoderFactory(codec) { MaximumRetainedBytes = budget, RequireHardware = true };
-#else
-        if (maximumRetainedBytes is int nvdecBudget && factory is NvdecVideoDecoderFactory)
-            factory = new NvdecVideoDecoderFactory { MaximumRetainedBytes = nvdecBudget };
-        if (maximumRetainedBytes is int budget && (factory is Linux.VaapiVideoDecoderFactory ||
-            factory is VideoToolbox.VideoToolboxDecoderFactory && AppleVideoFrame.IsSupported))
-            factory = new GpuPlaybackDecoderFactory(codec) { MaximumRetainedBytes = budget, RequireHardware = true };
-#endif
+        var factory = VideoHardware.Current.BindSdrDecoder(hardware, codec, maximumRetainedBytes);
         var registry = new VideoCodecRegistry();
         registry.Register(new RequiredDecoder(factory, codec));
         return registry;

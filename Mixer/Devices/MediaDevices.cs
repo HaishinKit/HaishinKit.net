@@ -6,9 +6,24 @@ using HaishinKit.Mixer.Devices.WindowsGraphicsCapture;
 
 namespace HaishinKit.Mixer.Devices;
 
-/// <summary>A null Screens means the base discovery failed. An empty list is a successful
-/// scan with no choices. FailedTargets identifies optional groups retained from the last scan.</summary>
-public sealed record ScreenRefreshResult(IReadOnlyList<MediaDevice>? Screens, ScreenTargetKind FailedTargets = ScreenTargetKind.None);
+/// <summary>One failed screen discovery query. A provider may enumerate several targets together.</summary>
+/// <param name="Targets">Groups covered by this query. A combined failure cannot identify a single cause per group.</param>
+/// <param name="Backend">Name of the provider or query.</param>
+/// <param name="Reason">Portable failure category for application decisions.</param>
+/// <param name="Message">Diagnostic text for logs. It may contain local paths or device identifiers.</param>
+/// <param name="Error">Original exception when available.</param>
+public sealed record ScreenRefreshDiagnostic(ScreenTargetKind Targets, string Backend, MediaDeviceFailure Reason,
+    string Message, Exception? Error = null);
+
+/// <summary>One screen refresh. Keep the previous list if all queries failed.</summary>
+/// <param name="Screens">Current choices including retained groups, or null on total failure.
+/// A successful empty group clears the previous choices for that group.</param>
+/// <param name="FailedTargets">Groups that could not be refreshed, even if no previous choices existed.</param>
+public sealed record ScreenRefreshResult(IReadOnlyList<MediaDevice>? Screens, ScreenTargetKind FailedTargets = ScreenTargetKind.None)
+{
+    /// <summary>Failures in provider order. A successful refresh has no diagnostics.</summary>
+    public IReadOnlyList<ScreenRefreshDiagnostic> Diagnostics { get; init; } = [];
+}
 
 /// <summary>Discover screen, camera and audio endpoints on a worker thread (MTA on Windows).</summary>
 public static class MediaDevices
@@ -42,8 +57,9 @@ public static class MediaDevices
 #else
         if (OperatingSystem.IsMacOS())
         {
-            var devices = refreshing ? MacCapture.RefreshScreens() : MacCapture.ListDevices();
-            return [.. DesktopCapture.ListMacDevices(), .. devices.Where(device => device.Kind == MediaDeviceKind.Screen)];
+            var screens = refreshing ? MacCapture.RefreshScreens() :
+                MacCapture.ListDevices().Where(device => device.Kind == MediaDeviceKind.Screen);
+            return [.. DesktopCapture.ListMacDevices(), .. screens];
         }
         return DesktopCapture.IsAvailable ? DesktopCapture.ListDevices() : [];
 #endif
@@ -67,89 +83,170 @@ public static class MediaDevices
 
     /// <summary>Also discovers optional RandR displays and XComposite windows on X11. Supply the previous
     /// result to reuse unchanged window objects. Failed optional groups are omitted.</summary>
-    public static async Task<IReadOnlyList<MediaDevice>> ListScreensAsync(IEnumerable<MediaDevice>? previous = null) =>
-        (await DiscoverScreensAsync(false, [], previous?.ToArray() ?? []).ConfigureAwait(false)).Screens!;
+    public static async Task<IReadOnlyList<MediaDevice>> ListScreensAsync(IEnumerable<MediaDevice>? previous = null)
+    {
+        var known = previous?.ToArray() ?? [];
+        var devices = await Task.Run(ListScreens).ConfigureAwait(false);
+#if !WINDOWS
+        if (HasDeferredScreenDiscovery)
+            return (await DiscoverX11Async(new(devices), [], known).ConfigureAwait(false)).Screens!;
+#endif
+        return devices;
+    }
 
-    /// <summary>Refreshes all screen choices, retaining only failed optional groups from previous.
-    /// Pass bound windows that disappeared in an earlier scan as unlistedWindows to preserve their
-    /// identity on return without making them selectable during a failed scan.</summary>
+    /// <summary>Refreshes screen choices on a worker thread without requesting access or starting capture.</summary>
+    /// <param name="previous">Listed choices. Only failed groups retain their previous device objects.</param>
+    /// <param name="unlistedWindows">Bound windows absent from the list. X11 uses them to recover identity
+    /// on rediscovery. A failed query never makes these windows selectable.</param>
+    /// <returns>The refreshed list, failed target groups and diagnostics. Keep the previous list if
+    /// <see cref="ScreenRefreshResult.Screens"/> is null.</returns>
     public static Task<ScreenRefreshResult> RefreshScreensAsync(IEnumerable<MediaDevice> previous,
         IEnumerable<MediaDevice>? unlistedWindows = null)
     {
         ArgumentNullException.ThrowIfNull(previous);
         var snapshot = previous.ToArray();
-        return DiscoverScreensAsync(true, snapshot, unlistedWindows == null ? snapshot : [.. snapshot, .. unlistedWindows]);
+        var known = unlistedWindows == null ? snapshot : [.. snapshot, .. unlistedWindows];
+#if WINDOWS
+        return Task.Run(() =>
+        {
+            const string backend = "Windows Graphics Capture";
+            var desktop = ScreenProbe.Query(backend, DirectTargets, () => WgcInterop.Supported(strict: true)
+                ? [WindowsScreenCapture.Device] : throw new PlatformNotSupportedException("Windows Graphics Capture is unavailable."));
+            if (desktop.Diagnostic != null) return ScreenProbe.Merge(snapshot, desktop);
+            return ScreenProbe.Merge(snapshot, desktop,
+                ScreenProbe.Query(backend, ScreenTargetKind.Display, () => WindowsScreenCapture.ListDisplays(refreshing: true)),
+                ScreenProbe.Query(backend, ScreenTargetKind.Window, () => WindowsScreenCapture.ListWindows(refreshing: true).ToArray()));
+        });
+#else
+        return Task.Run(async () =>
+        {
+            if (OperatingSystem.IsMacOS())
+                return ScreenProbe.Merge(snapshot, ProbeMacPicker(),
+                    ScreenProbe.Query("macOS capture", DirectTargets, () => MacCapture.RefreshScreens(required: true)));
+
+            if (HasDeferredScreenDiscovery)
+            {
+                var desktop = ScreenProbe.Query("X11", ScreenTargetKind.Desktop, DesktopCapture.RefreshDevices);
+                return await DiscoverX11Async(desktop, snapshot, known).ConfigureAwait(false);
+            }
+            if (OperatingSystem.IsLinux() && DesktopCapture.Wayland)
+                return ScreenProbe.Merge(snapshot, ScreenProbe.Query("Wayland portal",
+                    ScreenTargetKind.Picker | ScreenTargetKind.MultipleDisplayPicker, DesktopCapture.RefreshDevices));
+            return new ScreenRefreshResult([]);
+        });
+#endif
     }
 
-    private static async Task<ScreenRefreshResult> DiscoverScreensAsync(bool refresh,
+    private const ScreenTargetKind DirectTargets = ScreenTargetKind.Desktop | ScreenTargetKind.Display | ScreenTargetKind.Window;
+
+#if !WINDOWS
+    private static ScreenProbe ProbeMacPicker() =>
+        ScreenProbe.Query("ScreenCaptureKit picker", ScreenTargetKind.Picker, () => DesktopCapture.ListMacDevices(required: true));
+
+    private static async Task<ScreenRefreshResult> DiscoverX11Async(ScreenProbe desktop,
         MediaDevice[] previous, MediaDevice[] known)
     {
-        var devices = await Task.Run(() => refresh ? TryRefreshScreens() : ListScreens()).ConfigureAwait(false);
-#if !WINDOWS
-        if (devices != null && HasDeferredScreenDiscovery)
-        {
-            var displays = DesktopCapture.TryListX11DisplaysAsync();
-            IReadOnlyList<MediaDevice>? windows = null;
-            try { windows = await X11WindowCapture.ListWindowsAsync(known).ConfigureAwait(false); }
-            catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException
-                or IOException or TimeoutException or InvalidOperationException)
-            {
-                // A failed XComposite query must not hide a usable desktop or RandR monitors.
-            }
-            return MergeScreenChoices(devices, previous, await displays.ConfigureAwait(false), windows);
-        }
-#endif
-        return new(devices);
+        var groups = await Task.WhenAll(
+            ScreenProbe.QueryAsync("RandR", ScreenTargetKind.Display, DesktopCapture.ListX11DisplaysAsync),
+            ScreenProbe.QueryAsync("XComposite", ScreenTargetKind.Window, () => X11WindowCapture.ListWindowsAsync(known))
+        ).ConfigureAwait(false);
+        return ScreenProbe.Merge(previous, desktop, groups[0], groups[1]);
     }
+#endif
 
-    private static ScreenRefreshResult MergeScreenChoices(IReadOnlyList<MediaDevice> devices,
-        MediaDevice[] previous, IReadOnlyList<MediaDevice>? displays, IReadOnlyList<MediaDevice>? windows) =>
-        new([.. devices,
-             .. displays ?? previous.Where(d => d.ScreenTarget == ScreenTargetKind.Display),
-             .. windows ?? previous.Where(d => d.ScreenTarget == ScreenTargetKind.Window)],
-            (displays == null ? ScreenTargetKind.Display : ScreenTargetKind.None) |
-            (windows == null ? ScreenTargetKind.Window : ScreenTargetKind.None));
-
+    internal const string DefaultWasapi = "default";
+    internal const string DefaultMac = "default:mac";
     internal const string DefaultPipeWire = "default:pw";
     internal const string DefaultPulseAudio = "default:pulse";
 
-    /// <summary>Returns a system output choice for the device snapshot, if available.
-    /// The backend resolves the output when the monitoring stream starts.</summary>
+    /// <summary>Returns a system output choice without opening or querying a device.</summary>
+    /// <param name="devices">The current device snapshot.</param>
+    /// <returns>The Windows default, or a choice for a listed macOS or Linux speaker backend.
+    /// Returns null if no backend applies. PipeWire takes precedence over PulseAudio.</returns>
+    /// <remarks>The backend resolves the output each time playback starts. A choice does not
+    /// guarantee a default exists. Observe <see cref="MediaDeviceSession.Completion"/> for failures.</remarks>
     public static MediaDevice? GetDefaultSpeaker(IReadOnlyList<MediaDevice> devices)
     {
         ArgumentNullException.ThrowIfNull(devices);
-        if (OperatingSystem.IsWindows()) return new("default", "Default output", MediaDeviceKind.Speaker);
-        if (OperatingSystem.IsMacOS())
-            return devices.Any(d => d.Kind == MediaDeviceKind.Speaker && d.Id.StartsWith(MacAudio.OutputPrefix, StringComparison.Ordinal))
-                ? new(MacAudio.DefaultOutput, "Default output", MediaDeviceKind.Speaker) : null;
-        if (!OperatingSystem.IsLinux()) return null;
-        var speakers = devices.Where(d => d.Kind == MediaDeviceKind.Speaker);
-        if (speakers.Any(d => d.Id.StartsWith("pw:", StringComparison.Ordinal)))
-            return new(DefaultPipeWire, "Default output", MediaDeviceKind.Speaker);
-        if (speakers.Any(d => d.Id.StartsWith("pulse:", StringComparison.Ordinal)))
-            return new(DefaultPulseAudio, "Default output", MediaDeviceKind.Speaker);
-        return null;
+        bool HasSpeaker(string prefix) => devices.Any(d => d.Kind == MediaDeviceKind.Speaker && d.Id is { } id &&
+            id.StartsWith(prefix, StringComparison.Ordinal) && !id.AsSpan(prefix.Length).IsWhiteSpace() && !id.Contains('\0'));
+        string id;
+        if (OperatingSystem.IsWindows()) id = DefaultWasapi;
+        else if (OperatingSystem.IsMacOS() && HasSpeaker(MacAudio.OutputPrefix)) id = DefaultMac;
+        else if (OperatingSystem.IsLinux() && HasSpeaker("pw:")) id = DefaultPipeWire;
+        else if (OperatingSystem.IsLinux() && HasSpeaker("pulse:")) id = DefaultPulseAudio;
+        else return null;
+        return new(id, "Default output", MediaDeviceKind.Speaker);
     }
 
+    /// <summary>Lists cameras, microphones and speakers with diagnostics for each kind.</summary>
+    /// <remarks>Run on a worker thread (MTA on Windows). This does not request permission, start
+    /// capture or play audio. Use <see cref="RefreshScreensAsync"/> for displays and windows.</remarks>
+    /// <returns>Only the current choices and diagnostics. No previous choices are retained.</returns>
+    public static MediaDeviceDiscoveryResult DiscoverEndpoints()
+    {
+        var scan = new EndpointDiscovery();
+#if WINDOWS
+        MediaFoundationCapture.Discover(scan);
+        WasapiAudioOutput.Discover(scan);
+#else
+        if (OperatingSystem.IsMacOS())
+        {
+            scan.ProbeMac(MediaDeviceKind.Camera, MacCapture.ListCameras, () => MacCapture.CameraAuthorization);
+            scan.ProbeMac(MediaDeviceKind.Microphone, MacAudio.EnumerateDevices, () => MacAudio.MicrophoneAuthorization);
+            if (scan.Devices.Any(device => device.Kind == MediaDeviceKind.Speaker))
+                scan.Probe("CoreAudio", () => MacAudio.ResolveDefaultOutput(scan.Devices), MediaDeviceKind.Speaker);
+        }
+        else if (OperatingSystem.IsLinux())
+        {
+            V4L2Devices.Linux.Discover(scan, includeOutputs: false);
+            DiscoverLinuxAudio(scan);
+        }
+        else
+        {
+            foreach (var kind in new[] { MediaDeviceKind.Camera, MediaDeviceKind.Microphone, MediaDeviceKind.Speaker })
+                scan.Report("Platform", kind, new PlatformNotSupportedException("No endpoint provider for this platform."));
+        }
+#endif
+        return scan.Result;
+    }
+
+#if !WINDOWS
+    private static void DiscoverLinuxAudio(EndpointDiscovery scan)
+    {
+        IReadOnlyList<MediaDevice> nodes = [];
+        scan.Probe("PipeWire", () => nodes = PipeWireAudio.EnumerateDevices(),
+            MediaDeviceKind.Microphone, MediaDeviceKind.Speaker);
+        scan.Devices.AddRange(LinuxAudioDevices.Select(nodes, kinds => PulseAudio.Discover(scan, kinds)));
+    }
+#endif
+
+    /// <summary>Lists all device kinds, including the synchronous screen choices. Use
+    /// <see cref="DiscoverEndpoints"/> for camera, microphone and speaker diagnostics.</summary>
+    /// <remarks>On Windows, screens precede the endpoint scan. A failed endpoint read or provider
+    /// leaves the other choices in the list. On macOS the picker, combined camera and screen
+    /// list, and audio list are independent. On Linux, camera and virtual camera probes
+    /// share one list of V4L2 paths. A failed probe leaves the other choices available.</remarks>
     public static IReadOnlyList<MediaDevice> ListDevices()
     {
 #if WINDOWS
-        return [.. ListScreens(), .. MediaFoundationCapture.ListDevices(), .. WasapiAudioOutput.ListDevices()];
+        return [.. ListScreens(), .. DiscoverEndpoints().Devices];
 #else
+        var scan = new EndpointDiscovery();
+        var devices = scan.Devices;
         if (OperatingSystem.IsMacOS())
-            return [.. DesktopCapture.ListMacDevices(), .. MacCapture.ListDevices(), .. MacAudio.ListDevices()];
-        var devices = ListScreens().ToList();
+        {
+            // The combined capture query already includes cameras. Only DiscoverEndpoints
+            // needs the separate authorization checks and camera-only query.
+            devices.AddRange(ProbeMacPicker().Devices);
+            scan.ProbeMac(MediaDeviceKind.Camera, MacCapture.ListDevices);
+            scan.ProbeMac(MediaDeviceKind.Microphone, MacAudio.EnumerateDevices);
+            return devices;
+        }
+        devices.AddRange(ListScreens());
         if (!OperatingSystem.IsLinux()) return devices;
-        try
-        {
-            foreach (var camera in V4L2Camera.ListDevices()) devices.Add(camera with { Id = "v4l2:" + camera.Id });
-            devices.AddRange(Outputs.V4L2VirtualCameraConnector.ListDevices());
-        }
-        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or UnauthorizedAccessException)
-        {
-            // Audio-only deployments may omit the optional camera shim.
-        }
-        devices.AddRange(LinuxAudioDevices.Select(PipeWireAudio.ListDevices(), PulseAudio.ListDevices));
+        V4L2Devices.Linux.Discover(scan, includeOutputs: true);
+        DiscoverLinuxAudio(scan);
         return devices;
 #endif
     }

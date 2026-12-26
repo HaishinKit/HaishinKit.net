@@ -7,6 +7,14 @@ using HaishinKit.Mixer.Graphics;
 using HaishinKit.Mixer.Video;
 using static HaishinKit.Mixer.Graphics.VideoCompositorMode;
 
+#if HAISHINKIT_VULKAN
+if (args is ["--check-av1-transfer", var bridge])
+{
+    VulkanCleanupCheck.CheckAv1(bridge);
+    return;
+}
+#endif
+
 if (args is ["--vulkan-encode", var format])
 {
     var codec = format switch
@@ -84,12 +92,15 @@ if (args is ["--dxgi"])
 VideoCompositorMode? expectedAuto = args switch
 {
     [] => null,
-    ["--expect-cpu"] or ["--expect-missing-symbol"] => Cpu,
+    ["--expect-cpu"] or ["--expect-missing-loader"] or ["--expect-missing-symbol"] => Cpu,
     ["--expect-vulkan"] => Vulkan,
-    _ => throw new ArgumentException("Expected --expect-cpu, --expect-missing-symbol or --expect-vulkan.")
+    _ => throw new ArgumentException("Expected --expect-cpu, --expect-missing-loader, --expect-missing-symbol or --expect-vulkan.")
 };
 
 Reject<ArgumentOutOfRangeException>(() => new VideoCompositor((VideoCompositorMode)99));
+#if HAISHINKIT_VULKAN
+VulkanCleanupCheck.Run();
+#endif
 CheckSurfaceDelivery();
 CheckHlgQueue();
 foreach (bool hlg in new[] { false, true })
@@ -102,8 +113,13 @@ foreach (bool hlg in new[] { false, true })
         selected = automatic.ActiveMode;
         if (expectedAuto.HasValue)
             Require(selected == expectedAuto, $"Expected {expectedAuto}, got {selected}: {automatic.FallbackReason}");
+        if (args is ["--expect-missing-loader"])
+            Require(automatic.FallbackDiagnostic is { Stage: GpuVideoStage.Initialization,
+                Reason: GpuVideoFailure.LibraryMissing, Error: FileNotFoundException or DllNotFoundException },
+                $"Expected a missing Vulkan loader, got {automatic.FallbackDiagnostic}");
         if (args is ["--expect-missing-symbol"])
-            Require(automatic.FallbackReason?.Contains("vk", StringComparison.OrdinalIgnoreCase) == true,
+            Require(automatic.FallbackDiagnostic?.Reason == GpuVideoFailure.LibraryMissing &&
+                automatic.FallbackReason?.Contains("vk", StringComparison.OrdinalIgnoreCase) == true,
                 $"Expected a missing Vulkan symbol, got {automatic.FallbackReason}");
         Check(hlg, automatic, Auto, selected);
     }
@@ -218,12 +234,21 @@ static void Check(bool hlg, VideoCompositor compositor, VideoCompositorMode requ
     Reject<ArgumentException>(() => Render([overlay with { Pixels = new byte[1] }]));
     Compare([background], initial);
 
+    if (requested == Vulkan) VulkanUploadCheck.Run(compositor, hlg);
+
     // This CPU-compatible layer exceeds the Vulkan dimension limit. Check the failed frame
     // itself and a subsequent GPU-compatible scene to verify the fallback persists.
     var oversized = overlay with { DrawWidth = 8194 };
     if (requested == Vulkan)
     {
         Reject<ArgumentException>(() => Render([oversized]));
+        var canvas = new VideoLayer(new byte[actual.Length], width, height, 0, 0, width, height) { Format = background.Format };
+        Reject<ArgumentException>(() => Render([oversized, canvas]));
+        Reject<ArgumentException>(() => Render([overlay with { Pixels = new byte[1] }, canvas]));
+        Reject<ArgumentException>(() => Render([canvas with { Pixels = actual }, canvas]));
+        Compare([background, canvas with { Opacity = 128 }], Vulkan);
+        Compare([background, canvas with { CornerRadius = 8 }], Vulkan);
+        Compare([background, canvas with { Alpha = new byte[width * height] }], Vulkan);
         Require(compositor.ActiveMode == Vulkan, "Required Vulkan silently switched to CPU");
     }
     else
@@ -254,22 +279,31 @@ static void Check(bool hlg, VideoCompositor compositor, VideoCompositorMode requ
         else new Nv12Compositor().Compose(width, height, layers, expected);
         Array.Fill(actual, (byte)0xCD);
         byte[] copy = new byte[actual.Length];
+        long cpuFrames = GpuVideoStatistics.Capture().AutomaticCpuFrames;
         compositor.ComposeSurface(width, height, layers, actual, copy, (target, surface) =>
         {
             Require(surface.Width == width && surface.Height == height &&
                 surface.Format == (hlg ? VideoLayerFormat.P010HlgBt2020 : VideoLayerFormat.Nv12Bt601) &&
                 surface.Storage == (active == Vulkan ? VideoSurfaceStorage.VulkanMapped : VideoSurfaceStorage.Cpu),
                 "Wrong dimensions, format or memory type.");
+            long readbacks = GpuVideoStatistics.Capture().FrameReadbacks;
             Require(surface.IsHostReadable && surface.Pixels.Length == target.Length &&
                 !surface.TryCopyTo(target.AsSpan(1)) && surface.TryCopyTo(target), "Invalid surface copy.");
+            Require(GpuVideoStatistics.Capture().FrameReadbacks - readbacks == (active == Vulkan ? 1 : 0),
+                "Only a successful copy from a Vulkan mapping is a readback.");
         });
         if (active == Vulkan)
             Require(!actual.AsSpan().ContainsAnyExcept((byte)0xCD), "Mapped output overwrote the CPU fallback.");
         Render(layers);
+        long expectedFallbacks = requested == Auto && active == Cpu ? 2 : 0;
+        Require(GpuVideoStatistics.Capture().AutomaticCpuFrames - cpuFrames == expectedFallbacks,
+            $"Unexpected automatic CPU count for surface and packed composition ({requested} -> {active}).");
         Require(actual.AsSpan().SequenceEqual(copy), "Surface and copy output disagree.");
         Require(compositor.Mode == requested && compositor.ActiveMode == active, $"Expected {requested} -> {active}");
         Require((active == Vulkan) == !string.IsNullOrWhiteSpace(compositor.DeviceName), "Inconsistent GPU identity");
-        Require((requested == Auto && active == Cpu) == !string.IsNullOrWhiteSpace(compositor.FallbackReason),
+        Require((requested == Auto && active == Cpu) == !string.IsNullOrWhiteSpace(compositor.FallbackReason) &&
+            compositor.FallbackDiagnostic?.Message == compositor.FallbackReason &&
+            compositor.FallbackDiagnostic?.Stage is null or GpuVideoStage.Initialization or GpuVideoStage.Composition,
             "Inconsistent fallback reason");
         Require(compositor.LastCompositionTime > TimeSpan.Zero, "No composition timing");
         if (hlg && active == Vulkan)

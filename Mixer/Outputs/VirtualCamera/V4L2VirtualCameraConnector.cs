@@ -1,7 +1,6 @@
 #if !WINDOWS
 using System.ComponentModel;
 using System.Runtime.InteropServices;
-using System.Text;
 using HaishinKit.Mixer.Devices;
 using Microsoft.Win32.SafeHandles;
 
@@ -12,14 +11,13 @@ namespace HaishinKit.Mixer.Outputs;
 public sealed class V4L2VirtualCameraConnector : IVirtualCameraConnector
 {
     private const string Library = "hkv4l2";
-    private const string Prefix = "/dev/video";
     private readonly MediaDevice device;
     private readonly SemaphoreSlim lease;
 
     public V4L2VirtualCameraConnector(MediaDevice device, SemaphoreSlim? lease = null)
     {
         ArgumentNullException.ThrowIfNull(device);
-        if (device.Kind != MediaDeviceKind.VirtualCamera || !IsDevicePath(device.Id))
+        if (device.Kind != MediaDeviceKind.VirtualCamera || !V4L2Devices.IsDevicePath(device.Id))
             throw new ArgumentException("Expected a virtual camera at /dev/videoN.", nameof(device));
         this.device = device;
         this.lease = lease ?? new SemaphoreSlim(1, 1);
@@ -29,16 +27,7 @@ public sealed class V4L2VirtualCameraConnector : IVirtualCameraConnector
     public static IReadOnlyList<MediaDevice> ListDevices()
     {
         RequireLinux();
-        var devices = new List<MediaDevice>();
-        var card = new byte[33];
-        foreach (string path in Directory.EnumerateFiles("/dev", "video*").Order(StringComparer.Ordinal))
-        {
-            if (!IsDevicePath(path) || Probe(path, card, card.Length) < 0)
-                continue;
-            string name = Encoding.UTF8.GetString(card, 0, Array.IndexOf(card, (byte)0)).Trim();
-            devices.Add(new MediaDevice(path, name.Length == 0 ? path : name, MediaDeviceKind.VirtualCamera));
-        }
-        return devices;
+        return V4L2Devices.Linux.ListOutputs();
     }
 
     public IVirtualCameraConnection Open(VirtualCameraVideoFormat format, CancellationToken cancellationToken)
@@ -51,33 +40,24 @@ public sealed class V4L2VirtualCameraConnector : IVirtualCameraConnector
     internal Connection Open(int width, int height, CancellationToken cancellationToken)
     {
         RequireLinux();
-        lease.Wait(cancellationToken);
-        try
+        return VirtualCameraConnection.Open(lease, cancellationToken, () =>
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return new Connection(device.Id, width, height, lease);
-        }
-        catch
-        {
-            lease.Release();
-            throw;
-        }
+            return new Connection(device.Id, width, height);
+        });
     }
 
-    internal sealed class Connection : IVirtualCameraConnection
+    internal sealed class Connection : VirtualCameraConnection
     {
         private readonly OutputHandle handle;
         private readonly string path;
-        private readonly SemaphoreSlim lease;
         private readonly int frameBytes;
-        private int disposed;
 
-        public bool RepeatLastFrame => false;
+        public override bool RepeatLastFrame => false;
 
-        internal Connection(string path, int width, int height, SemaphoreSlim lease)
+        internal Connection(string path, int width, int height)
         {
             this.path = path;
-            this.lease = lease;
             frameBytes = Video.Nv12Size.ByteCount(width, height);
             int result = OpenNative(path, width, height, out handle);
             if (result < 0)
@@ -87,7 +67,7 @@ public sealed class V4L2VirtualCameraConnector : IVirtualCameraConnector
             }
         }
 
-        public bool Write(ReadOnlyMemory<byte> nv12, CancellationToken cancellationToken)
+        public override bool Write(ReadOnlyMemory<byte> nv12, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             return WriteFrame(nv12.Span);
@@ -95,7 +75,7 @@ public sealed class V4L2VirtualCameraConnector : IVirtualCameraConnector
 
         internal unsafe bool WriteFrame(ReadOnlySpan<byte> nv12)
         {
-            ObjectDisposedException.ThrowIf(disposed != 0, this);
+            ThrowIfDisposed();
             if (nv12.Length != frameBytes) throw new ArgumentException("Unexpected NV12 frame size.", nameof(nv12));
             fixed (byte* pixels = nv12)
             {
@@ -105,16 +85,8 @@ public sealed class V4L2VirtualCameraConnector : IVirtualCameraConnector
             }
         }
 
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-            try { handle.Dispose(); }
-            finally { lease.Release(); }
-        }
+        protected override void Close() => handle.Dispose();
     }
-
-    private static bool IsDevicePath(string path) => path != null && path.StartsWith(Prefix, StringComparison.Ordinal) &&
-        path.Length > Prefix.Length && !path.AsSpan(Prefix.Length).ContainsAnyExceptInRange('0', '9');
 
     internal static void RequireLinux()
     {
@@ -133,9 +105,6 @@ public sealed class V4L2VirtualCameraConnector : IVirtualCameraConnector
             return true;
         }
     }
-
-    [DllImport(Library, EntryPoint = "hk_v4l2_output_probe")]
-    private static extern int Probe(string path, [Out] byte[] name, int capacity);
 
     [DllImport(Library, EntryPoint = "hk_v4l2_output_open")]
     private static extern int OpenNative(string path, int width, int height, out OutputHandle handle);

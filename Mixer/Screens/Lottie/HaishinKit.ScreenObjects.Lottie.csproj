@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../ScreenObject.props" />
+  <PropertyGroup>
+    <Description>Lottie animation layers for HaishinKit with browser-free Skottie playback.</Description>
+    <PackageTags>HaishinKit;ScreenObject;Lottie;SkiaSharp;Skottie;animation;video</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../LottieScreenObject.cs" />
+    <PackageReference Include="SkiaSharp.Skottie" Version="$(SkiaSharpVersion)" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="$(SkiaSharpVersion)" Condition="'$(TargetFramework)' == 'net10.0'" />
+    <None Include="../../../docs/packages/$(MSBuildProjectName).md" Pack="true" PackagePath="README.md" />
+  </ItemGroup>
+</Project>

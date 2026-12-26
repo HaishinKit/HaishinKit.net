@@ -21,6 +21,10 @@ var borrowed = (DxgiVideoDevice)System.Runtime.CompilerServices.RuntimeHelpers.G
 Reject<NotSupportedException>(() => CodecCapabilities.CreateHardwareRegistry("media-foundation", VideoStreamCodec.Av1, borrowed));
 Reject<NotSupportedException>(() => new HlgVideoOutput(width, height, VideoStreamCodec.Av1,
     VideoCompositorMode.Cpu, "media-foundation", borrowed));
+Reject<NotSupportedException>(() => CodecCapabilities.CreateHardwareRegistry("vulkan", codec, borrowed));
+Reject<NotSupportedException>(() => new HlgVideoOutput(width, height, VideoStreamCodec.HevcAnnexB,
+    VideoCompositorMode.Cpu, "vulkan", borrowed));
+DxgiHlgCheck.CheckPublishing(borrowed);
 var hardwareRegistry = CodecCapabilities.CreateHardwareRegistry("media-foundation", codec, borrowed);
 Reject<NotSupportedException>(() => hardwareRegistry.CreateEncoder(codec, settings with { H264Profile = 110 }));
 Reject<ArgumentNullException>(() => new MediaFoundationDxgiVideoCodec(null!, false, settings));
@@ -42,8 +46,11 @@ if (recoverable(new OutOfMemoryException())) throw new InvalidDataException("Man
 Console.WriteLine("PASS: Windows GPU contracts, device allocation fallback and construction guards");
 Reject<ArgumentNullException>(() => new MediaFoundationHlgEncoderFactory(null!));
 Reject<NotSupportedException>(() => VideoCodec.CreateGpuDecoder(null!, codec, (_, _, _) => { }, hlg: true));
-PlaybackColorCheck.Run();
+PlaybackColorCheck.Run(fullHd: args is ["--mf-host-1080p"]);
 HlgDrainCheck.Run();
+MediaFoundationDrainCheck.Run(fullHd: args is ["--mf-host-1080p"]);
+MediaFoundationOutputCheck.Run();
+VulkanDxgiCleanupCheck.Run();
 DxgiHlgCheck.Run();
 var playback = new VideoCodecRegistry();
 var hevc = new GpuPlaybackDecoderFactory(VideoStreamCodec.HevcAnnexB);
@@ -64,7 +71,7 @@ if (args is ["--nvenc-av1" or "--nvenc-inputs"])
     NvencInputCheck.Run(av1: args[0] == "--nvenc-av1");
     return;
 }
-if (args.Length == 0) return;
+if (args.Length == 0 || args is ["--mf-host-1080p"]) return;
 if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Use --hardware on Windows.");
 
 using var device = new DxgiVideoDevice();
@@ -94,6 +101,9 @@ if (args is ["--media-foundation", "h264" or "hevc" or "hlg" or "h264-b-frames" 
         var frames = gpu.EncodeGpu(input, 0, duration);
         if (!frames.Concat(hardwareEncoder.Drain()).Any(frame => frame.Data.Length > 0 && frame.IsKeyFrame != false))
             throw new InvalidDataException("Missing initial Media Foundation picture.");
+        if (gpu.CanEncode(input) || hardwareEncoder.Drain().Count != 0)
+            throw new InvalidDataException("Media Foundation texture input remained open after drain.");
+        Reject<InvalidOperationException>(() => gpu.EncodeGpu(input, duration, duration));
     }
     using var retainedDeviceCheck = device.UploadNv12(width, height, pixels);
     Console.WriteLine($"PASS: Media Foundation {args[1]} hardware encoding on a borrowed device.");
@@ -325,6 +335,7 @@ static void CheckP010(DxgiVideoDevice device, VideoEncoderSettings settings, boo
     var words = MemoryMarshal.Cast<byte, ushort>(data.AsSpan());
     for (int i = 0; i < words.Length; i++)
         words[i] = (ushort)((i < width * height ? 64 + i % 877 : 512) << 6);
+    var before = GpuVideoStatistics.Capture();
     Reject<ArgumentException>(() => device.UploadP010(width, height, data.AsSpan(1)));
     using var input = device.UploadP010(width, height, data);
     using var image = input.Retain();
@@ -336,11 +347,21 @@ static void CheckP010(DxgiVideoDevice device, VideoEncoderSettings settings, boo
         throw new InvalidDataException("Unexpected P010 readback.");
     using var nv12 = device.UploadNv12(width, height, new byte[data.Length / 2]);
     if (!nv12.TryCopyTo(result)) throw new InvalidDataException("Could not switch staging format.");
+    var staged = GpuVideoStatistics.Capture();
+    if (staged.FrameUploads - before.FrameUploads != 2 || staged.FrameReadbacks - before.FrameReadbacks != 2 ||
+        staged.GpuCopies != before.GpuCopies)
+        throw new InvalidDataException("Unexpected DXGI counts for host transfers or rejected buffers.");
     using var handle = image.Export();
     Reject<InvalidDataException>(() => device.ImportNv12(handle, device.AdapterLuid, width, height));
+    if (GpuVideoStatistics.Capture().GpuCopies != staged.GpuCopies + 1)
+        throw new InvalidDataException("Only export should copy a texture before a valid import.");
     using var imported = device.ImportP010(handle, device.AdapterLuid, width, height);
     if (!imported.TryCopyTo(result) || !result.AsSpan().SequenceEqual(data))
         throw new InvalidDataException("P010 snapshot changed.");
+    var after = GpuVideoStatistics.Capture();
+    if (after.GpuCopies - staged.GpuCopies != 2 || after.FrameReadbacks - staged.FrameReadbacks != 1 ||
+        after.FrameUploads != staged.FrameUploads)
+        throw new InvalidDataException("Expected one DXGI copy each for export and import, then one host readback.");
     Console.WriteLine("PASS: P010 upload, mixed staging, retained image and keyed snapshot.");
     if (!encode) return;
 
@@ -400,6 +421,10 @@ static void CheckReordering(DxgiVideoDevice device, VideoStreamCodec format, byt
         }
     }
     packets.AddRange(encoder.Drain());
+    using var last = device.UploadNv12(width, height, pixels);
+    if (gpu.CanEncode(last) || encoder.Drain().Count != 0)
+        throw new InvalidDataException("Reordered DXGI encoder remained open after drain.");
+    Reject<InvalidOperationException>(() => encoder.Encode(pixels, times[^1] + duration, duration));
     var pts = packets.Select(p => p.Timestamp).ToArray();
     var dts = packets.Where(p => p.DecodeTimestamp.HasValue).Select(p => p.DecodeTimestamp!.Value).ToArray();
     if (!pts.Order().SequenceEqual(times) || pts.SequenceEqual(times) || packets.Any(p => p.Data.Length == 0) ||
@@ -417,8 +442,8 @@ static void CheckComposition(DxgiVideoDevice device, DxgiNv12Frame background, b
     GpuVideoLayer full = new(background, 0, 0, width, height);
     GpuVideoLayer top = new(overlay, -70, 18, 450, 380, 193);
     GpuVideoLayer inset = new(overlay, 242, -36, 150, 146, 77);
-    var capabilities = GpuVideoCapabilities.Probe(device, width, height);
-    if (capabilities.Storage != VideoSurfaceStorage.DxgiTexture || capabilities.MaximumLayers != 128 ||
+    var capabilities = GpuVideoCapabilities.Probe(device, width, height, out var diagnostics);
+    if (diagnostics.Count != 0 || capabilities.Storage != VideoSurfaceStorage.DxgiTexture || capabilities.MaximumLayers != 128 ||
         !capabilities.SupportsEncoderRoute(VideoStreamCodec.HevcAnnexB) ||
         !capabilities.SupportsHlgEncoderRoute(VideoStreamCodec.HevcAnnexB) ||
         capabilities.SupportsHlgEncoderRoute(VideoStreamCodec.Av1) ||
@@ -446,6 +471,11 @@ static void CheckComposition(DxgiVideoDevice device, DxgiNv12Frame background, b
             throw new InvalidDataException("Mixed D3D11 devices accepted.");
         Reject<NotSupportedException>(() => DxgiNv12Frame.Compose(width, height, [full, top with { Frame = foreign }]));
     }
+    var closed = new DxgiVideoDevice();
+    closed.Dispose();
+    if (GpuVideoCapabilities.Probe(closed, width, height, out var errors).Storage != null ||
+        errors is not [{ Stage: GpuVideoStage.Upload, Error: ObjectDisposedException }])
+        throw new InvalidDataException("Missing disposed D3D11 device diagnostic.");
     var alpha = new byte[overlayWidth * overlayHeight];
     new Random(34).NextBytes(alpha);
     var masked = top with { CornerRadius = 67.5, Alpha = alpha, X = 530 };

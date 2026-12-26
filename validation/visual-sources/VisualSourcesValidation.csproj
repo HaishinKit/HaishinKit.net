@@ -6,6 +6,10 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../../Mixer/Screens/VisualSources/HaishinKit.VisualSources.csproj" />
+    <Compile Include="../../Mixer/Screens/BgraFrameCache.cs" Link="BgraFrameCache.cs" />
+    <ProjectReference Include="../../Mixer/Screens/All/HaishinKit.ScreenObjects.All.csproj" />
+    <Compile Include="../../Mixer/Screens/WebView/WebViewLifetime.cs" Link="WebViewLifetime.cs" />
+    <Compile Include="../../Mixer/Screens/WebView/WebViewOpenSettings.cs" Link="WebViewOpenSettings.cs" />
+    <Compile Include="../../Mixer/Screens/WebView/WebViewNavigationPolicy.cs" Link="WebViewNavigationPolicy.cs" />
   </ItemGroup>
 </Project>

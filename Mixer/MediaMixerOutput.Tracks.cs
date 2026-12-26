@@ -10,6 +10,15 @@ namespace HaishinKit.Mixer;
 /// <summary>Additional encoding at half the width and height of the preceding layer (rounded down to even).</summary>
 public sealed record VideoRendition(byte TrackId, int Bitrate);
 
+/// <summary>Encoder startup and the most recent GPU input decision for one video track.</summary>
+/// <param name="TrackId">The configured video track ID, or zero for the main track.</param>
+/// <param name="VideoEncoderSelection">Automatic startup selection and rejected candidates, or null
+/// when automatic selection was bypassed. A null backend denotes the standard route.</param>
+/// <param name="LastGpuReadbackDiagnostic">Why packed input was requested, even if copying failed.
+/// Null initially, after direct GPU acceptance and for independent packed video inputs.</param>
+public readonly record struct VideoTrackDiagnostics(byte TrackId, VideoCodecSelection? VideoEncoderSelection,
+    GpuVideoDiagnostic? LastGpuReadbackDiagnostic);
+
 /// <summary>Additional mono soundtrack sourced from a zero-based PCM channel.</summary>
 public sealed record AudioChannelTrack(byte TrackId, int Channel, int Bitrate, string? Language = null);
 
@@ -19,12 +28,18 @@ public sealed partial class MediaMixerOutput
 
     private readonly TrackMeters? meters;
 
-    private sealed class VideoLayerEncoder(byte id, IVideoEncoder encoder, int width, int height, byte[]? buffer)
+    private sealed class VideoLayerEncoder(byte id, IVideoEncoder encoder, int width, int height, int frameBytes, bool rendition,
+        VideoCodecSelection? selection)
     {
         public readonly byte Id = id;
         public readonly IVideoEncoder Encoder = encoder;
-        public readonly int Width = width, Height = height;
-        public readonly byte[]? Buffer = buffer;
+        public readonly int Width = width, Height = height, FrameBytes = frameBytes;
+        public readonly bool IsRendition = rendition;
+        public readonly VideoCodecSelection? Selection = selection;
+        public volatile GpuVideoDiagnostic? LastGpuReadback;
+        private byte[]? buffer;
+
+        public byte[] GetBuffer() => buffer ??= new byte[FrameBytes];
     }
 
     private sealed class AudioInput(byte id, IAudioEncoder encoder, int channel, short[] frame, int channels, int lookahead)
@@ -47,7 +62,7 @@ public sealed partial class MediaMixerOutput
         public readonly List<VideoLayerEncoder> Videos = [];
         public readonly List<AudioInput> Audio = [];
         public readonly GpuVideoScaler Scaler = new();
-        public byte[]? Readback;
+        public byte[]? PrimaryReadback;
         public Dictionary<byte, Func<byte[]>>? H264Probes;
 
         public void Dispose()
@@ -66,9 +81,9 @@ public sealed partial class MediaMixerOutput
     }
 
     private IVideoEncoder OpenEncoder(MediaMixerEncoding settings, int width, int height, int bitrate,
-        VideoCodecRegistry registry, bool allowHardware, out string? selected, out Func<byte[]>? h264Probe, out byte[]? liveHeader)
+        VideoCodecRegistry registry, bool allowHardware, out VideoCodecSelection? selection, out Func<byte[]>? h264Probe, out byte[]? liveHeader)
     {
-        selected = null;
+        selection = null;
         h264Probe = null;
         liveHeader = null;
         var options = new VideoEncoderSettings(width, height, settings.FrameRate, bitrate)
@@ -81,7 +96,7 @@ public sealed partial class MediaMixerOutput
             settings.MaxBFrames == 0 && registry.CanSelectHardware(settings.VideoCodec))
         {
             automatic = CodecCapabilities.TryOpenPublishingHardware(registry, settings.VideoCodec, options,
-                registry.AutomaticHlgOutput != null, cancellation, out selected, out var header, out liveHeader);
+                registry.AutomaticHlgOutput != null, cancellation, out selection, out var header, out liveHeader);
             if (header != null) h264Probe = () => header;
         }
         if (automatic != null) return new VideoCodec(automatic);
@@ -116,11 +131,10 @@ public sealed partial class MediaMixerOutput
                 videos.Any(v => v.TrackId == id))
                 throw new ArgumentException("Invalid mixer video track.");
             int size = checked(w * h * 3 / 2);
-            byte[]? buffer = rendition ? new byte[size] : null;
             var encoder = OpenEncoder(settings, w, h, bitrate, registry, true,
-                out var selected, out var probe, out var live);
-            extra!.Videos.Add(new(id, encoder, w, h, buffer));
-            var header = selected == null ? encoder.ReadSequenceHeader() : live;
+                out var selection, out var probe, out var live);
+            extra!.Videos.Add(new(id, encoder, w, h, size, rendition, selection));
+            var header = selection?.Backend == null ? encoder.ReadSequenceHeader() : live;
             if (probe != null) (extra.H264Probes ??= []).Add(id, probe);
             var format = primary.Video with { Width = w, Height = h, DecoderConfiguration = header ?? [] };
             videos.Add(new(id, format, bitrate, SimulcastOf: rendition ? (byte)0 : null));
@@ -170,7 +184,7 @@ public sealed partial class MediaMixerOutput
     }
 
     public bool AcceptsVideoTrack(byte trackId) =>
-        FindVideo(trackId) is { Buffer: null } && meters![true, trackId].Failure == null;
+        FindVideo(trackId) is { IsRendition: false } && meters![true, trackId].Failure == null;
     public bool AcceptsAudioTrack(byte trackId) =>
         FindBus(trackId) != null && meters![false, trackId].Failure == null;
 
@@ -178,8 +192,8 @@ public sealed partial class MediaMixerOutput
     {
         if (disposed || session is { IsConnected: false } || TransportCompletion.IsCompleted) return;
         CheckActive();
-        if (FindVideo(trackId) is not { Buffer: null } layer || width != layer.Width || height != layer.Height ||
-            nv12.Length != checked(width * height * 3 / 2))
+        if (FindVideo(trackId) is not { IsRendition: false } layer || width != layer.Width || height != layer.Height ||
+            nv12.Length != layer.FrameBytes)
             throw new ArgumentException("Expected a declared independent NV12 track with matching dimensions.");
         try { EncodePicture(trackId, layer.Encoder, nv12, null, presentationTime.Ticks); }
         catch { failed = true; throw; }
@@ -197,6 +211,20 @@ public sealed partial class MediaMixerOutput
 
     public StreamTrackStatistics[] GetTrackStatistics(bool resetInterval = false) =>
         meters?.Snapshot(resetInterval) ?? [];
+
+    /// <summary>Reads a video track's diagnostics from any thread, including after disposal.</summary>
+    /// <param name="trackId">Zero for the main video track, or the ID of a rendition or independent video input.</param>
+    /// <returns>A snapshot, or null if the output has no video track with this ID.</returns>
+    /// <remarks>Track zero mirrors <see cref="VideoEncoderSelection"/> and <see cref="LastGpuReadbackDiagnostic"/>.
+    /// A failed GPU scale reports <see cref="GpuVideoStage.Scaling"/> on all active renditions sharing
+    /// that readback. Encoder rejection affects only its own rendition. Packed input and skipped
+    /// renditions, including disabled tracks, leave their last decision unchanged.</remarks>
+    public VideoTrackDiagnostics? GetVideoTrackDiagnostics(byte trackId)
+    {
+        if (trackId == 0)
+            return video == null ? null : new(0, VideoEncoderSelection, LastGpuReadbackDiagnostic);
+        return FindVideo(trackId) is { } layer ? new(trackId, layer.Selection, layer.LastGpuReadback) : null;
+    }
 
     private IVideoEncoder ActiveVideo(byte id)
     {
@@ -238,7 +266,7 @@ public sealed partial class MediaMixerOutput
         int width = mixer.Width, height = mixer.Height;
         var layers = extra!.Videos;
         int end = layers.Count;
-        while (end > 0 && layers[end - 1].Buffer == null) end--;
+        while (end > 0 && !layers[end - 1].IsRendition) end--;
         while (end > 0 && meters![true, layers[end - 1].Id].Failure != null)
             meters[true, layers[--end].Id].Drop();
         GpuVideoFrame? owned = null;
@@ -247,60 +275,90 @@ public sealed partial class MediaMixerOutput
             for (int i = 0; i < end; i++)
             {
                 var layer = layers[i];
-                var buffer = layer.Buffer!;
                 int w = layer.Width, h = layer.Height;
-                var scaled = surface == null ? null : extra.Scaler.TryScale(surface, w, h);
+                GpuVideoDiagnostic? scalingFailure = null;
+                var scaled = surface == null ? null : extra.Scaler.TryScale(surface, w, h, out scalingFailure);
                 if (scaled == null && surface != null)
                 {
-                    extra.Readback ??= new byte[checked(mixer.Width * mixer.Height * 3 / 2)];
-                    try
-                    {
-                        if (!surface.TryCopyTo(extra.Readback.AsSpan(0, surface.ByteCount)))
-                            throw new IOException("Unable to read back the source for CPU scaling.");
-                    }
-                    catch (Exception error) when (CanIsolate(error))
-                    {
-                        // Only the remaining downscales depend on these pixels.
-                        for (int j = i; j < end; j++)
-                        {
-                            var dependent = meters![true, layers[j].Id];
-                            dependent.Failure ??= error.GetType().Name;
-                            dependent.Drop();
-                        }
-                        return;
-                    }
-                    source = extra.Readback;
+                    source = ScalingSource(i, end, surface, source, scalingFailure);
+                    if (source.IsEmpty) return;
                 }
                 var prior = owned;
                 surface = owned = scaled;
                 prior?.Dispose();
-                if (scaled == null)
-                {
-                    Downsample(source, buffer, width, w, h, 1);
-                    Downsample(source[(width * height)..], buffer.AsSpan(w * h), width, w, h / 2, 2);
-                }
-                // Disabled intermediate layers still provide pixels to smaller active layers.
-                var meter = meters![true, layer.Id];
-                if (meter.Failure != null) meter.Drop();
+                if (scaled != null)
+                    source = EncodeScaledRendition(i, scaled, ticks);
                 else
                 {
-                    bool direct = false;
-                    try
-                    {
-                        direct = scaled != null && layer.Encoder is IGpuVideoEncoder gpu && gpu.CanEncode(scaled);
-                        if (scaled != null && !direct && !scaled.TryCopyTo(buffer))
-                            throw new IOException("Unable to read back the scaled video.");
-                    }
-                    catch (Exception error) when (Disable(error, true, layer.Id)) { }
-                    if (meter.Failure == null)
-                        EncodePicture(layer.Id, layer.Encoder, buffer, direct ? scaled : null, ticks);
+                    // Disabled intermediate layers still provide pixels to smaller active layers.
+                    var buffer = layer.GetBuffer();
+                    Downsample(source, buffer, width, w, h, 1);
+                    Downsample(source[(width * height)..], buffer.AsSpan(w * h), width, w, h / 2, 2);
+                    source = buffer;
+                    EncodePicture(layer.Id, layer.Encoder, buffer, null, ticks);
                 }
                 width = w;
                 height = h;
-                source = buffer;
             }
         }
         finally { owned?.Dispose(); }
+    }
+
+    // Only return pixels copied from this image. A cached buffer may still hold an older frame.
+    private ReadOnlySpan<byte> EncodeScaledRendition(int index, GpuVideoFrame scaled, long ticks)
+    {
+        var layer = extra!.Videos[index];
+        var meter = meters![true, layer.Id];
+        if (meter.Failure != null) { meter.Drop(); return default; }
+        bool direct;
+        ReadOnlySpan<byte> pixels = default;
+        try
+        {
+            direct = layer.Encoder is IGpuVideoEncoder gpu && gpu.CanEncode(scaled);
+            layer.LastGpuReadback = direct ? null : GpuVideoReadback.EncoderFallback(layer.Encoder);
+            if (!direct)
+            {
+                var buffer = layer.GetBuffer();
+                if (!scaled.TryCopyTo(buffer))
+                    throw new IOException("Unable to read back the scaled video.");
+                pixels = buffer;
+            }
+        }
+        catch (Exception error) when (Disable(error, true, layer.Id)) { return default; }
+        EncodePicture(layer.Id, layer.Encoder, pixels, direct ? scaled : null, ticks);
+        return pixels;
+    }
+
+    private ReadOnlySpan<byte> ScalingSource(int index, int end, GpuVideoFrame surface,
+        ReadOnlySpan<byte> pixels, GpuVideoDiagnostic? failure)
+    {
+        var layers = extra!.Videos;
+        var reason = failure ?? GpuVideoReadback.ScalingUnavailable;
+        for (int j = index; j < end; j++)
+            if (meters![true, layers[j].Id].Failure == null) layers[j].LastGpuReadback = reason;
+
+        // The preceding host encoder may already have requested this exact image.
+        if (!pixels.IsEmpty) return pixels;
+        var readback = index == 0
+            ? extra.PrimaryReadback ??= new byte[mixer.VideoFrameBytes]
+            : layers[index - 1].GetBuffer();
+        try
+        {
+            if (!surface.TryCopyTo(readback.AsSpan(0, surface.ByteCount)))
+                throw new IOException("Unable to read back the source for CPU scaling.");
+            return readback;
+        }
+        catch (Exception error) when (CanIsolate(error))
+        {
+            // Only the remaining downscales depend on these pixels.
+            for (int j = index; j < end; j++)
+            {
+                var dependent = meters![true, layers[j].Id];
+                dependent.Failure ??= error.GetType().Name;
+                dependent.Drop();
+            }
+            return default;
+        }
     }
 
     private void EncodePicture(byte id, IVideoEncoder encoder, ReadOnlySpan<byte> pixels, GpuVideoFrame? surface, long ticks)
@@ -323,6 +381,7 @@ public sealed partial class MediaMixerOutput
                 ((IGpuVideoEncoder)encoder).EncodeGpu(surface, ticks, videoDuration);
         }
         catch (Exception error) when (Disable(error, true, id)) { return; }
+        if (surface != null) Interlocked.Increment(ref GpuVideoCounters.EncoderSubmissions);
         meter?.Encoded(begin, surface != null);
         if (packets != null) { SendVideo(packets, cancellation, id); return; }
         for (int i = 0; i < videoPackets!.Count; i++)

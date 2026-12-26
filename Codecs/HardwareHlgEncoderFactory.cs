@@ -14,7 +14,7 @@ internal sealed class HardwareHlgEncoderFactory(string backend, VideoStreamCodec
     public IReadOnlyCollection<VideoStreamCodec> Codecs => [selected];
     public bool IsAvailable(VideoStreamCodec codec, VideoEncoderSettings settings) => codec == selected;
 
-    private IVideoEncoder Open(VideoEncoderSettings settings)
+    private INativeHardwareEncoder Open(VideoEncoderSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
         if (settings.MaxBFrames != 0 || settings.H264Profile != null || settings.H264Level != null ||
@@ -62,15 +62,21 @@ internal sealed class HardwareHlgEncoderFactory(string backend, VideoStreamCodec
         return new Av1Encoder(this, Open(settings), settings, config);
     }
 
-    sealed class Av1Encoder(HardwareHlgEncoderFactory factory, IVideoEncoder encoder, VideoEncoderSettings settings, byte[] config) : IVideoEncoder, IBufferedVideoEncoder, IGpuVideoEncoder, IBufferedGpuVideoEncoder
+    sealed class Av1Encoder(HardwareHlgEncoderFactory factory, INativeHardwareEncoder encoder, VideoEncoderSettings settings, byte[] config) : IVideoEncoder, IBufferedVideoEncoder, IGpuVideoEncoder, IBufferedGpuVideoEncoder, IVideoEncoderWrapper
     {
         bool first = true;
-        public byte[] ReadSequenceHeader() => config.ToArray();
+        IVideoEncoder IVideoEncoderWrapper.InnerEncoder => encoder;
+        public byte[] ReadSequenceHeader()
+        {
+            encoder.Check(allowDrained: true);
+            return config.ToArray();
+        }
         public int SetTargetBitrate(int bitrate)
         {
             // VA-API reopens its encoder. Check the new level/tier before it flushes the live session.
             if (factory.ReopensOnRateChange && bitrate != settings.Bitrate)
             {
+                encoder.Check();
                 var next = settings with { Bitrate = bitrate };
                 if (!factory.ProbeAv1(next).AsSpan(0, 4).SequenceEqual(config.AsSpan(0, 4)))
                     throw new NotSupportedException("The requested bitrate would change the advertised AV1 format.");

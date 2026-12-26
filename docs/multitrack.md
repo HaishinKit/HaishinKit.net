@@ -56,6 +56,9 @@ int applied = output.SetTargetBitrate(3, 900_000);
 var stats = output.GetTrackStatistics(resetInterval: true);
 ```
 
+Use [`output.GetVideoTrackDiagnostics(id)`](gpu-video-statistics.md#gpu-decisions-by-video-track)
+to inspect automatic encoder selection and GPU readback reasons for each video track.
+
 The same track ID can identify a video and an audio bus. Each kind must
 have distinct IDs across all its encoders. For externally rendered sources
 call `OnVideoTrack` with packed NV12 of the declared size or `OnAudioTrack`

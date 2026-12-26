@@ -11,5 +11,10 @@ case "$(uname -s)" in
            ln -s libvulkan.so.1 "$tmp/libvulkan.so" ;;
     *) echo 'Requires macOS or Linux.' >&2; exit 1 ;;
 esac
-dotnet build -c Release -p:HaishinKitEnableVulkan=true -p:NuGetAudit=false --artifacts-path "$tmp/build"
-DYLD_LIBRARY_PATH="$tmp" LD_LIBRARY_PATH="$tmp" dotnet "$tmp/build/bin/VideoCompositorValidation/release/VideoCompositorValidation.dll" --expect-missing-symbol
+dotnet build -c Release -m:1 -nr:false -p:HaishinKitEnableVulkan=true -p:NuGetAudit=false --artifacts-path "$tmp/build"
+app="$tmp/build/bin/VideoCompositorValidation/release/VideoCompositorValidation.dll"
+DYLD_LIBRARY_PATH="$tmp" LD_LIBRARY_PATH="$tmp" dotnet "$app" --expect-missing-symbol
+for mode in IMAGE PACKED_ONLY; do
+    cc -shared -fPIC "-D$mode" av1-transfer.c -o "$tmp/av1-$mode"
+    dotnet "$app" --check-av1-transfer "$tmp/av1-$mode"
+done

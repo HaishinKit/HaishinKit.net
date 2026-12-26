@@ -25,6 +25,7 @@ public sealed class FileMediaAudioBuffer : IDecodedAudioSink
     /// <summary>Whether this buffer has accepted any decoded audio.</summary>
     public bool Decoded => decoded;
     static long Samples(TimeSpan time) => (long)Math.Round(time.TotalSeconds * 48000);
+    bool IDecodedAudioSink.CanObserveDecoderAudio => false;
     void IDecodedAudioSink.ObserveDecoderAudio(TimeSpan time, ReadOnlySpan<short> samples, int rate, int channels) { }
     /// <summary>Queues 48 kHz stereo PCM, taking ownership of the array. Do not modify it afterwards.</summary>
     public void AddAudio(TimeSpan time, short[] pcm)

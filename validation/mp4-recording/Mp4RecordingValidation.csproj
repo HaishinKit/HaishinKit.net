@@ -9,5 +9,6 @@
   <ItemGroup>
     <ProjectReference Include="../../HaishinKit.csharp.csproj" />
     <Compile Include="../../Playback/Mp4VideoTrack.cs" Link="Mp4VideoTrack.cs" />
+    <Compile Include="../../Codecs/LengthPrefixedNal.cs" Link="LengthPrefixedNal.cs" />
   </ItemGroup>
 </Project>

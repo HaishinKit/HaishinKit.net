@@ -7,11 +7,10 @@ public sealed partial class DxgiP010Frame
 {
     internal static DxgiP010Frame Compose(int width, int height, ReadOnlySpan<GpuVideoLayer> layers)
     {
-        if (!DxgiVideoDevice.CanBlend(width, height, layers, hlg: true))
+        if (!GpuVideoCapabilities.CanComposeHlg(width, height, layers))
             throw new NotSupportedException("DXGI HLG composition requires even NV12 or P010 layers on one device.");
-        if (layers[^1] is { Frame: DxgiP010Frame top, X: 0, Y: 0, Opacity: 255, HasMask: false } last &&
-            last.DrawWidth == width && last.DrawHeight == height && top.Width == width && top.Height == height)
-            return top.Retain();
+        if (layers[^1].IsOpaqueHlgCanvas(width, height))
+            return ((DxgiP010Frame)layers[^1].Frame).Retain();
         return ((DxgiVideoFrame)layers[0].Frame).Owner.CompositeHlg(width, height, layers);
     }
 }

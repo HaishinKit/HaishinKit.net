@@ -9,5 +9,11 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../HaishinKit.csharp.csproj" />
+    <Compile Include="../../Mixer/Devices/CaptureRect.cs" Link="CaptureRect.cs" />
+    <Compile Include="../../Mixer/Devices/ScreenFrameTimeout.cs" Link="ScreenFrameTimeout.cs" />
+    <Compile Include="../../Mixer/Devices/WindowsGraphicsCapture/WgcFrameWait.cs" Link="WgcFrameWait.cs" />
+    <Compile Include="../../Mixer/Devices/WindowsGraphicsCapture/WgcSource.cs" Link="WgcSource.cs" />
+    <Compile Include="../../Mixer/Devices/ScreenProbe.cs" Link="ScreenProbe.cs" />
+    <Compile Include="../../Mixer/Devices/EndpointDiscovery.cs" Link="EndpointDiscovery.cs" />
   </ItemGroup>
 </Project>

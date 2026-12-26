@@ -32,6 +32,8 @@ public abstract class GpuVideoFrame : IDisposable
     public abstract void Dispose();
 }
 
+/// <summary>Describes a borrowed frame and optional alpha mask. Keep both live and immutable through composition.
+/// Copying this descriptor does not retain the frame.</summary>
 public readonly record struct GpuVideoLayer(GpuVideoFrame Frame, int X, int Y, int DrawWidth, int DrawHeight, byte Opacity = 255)
 {
     /// <summary>Attach the placement and color metadata of a source layer to its native image.</summary>
@@ -57,6 +59,16 @@ public readonly record struct GpuVideoLayer(GpuVideoFrame Frame, int X, int Y, i
     public int MaskHeight => ClipSize.Height > 0 ? ClipSize.Height : DrawHeight;
     internal float EffectiveRadius => (float)Math.Min(CornerRadius, Math.Min(MaskWidth, MaskHeight) / 2d);
     public bool HasMask => !Alpha.IsEmpty || CornerRadius > 0;
+    // Check color compatibility separately. NV12 transfer tags can differ from the physical format.
+    internal bool IsOpaqueCanvas(int width, int height) =>
+        X == 0 && Y == 0 && Frame.Width == width && Frame.Height == height && DrawWidth == width && DrawHeight == height &&
+        Opacity == 255 && !HasMask;
+
+    // After validating the entire scene, retain an opaque P010 foreground without an RGB round trip.
+    // Saturated HLG code values can otherwise change even though every other layer is hidden.
+    internal bool IsOpaqueHlgCanvas(int width, int height) =>
+        Format == VideoLayerFormat.P010HlgBt2020 && IsOpaqueCanvas(width, height);
+
     private bool IsMaskValid => Frame != null && (Alpha.IsEmpty || Alpha.Length == (long)Frame.Width * Frame.Height);
     internal bool IsValid(bool hlg) => IsMaskValid && DrawWidth > 0 && DrawHeight > 0 &&
         ((X | Y | DrawWidth | DrawHeight) & 1) == 0 && Enum.IsDefined(Format) &&

@@ -11,6 +11,36 @@ internal static unsafe partial class MediaFoundationCapture
     private static readonly Guid MinimumRate = new("d2e7558c-dc1f-403f-9a72-d28bb1eb3b5e");
     private static readonly Guid MaximumRate = new("e3371d41-b4cf-4a05-bd4e-20b88bb2c4d6");
 
+    private static void ReadCameraSamples(nint reader, uint stream, Action<nint> receive, Action formatChanged,
+        CancellationTokenSource interrupt, CancellationToken cancellation, TimeProvider clock)
+    {
+        var deadline = new CaptureReadDeadline(clock, cancellation, interrupt.Cancel);
+        try
+        {
+            deadline.Arm(false);
+            ReadSamples(reader, stream, sample =>
+            {
+                switch (deadline.CheckArrival())
+                {
+                    case CaptureReadDeadline.Arrival.Interrupted:
+                        throw new OperationCanceledException(interrupt.Token);
+                    case CaptureReadDeadline.Arrival.Late:
+                        throw CameraFrameTimeout.Failure(deadline.Received);
+                }
+                receive(sample);
+                deadline.Arm(true);
+            }, cancellation, formatChanged, interrupt.Token);
+        }
+        catch (Exception error) when (error is OperationCanceledException or COMException)
+        {
+            // Shutdown can end the loop normally or interrupt a reader operation.
+            if (!deadline.Expired) throw;
+        }
+        finally { deadline.Dispose(); }
+        cancellation.ThrowIfCancellationRequested();
+        if (deadline.Expired) throw CameraFrameTimeout.Failure(deadline.Received);
+    }
+
     private static bool TryCameraMode(nint reader, uint stream, nint rgb,
         (int Width, int Height, int FrameRate) request, CancellationToken cancellation)
     {

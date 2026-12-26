@@ -156,6 +156,15 @@ static class NvencInputCheck
             packets.Any(p => p.Data.Length == 0 || p.DecodeTimestamp.HasValue == reordered) ||
             packets[0].IsKeyFrame != true || packets.Single(p => p.Timestamp == times[force]).IsKeyFrame != true)
             throw new InvalidDataException($"Invalid NVENC {codec} keyframes, timestamps or drain.");
+        var uploads = GpuVideoStatistics.Capture().FrameUploads;
+        try
+        {
+            encoder.Encode(Pattern(hlg, 0), 0, Duration);
+            throw new InvalidDataException("NVENC accepted input after drain.");
+        }
+        catch (InvalidOperationException error) when (error is not ObjectDisposedException) { }
+        if (GpuVideoStatistics.Capture().FrameUploads != uploads)
+            throw new InvalidDataException("NVENC uploaded a picture after drain.");
         if (decoder == null) Console.WriteLine($"SKIP: NVDEC unavailable for {codec} pixel checks.");
         else
         {

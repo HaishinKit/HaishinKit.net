@@ -14,15 +14,39 @@ public sealed class MultiMicrophoneMixer : IDisposable
     {
         if (mic == primary) return;
         primary = mic;
-        foreach (var track in active)
-            if (track.Device.Id == primary?.Id) track.Stop();
+        StopTracks(active.Where(track => track.Device.Id == primary?.Id));
     }
 
     public void Stop()
     {
-        foreach (var track in active) track.Stop();
-        active = [];
-        primary = null;
+        try { StopTracks(active); }
+        finally { active = []; primary = null; }
+    }
+
+    static void StopTracks(IEnumerable<MicrophoneInputTrack> tracks)
+    {
+        List<AggregateException>? failures = null;
+        foreach (var track in tracks)
+        {
+            try { track.Stop(); }
+            catch (AggregateException error) { (failures ??= []).Add(error); }
+        }
+        if (failures == null) return;
+        if (failures.Count == 1) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failures[0]);
+        throw new AggregateException(failures.SelectMany(error => error.InnerExceptions));
+    }
+
+    void ChangeTracks(MicrophoneInputTrack[] requested)
+    {
+        var next = requested.ToArray();
+        try { StopTracks(active.Where(track => !next.Contains(track))); }
+        catch (AggregateException)
+        {
+            // All removals finished. Keep the surviving tracks but do not adopt new ones.
+            active = active.Where(next.Contains).ToArray();
+            throw;
+        }
+        active = next;
     }
 
     public void Mix(MicrophoneInputTrack[] requested, Span<short> pcm, int gain, bool muted)
@@ -30,12 +54,7 @@ public sealed class MultiMicrophoneMixer : IDisposable
         ArgumentNullException.ThrowIfNull(requested);
         if (pcm.Length > scratch.Length || (pcm.Length & 1) != 0) throw new ArgumentException("Expected at most 960 stereo frames.", nameof(pcm));
         if (gain < 0 || requested.Any(track => track == null || track.Gain < 0)) throw new ArgumentOutOfRangeException(nameof(gain));
-        if (!active.AsSpan().SequenceEqual(requested))
-        {
-            foreach (var track in active)
-                if (!requested.Contains(track)) track.Stop();
-            active = requested.ToArray();
-        }
+        if (!active.AsSpan().SequenceEqual(requested)) ChangeTracks(requested);
         if (active.Length == 0 && gain == 100) return;
         var block = scratch.AsSpan(0, pcm.Length);
         var total = sum.AsSpan(0, pcm.Length);

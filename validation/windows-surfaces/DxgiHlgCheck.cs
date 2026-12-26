@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using HaishinKit.Codecs;
+using HaishinKit.Codecs.MediaFoundation;
 using HaishinKit.Streaming.Rtmp;
 using HaishinKit.Mixer.Graphics;
 using HaishinKit.Mixer.Video;
@@ -36,6 +37,51 @@ internal static class DxgiHlgCheck
         CheckProbeSharing(VideoStreamCodec.Av1, VideoStreamCodec.HevcAnnexB);
         CheckProbeSharing(VideoStreamCodec.HevcAnnexB, VideoStreamCodec.Av1);
         Console.WriteLine("PASS: AV1 Main10 HLG sequence, SDR rejection, reset and isolated HEVC/AV1 DXGI probes.");
+    }
+
+    // Inspect the borrowed devices before opening a driver, including on non-Windows hosts.
+    public static void CheckPublishing(DxgiVideoDevice device)
+    {
+        const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+        const VideoStreamCodec hevc = VideoStreamCodec.HevcAnnexB;
+        var hardware = typeof(VideoCodec).Assembly.GetType("HaishinKit.Codecs.VideoHardware", true)!;
+        var current = hardware.GetProperty("Current", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null);
+        var bind = hardware.GetMethod("BindPublishingEncoder", hidden)!
+            .CreateDelegate<Func<string, VideoStreamCodec, bool, VideoCodecRegistry, IVideoEncoderFactory>>(current);
+        static void Check(IVideoEncoderFactory factory, string identifier, DxgiVideoDevice expected, bool fallback = false)
+        {
+            var type = factory.GetType();
+            var borrowed = type.GetFields(hidden).Single(f => f.FieldType == typeof(DxgiVideoDevice)).GetValue(factory);
+            if (factory.Identifier != identifier || borrowed != expected || factory is MediaFoundationHlgEncoderFactory &&
+                ((bool)type.GetProperty("RequireHardwareMft", hidden)!.GetValue(factory)! == fallback ||
+                 (bool)type.GetField("allowHostFallback", hidden)!.GetValue(factory)! != fallback))
+                throw new IOException($"Incorrect factory, shared device or fallback policy for {identifier}.");
+        }
+
+        const string mf = "media-foundation-hevc-hlg";
+        using var receiver = new HlgVideoOutput(16, 16, VideoCompositorMode.Cpu, device);
+        using var pinned = new HlgVideoOutput(16, 16, hevc, VideoCompositorMode.Cpu, "media-foundation", device);
+        foreach (var output in new[] { receiver, pinned })
+        {
+            var encoders = typeof(VideoCodecRegistry).GetField("encoders", hidden)!.GetValue(output.Registry)!;
+            var factory = encoders.GetType().GetMethod("Find", hidden)!.Invoke(encoders, [mf]);
+            Check((MediaFoundationHlgEncoderFactory)factory!, mf, device, fallback: output == receiver);
+        }
+        var source = new VideoCodecRegistry { PublishingDevice = device };
+        foreach (var backend in new[] { "nvenc", "media-foundation" })
+        {
+            var sdr = bind(backend, hevc, false, source);
+            if (!sdr.Codecs.Contains(VideoStreamCodec.H264AnnexB) || !sdr.Codecs.Contains(hevc) ||
+                sdr.Codecs.Contains(VideoStreamCodec.Av1) != (backend == "nvenc"))
+                throw new IOException($"Incorrect shared {backend} codec selection.");
+            Check(sdr, backend == "nvenc" ? "media-foundation-nvenc" : "media-foundation-hardware", device);
+            Check(bind(backend, hevc, true, receiver.Registry), backend == "nvenc" ? "nvenc-hevc-hlg" : mf, device);
+        }
+        var other = (DxgiVideoDevice)RuntimeHelpers.GetUninitializedObject(typeof(DxgiVideoDevice));
+        using var av1 = new HlgVideoOutput(16, 16, VideoStreamCodec.Av1, VideoCompositorMode.Cpu, null, other);
+        Check(bind("nvenc", VideoStreamCodec.Av1, true, av1.Registry), "nvenc-av1-hlg", other);
+        Check(bind("nvenc", hevc, true, receiver.Registry), "nvenc-hevc-hlg", device);
+        Console.WriteLine("PASS: borrowed SDR and HLG publishing devices and HEVC host fallback");
     }
 
     static void CheckHevcConfiguration()

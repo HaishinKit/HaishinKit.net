@@ -28,14 +28,7 @@ internal abstract class MfCodec : IDisposable
         }
     }
 
-    public IReadOnlyList<EncodedSample> Encode(ReadOnlySpan<byte> data, long time, long duration)
-    {
-        EncodedPacketWriter writer = default;
-        EncodeInto(data, time, duration, ref writer);
-        return writer.Owned;
-    }
-
-    internal void EncodeInto(ReadOnlySpan<byte> data, long time, long duration, ref EncodedPacketWriter writer)
+    private protected void Push(ReadOnlySpan<byte> data, long time, long duration, ref EncodedPacketWriter writer)
     {
         // Drain after every synchronous input so the transform can accept the next sample.
         Mf.Push(Transform, data, time, duration);
@@ -43,16 +36,7 @@ internal abstract class MfCodec : IDisposable
         ReadPackets(ref writer);
     }
 
-    public IReadOnlyList<EncodedSample> Drain()
-    {
-        Mf.Message(Transform, 0x10000002); // MFT_MESSAGE_NOTIFY_END_OF_STREAM
-        Mf.Message(Transform, 1); // MFT_MESSAGE_COMMAND_DRAIN
-        EncodedPacketWriter writer = default;
-        ReadPackets(ref writer);
-        return writer.Owned;
-    }
-
-    private void ReadPackets(ref EncodedPacketWriter writer)
+    private protected void ReadPackets(ref EncodedPacketWriter writer)
     {
         while (Mf.PullInto(Transform, ref writer, preserveInputTimeline ? firstInputTime : null, ref timestampOffset)) { }
     }

@@ -47,11 +47,12 @@ private func channels(_ device: AudioDeviceID, playback: Bool) -> Int {
     guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, storage) == noErr else { return 0 }
     return UnsafeMutableAudioBufferListPointer(storage.assumingMemoryBound(to: AudioBufferList.self)).reduce(0) { $0 + Int($1.mNumberChannels) }
 }
-private func defaultDevice(playback: Bool) -> AudioDeviceID {
+private func defaultDevice(playback: Bool) throws -> AudioDeviceID {
     var address = property(playback ? kAudioHardwarePropertyDefaultOutputDevice : kAudioHardwarePropertyDefaultInputDevice)
-    var device = AudioDeviceID(0)
+    var device = AudioDeviceID(kAudioObjectUnknown)
     var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr else { return 0 }
+    try check(AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device))
+    guard device != kAudioObjectUnknown else { throw AudioError.status(-2) }
     return device
 }
 private func find(_ uid: String, playback: Bool) throws -> AudioDeviceID {
@@ -227,12 +228,25 @@ private final class AudioStream: NSObject, AVCaptureAudioDataOutputSampleBufferD
         condition.broadcast()
     }
 
-    func transfer(_ pcm: UnsafeMutablePointer<Int16>, frames: Int) -> Int32 {
+    func transfer(_ pcm: UnsafeMutablePointer<Int16>, frames: Int, timeoutMs: Int32 = 0) -> Int32 {
         guard frames > 0, frames <= 4800 else { return -1 }
         let samples = frames * 2
         condition.lock(); defer { condition.unlock() }
+        var previousCount = ring.count + 1
+        var deadline: UInt64 = 0
         while !stopped && (playback ? ring.count - count < samples : count < samples) {
-            _ = condition.wait(until: Date(timeIntervalSinceNow: 0.25))
+            var interval = 0.25
+            if playback && timeoutMs > 0 {
+                // The render callback can consume less than one write. Ignore wakeups without progress.
+                let now = DispatchTime.now().uptimeNanoseconds
+                if count < previousCount {
+                    deadline = now + UInt64(timeoutMs) * 1_000_000
+                    previousCount = count
+                }
+                if now >= deadline { return -2 }
+                interval = min(interval, Double(deadline - now) / 1_000_000_000)
+            }
+            _ = condition.wait(until: Date(timeIntervalSinceNow: interval))
         }
         if stopped { return error == 0 ? 0 : error }
         if playback {
@@ -270,13 +284,26 @@ private final class AudioStream: NSObject, AVCaptureAudioDataOutputSampleBufferD
 @_cdecl("hk_mac_audio_authorization")
 public func audioAuthorization() -> Int32 { Int32(AVCaptureDevice.authorizationStatus(for: .audio).rawValue) }
 
+// The raw UID is borrowed only for the synchronous callback, like the strings in hk_mac_audio_list.
+@_cdecl("hk_mac_audio_default_output")
+public func defaultAudioOutput(_ callback: @convention(c) (UnsafePointer<CChar>) -> Void) -> Int32 {
+    do {
+        let device = try defaultDevice(playback: true)
+        guard let uid = text(device, kAudioDevicePropertyDeviceUID), !uid.isEmpty, !uid.utf8.contains(0),
+              channels(device, playback: true) > 0 else { return -2 }
+        uid.withCString { callback($0) }
+        return 0
+    } catch { return code(error) }
+}
+
 @_cdecl("hk_mac_audio_list")
 public func listAudio(_ callback: @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, Int32) -> Void) -> Int32 {
     do {
         let devices = try deviceIDs()
         for playback in [false, true] {
-            let preferred = defaultDevice(playback: playback)
-            for device in [preferred] + devices.filter({ $0 != preferred }) where channels(device, playback: playback) > 0 {
+            let preferred = try? defaultDevice(playback: playback)
+            let ordered = preferred.map { first in [first] + devices.filter { $0 != first } } ?? devices
+            for device in ordered where channels(device, playback: playback) > 0 {
                 guard let uid = text(device, kAudioDevicePropertyDeviceUID), let name = text(device, kAudioObjectPropertyName) else { continue }
                 let id = (playback ? outputPrefix : inputPrefix) + uid
                 id.withCString { id in name.withCString { callback(id, $0, playback ? 1 : 0) } }
@@ -323,6 +350,13 @@ public func openAudio(_ uid: UnsafePointer<CChar>, _ playback: Int32, _ disconne
 @_cdecl("hk_mac_audio_transfer")
 public func transferAudio(_ stream: UnsafeMutableRawPointer, _ pcm: UnsafeMutablePointer<Int16>, _ frames: Int32) -> Int32 {
     Unmanaged<AudioStream>.fromOpaque(stream).takeUnretainedValue().transfer(pcm, frames: Int(frames))
+}
+@_cdecl("hk_mac_audio_write")
+public func writeAudio(_ stream: UnsafeMutableRawPointer, _ pcm: UnsafeMutablePointer<Int16>,
+                       _ frames: Int32, _ timeoutMs: Int32) -> Int32 {
+    let instance = Unmanaged<AudioStream>.fromOpaque(stream).takeUnretainedValue()
+    guard instance.playback, timeoutMs > 0 else { return -1 }
+    return instance.transfer(pcm, frames: Int(frames), timeoutMs: timeoutMs)
 }
 @_cdecl("hk_mac_audio_stop")
 public func stopAudio(_ stream: UnsafeMutableRawPointer) { Unmanaged<AudioStream>.fromOpaque(stream).takeUnretainedValue().stop() }

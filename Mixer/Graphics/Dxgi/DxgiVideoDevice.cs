@@ -71,7 +71,7 @@ public sealed unsafe partial class DxgiVideoDevice : IDisposable
         var preference = GpuVideoDevices.Bind();
         using var selected = FindAdapter(preference);
         // D3D_DRIVER_TYPE_UNKNOWN is required with an explicit adapter.
-        Check(D3D11CreateDevice(selected?.Pointer ?? 0, selected == null ? 1u : 0u, 0, 0x800,
+        CheckResourceCreation(D3D11CreateDevice(selected?.Pointer ?? 0, selected == null ? 1u : 0u, 0, 0x800,
             0, 0, 7, out nint d3d, out _, out nint immediate));
         device = new ComObject(d3d);
         context = new ComObject(immediate);
@@ -105,7 +105,7 @@ public sealed unsafe partial class DxgiVideoDevice : IDisposable
             SampleCount = 1, BindFlags = shared ? ShaderResourceBind : VideoEncoderBind | UnorderedAccessBind,
             MiscFlags = shared ? SharedKeyedMutex | SharedNtHandle : 0
         };
-        return AllocateTexture(description);
+        return shared ? AllocateTexture(description) : AllocateVideoTexture(description);
     }
 
     private ComObject AllocateTexture(TextureDescription description)
@@ -294,6 +294,7 @@ public abstract class DxgiVideoFrame : GpuVideoFrame
         ObjectDisposedException.ThrowIf(Pointer == 0, this);
         if (destination.Length < ByteCount) return false;
         Owner.Readback(this, destination);
+        Interlocked.Increment(ref GpuVideoCounters.FrameReadbacks);
         return true;
     }
 

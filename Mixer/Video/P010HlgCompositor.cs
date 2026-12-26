@@ -1,5 +1,8 @@
+using System.Buffers;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using HaishinKit.Mixer.Graphics;
+using LayerSource = HaishinKit.Mixer.Graphics.GpuPlaybackDecoderFactory.LayerSource;
 
 namespace HaishinKit.Mixer.Video;
 
@@ -23,30 +26,41 @@ public static class P010HlgCompositor
         ArgumentNullException.ThrowIfNull(destination);
         if (destination.Length != checked(Nv12Size.ByteCount(width, height) * 2))
             throw new ArgumentException("Expected one packed P010 frame.", nameof(destination));
-        foreach (ref readonly var layer in layers)
-            Nv12Compositor.ValidateLayer(layer, destination, hlg: true);
+        int background = Nv12Compositor.ValidateAndFindBackground(width, height, layers, destination, hlg: true);
 
         // A full-size opaque HLG source requires neither a color conversion nor resampling.
-        if (!layers.IsEmpty && layers[^1] is { Format: VideoLayerFormat.P010HlgBt2020, X: 0, Y: 0,
-            Opacity: 255, Alpha.IsEmpty: true, CornerRadius: 0 } top && top.Width == width &&
-            top.Height == height && top.DrawWidth == width && top.DrawHeight == height)
+        if (background >= 0 && background == layers.Length - 1 && layers[background].Format == VideoLayerFormat.P010HlgBt2020)
         {
-            top.Pixels.Span.CopyTo(destination);
+            GpuPlaybackDecoderFactory.CopyPixels(layers[background], destination);
             return;
         }
-        int bands = width * height < 320 * 180 ? 1 : Math.Min(6, Environment.ProcessorCount);
-        if (bands == 1)
+        if (background > 0) layers = layers[background..];
+        int count = layers.Length;
+        var scene = ArrayPool<LayerSource>.Shared.Rent(count);
+        try
         {
-            Rows(width, height, layers, destination, 0, height);
-            return;
+            for (int i = 0; i < count; i++) scene[i] = new(layers[i]);
+            int bands = width * height < 320 * 180 ? 1 : Math.Min(6, Environment.ProcessorCount);
+            if (bands == 1)
+            {
+                Rows(width, height, scene.AsSpan(0, count), destination, 0, height);
+                return;
+            }
+            ParallelRows(width, height, scene, count, destination, bands);
         }
-        // Copy only the descriptors. Each worker owns whole row pairs and their chroma row.
-        var scene = layers.ToArray();
-        Parallel.For(0, bands, i => Rows(width, height, scene, destination,
-            height / 2 * i / bands * 2, height / 2 * (i + 1) / bands * 2));
+        finally
+        {
+            // Keep the owners reachable until every worker has stopped reading.
+            ArrayPool<LayerSource>.Shared.Return(scene, clearArray: true);
+        }
     }
 
-    static void Rows(int width, int height, ReadOnlySpan<VideoLayer> layers, byte[] destination, int start, int end)
+    // Keep the closure off the passthrough path. Each worker owns whole row pairs and their chroma row.
+    static void ParallelRows(int width, int height, LayerSource[] scene, int count, byte[] destination, int bands) =>
+        Parallel.For(0, bands, i => Rows(width, height, scene.AsSpan(0, count), destination,
+            height / 2 * i / bands * 2, height / 2 * (i + 1) / bands * 2));
+
+    static void Rows(int width, int height, ReadOnlySpan<LayerSource> layers, byte[] destination, int start, int end)
     {
         var dst = MemoryMarshal.Cast<byte, ushort>(destination.AsSpan());
         for (int y = start; y < end; y += 2)
@@ -69,11 +83,12 @@ public static class P010HlgCompositor
         }
     }
 
-    static Vector3 Signal(int x, int y, ReadOnlySpan<VideoLayer> layers)
+    static Vector3 Signal(int x, int y, ReadOnlySpan<LayerSource> layers)
     {
         Vector3 light = default;
-        foreach (ref readonly var layer in layers)
+        foreach (ref readonly var source in layers)
         {
+            ref readonly var layer = ref source.Layer;
             int dx = x - layer.X, dy = y - layer.Y;
             if ((uint)dx >= layer.DrawWidth || (uint)dy >= layer.DrawHeight || layer.Opacity == 0) continue;
             int sx = (int)((long)dx * layer.Width / layer.DrawWidth);
@@ -89,7 +104,7 @@ public static class P010HlgCompositor
             }
             if (alpha == 0) continue;
             int chroma = (layer.Height + sy / 2) * layer.Width + (sx & ~1);
-            var color = Read(layer.Pixels.Span, layer.Format, pixel, chroma);
+            var color = Read(source.Span, layer.Format, pixel, chroma);
             light = Vector3.Lerp(light, color, alpha * layer.Opacity / 65025f);
         }
         float luma = Vector3.Dot(light, Bt2020);

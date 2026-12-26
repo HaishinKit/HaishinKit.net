@@ -17,6 +17,7 @@ private final class Sharing: NSObject, SCContentSharingPickerObserver, SCStreamO
     private let useSourceSize: Bool
     private var capture: SCStream?
     private let condition = NSCondition()
+    private var announceStart = false
     private var latest: CMSampleBuffer?
     private var error: String?
 
@@ -85,10 +86,14 @@ private final class Sharing: NSObject, SCContentSharingPickerObserver, SCStreamO
                 try source.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue)
                 self.capture = source
                 source.startCapture { error in
-                    if let error { self.fail(error.localizedDescription) }
-                    else { DispatchQueue.main.async {
+                    if let error { self.fail(error.localizedDescription); return }
+                    self.condition.lock()
+                    self.announceStart = true
+                    self.condition.signal()
+                    self.condition.unlock()
+                    DispatchQueue.main.async {
                         if self.capture !== source { source.stopCapture(completionHandler: nil) }
-                    } }
+                    }
                 }
             } catch { self.fail(error.localizedDescription) }
         }
@@ -120,13 +125,17 @@ private final class Sharing: NSObject, SCContentSharingPickerObserver, SCStreamO
         defer { DispatchQueue.main.async { self.close() } }
         while true {
             condition.lock()
-            if latest == nil && error == nil { _ = condition.wait(until: Date(timeIntervalSinceNow: 0.05)) }
-            let (sample, failure) = (latest, error)
+            if latest == nil && error == nil && !announceStart { _ = condition.wait(until: Date(timeIntervalSinceNow: 0.05)) }
+            let (sample, failure, started) = (latest, error, announceStart)
             latest = nil
+            announceStart = false
             condition.unlock()
             if let failure { return failure }
+            // Only this worker can call the managed receiver. Older clients
+            // see the stream-start marker as an ordinary cancellation poll.
+            if started && receive(nil, -1, 0, 0) == 0 { return nil }
             guard let buffer = sample?.imageBuffer else {
-                if receive(nil, 0, 0, 0) == 0 { return nil }
+                if !started && receive(nil, 0, 0, 0) == 0 { return nil }
                 continue
             }
             guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,

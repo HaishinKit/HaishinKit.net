@@ -1,0 +1,15 @@
+<Project>
+  <PropertyGroup>
+    <TargetFrameworks>net10.0;net10.0-windows</TargetFrameworks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <SkiaSharpVersion>3.119.4</SkiaSharpVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../HaishinKit.csharp.csproj" Condition="'$(HaishinKitCoreAssembly)' == ''" />
+    <Reference Include="HaishinKit.csharp" HintPath="$(HaishinKitCoreAssembly)" Condition="'$(HaishinKitCoreAssembly)' != ''" />
+  </ItemGroup>
+  <Target Name="ValidateScreenObjectPack" BeforeTargets="GenerateNuspec">
+    <Error Condition="'$(HaishinKitCoreAssembly)' != ''" Text="Pack $(MSBuildProjectName) with its HaishinKit project reference. HaishinKitCoreAssembly is only for source builds." />
+  </Target>
+</Project>

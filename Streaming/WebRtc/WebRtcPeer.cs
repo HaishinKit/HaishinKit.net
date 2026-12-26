@@ -85,21 +85,16 @@ internal sealed class WebRtcPeer : IDisposable
 
     private readonly bool supportsPli;
 
-    private static (bool Remb, bool RtpStatistics, bool Pli) VerifyLibrary()
-    {
-        if (!NativeLibrary.TryLoad("datachannel", typeof(WebRtcPeer).Assembly, null, out nint library))
-            throw new IOException("libdatachannel v0.25.0 (datachannel.dll) could not be loaded.");
-        try
+    private static (bool Remb, bool RtpStatistics, bool Pli) VerifyLibrary() =>
+        NativeBridgeProbe.Inspect("datachannel", typeof(WebRtcPeer).Assembly, static bridge =>
         {
-            if (!NativeLibrary.TryGetExport(library, "rtcSetLocalDescriptionEx", out _) ||
-                !NativeLibrary.TryGetExport(library, "rtcSetH264Depacketizer", out _))
+            if (!bridge.IsLoaded)
+                throw new IOException("libdatachannel v0.25.0 (datachannel.dll) could not be loaded.");
+            if (!bridge.HasExports("rtcSetLocalDescriptionEx", "rtcSetH264Depacketizer"))
                 throw new IOException("libdatachannel v0.25.0 with media support is required.");
-            return (NativeLibrary.TryGetExport(library, "rtcChainRembHandler", out _),
-                NativeLibrary.TryGetExport(library, "rtcGetTrackStatisticsV1", out _),
-                NativeLibrary.TryGetExport(library, "rtcChainPliHandler", out _));
-        }
-        finally { NativeLibrary.Free(library); }
-    }
+            return (bridge.HasExports("rtcChainRembHandler"), bridge.HasExports("rtcGetTrackStatisticsV1"),
+                bridge.HasExports("rtcChainPliHandler"));
+        });
 
     public int AddTrack(bool video, bool send, string streamId, string? profile = null,
         VideoStreamCodec videoCodec = VideoStreamCodec.H264AnnexB, RembCallback? onRemb = null, int audioChannels = 2,

@@ -64,47 +64,61 @@ struct DesktopLayout {
     }
 }
 
+protocol DesktopStream: AnyObject {
+    func next() throws -> CapturedFrame?
+    func stop()
+}
+
+extension Capture: DesktopStream {}
+
 // Only the capture worker touches this object. Each child owns its stream
 // and retains just the newest sample while another display is being read.
 final class DesktopCapture {
-    private struct Monitor: Equatable {
+    struct Monitor: Equatable {
         let id: CGDirectDisplayID
         let bounds: CGRect
         let scale: CGFloat
     }
+    typealias OpenStreams = ([Monitor], DesktopLayout, Int) throws -> [any DesktopStream]
 
     private let fps: Int
     private let width, height: Int?
+    private let now: () -> DispatchTime
+    private let displays: () throws -> [Monitor]
+    private let open: OpenStreams
     private var monitors: [Monitor] = []
     private var layout: DesktopLayout?
-    private var sources: [Capture] = []
+    private var sources: [any DesktopStream] = []
     private var frames: [CapturedFrame?] = []
-    private var nextPoll: DispatchTime = .now()
-    private var nextFrame: DispatchTime = .now()
+    private var nextPoll, nextFrame: DispatchTime
     private var firstFrameDeadline: DispatchTime?
 
-    init(fps: Int, width: Int?, height: Int?) throws {
+    init(fps: Int, width: Int?, height: Int?, now: @escaping () -> DispatchTime = DispatchTime.now,
+         displays: @escaping () throws -> [Monitor] = DesktopCapture.activeMonitors,
+         open: @escaping OpenStreams = DesktopCapture.startStreams) throws {
         self.fps = fps
         self.width = width
         self.height = height
+        self.now = now
+        self.displays = displays
+        self.open = open
+        nextPoll = now()
+        nextFrame = nextPoll
         try refresh()
     }
 
-    @discardableResult
-    private func refresh() throws -> Bool {
-        let active = try activeDisplays().filter { CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay }.sorted().map { id in
+    private static func activeMonitors() throws -> [Monitor] {
+        try activeDisplays().filter { CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay }.sorted().map { id in
             let bounds = CGDisplayBounds(id)
             let mode = CGDisplayCopyDisplayMode(id)
             let scale = mode.map { CGFloat($0.pixelWidth) / CGFloat(max(1, $0.width)) } ?? 1
             return Monitor(id: id, bounds: bounds, scale: max(1, scale))
         }
-        guard !active.isEmpty else { throw CaptureError.unavailable }
-        nextPoll = .now() + .milliseconds(500)
-        if active == monitors { return false }
-        stop()
+    }
+
+    private static func startStreams(_ active: [Monitor], _ layout: DesktopLayout, _ fps: Int) throws -> [any DesktopStream] {
         let content = try sharedContent()
-        let layout = try DesktopLayout(displays: active.map(\.bounds), backingScale: active.map(\.scale).max()!,
-                                       width: width, height: height)
+        var sources: [Capture] = []
         do {
             for (monitor, tile) in zip(active, layout.tiles) {
                 guard let display = content.displays.first(where: { $0.displayID == monitor.id }) else {
@@ -115,17 +129,51 @@ final class DesktopCapture {
                 try source.startStream(SCContentFilter(display: display, excludingWindows: []),
                                        fps: fps, width: tile.width, height: tile.height)
             }
-        } catch { stop(); throw error }
+        } catch {
+            for source in sources { source.stop() }
+            throw error
+        }
+        return sources
+    }
+
+    @discardableResult
+    private func refresh() throws -> Bool {
+        let active = try displays()
+        guard !active.isEmpty else { throw CaptureError.unavailable }
+        nextPoll = now() + .milliseconds(500)
+        if active == monitors { return false }
+        stop()
+        try checkDeadline()
+        let layout = try DesktopLayout(displays: active.map(\.bounds), backingScale: active.map(\.scale).max()!,
+                                       width: width, height: height)
+        sources = try open(active, layout, fps)
         self.layout = layout
         monitors = active
         frames = Array(repeating: nil, count: active.count)
-        firstFrameDeadline = .now() + .seconds(10)
+        // Replacements share the pending wait until the first complete desktop.
+        if firstFrameDeadline == nil { firstFrameDeadline = now() + .seconds(10) }
         return true
     }
 
+    private func checkDeadline() throws {
+        if let firstFrameDeadline, now() >= firstFrameDeadline { throw CaptureError.timeout }
+    }
+
     func next() throws -> CapturedFrame? {
-        if DispatchTime.now() >= nextPoll { try refresh() }
-        guard DispatchTime.now() >= nextFrame, let layout else { return nil }
+        try checkDeadline()
+        let frame = try poll()
+        // A refresh, an empty poll or composition itself can cross the deadline.
+        try checkDeadline()
+        if frame != nil { firstFrameDeadline = nil }
+        return frame
+    }
+
+    private func poll() throws -> CapturedFrame? {
+        if now() >= nextPoll {
+            try refresh()
+            try checkDeadline()
+        }
+        guard now() >= nextFrame, let layout else { return nil }
         var changed = false
         do {
             for i in sources.indices {
@@ -141,13 +189,8 @@ final class DesktopCapture {
             return nil
         }
         // ScreenCaptureKit can stop delivering frames for a static monitor.
-        guard changed, frames.allSatisfy({ $0 != nil }) else {
-            // The managed first-frame timeout no longer runs after a layout change.
-            if let firstFrameDeadline, DispatchTime.now() > firstFrameDeadline { throw CaptureError.timeout }
-            return nil
-        }
-        firstFrameDeadline = nil
-        nextFrame = .now() + .nanoseconds(1_000_000_000 / fps)
+        guard changed, frames.allSatisfy({ $0 != nil }) else { return nil }
+        nextFrame = now() + .nanoseconds(1_000_000_000 / fps)
         return try layout.compose(frames.compactMap { $0 })
     }
 

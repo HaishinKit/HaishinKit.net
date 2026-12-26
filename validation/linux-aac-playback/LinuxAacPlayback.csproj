@@ -8,6 +8,6 @@
   <ItemGroup>
     <ProjectReference Include="../../HaishinKit.csharp.csproj" />
     <Compile Include="../HevcSdrFixture.cs" />
-    <Compile Include="../../Playback/IDecodedAudioSink.cs;../../Playback/AdtsAacPlayback.cs" Link="AdtsAacPlayback.cs" />
+    <Compile Include="../../Playback/IDecodedAudioSink.cs;../../Playback/IAacPlayback.cs;../../Playback/AdtsAacPlayback.cs" Link="%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

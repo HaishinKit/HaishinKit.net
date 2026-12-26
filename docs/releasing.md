@@ -26,7 +26,7 @@ does not publish packages. Publishing a Release is the approval step.
    as the tag, without a `v` prefix. Mark `0.1.0-preview.2` as a pre-release
    and leave that option off for `0.1.0`. The initial `v0.1.0-preview.1`
    tag remains unchanged.
-3. Publish the release. The workflow packs and tests all 13 packages, verifies
+3. Publish the release. The workflow packs and tests all 15 packages, verifies
    the manifest and tag, then obtains a short-lived NuGet key. It pushes in
    dependency order. Check that the Actions run succeeds and the packages
    become available on NuGet.org.

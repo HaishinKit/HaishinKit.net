@@ -1,21 +1,32 @@
 using static HaishinKit.Codecs.Vpx.VpxDecoderNative;
 using HaishinKit.Streaming;
-using HaishinKit.Mixer.Screens;
+using HaishinKit.Playback;
 
 namespace HaishinKit.Codecs.Vpx;
 
 internal sealed unsafe class VpxPlaybackDecoder : IVideoDecoder, IRtmpPlaybackDecoder
 {
-    private readonly VideoDecoderOutput output;
+    private SoftwareSdrOutput sdr;
+    private (bool FullRange, bool Bt709)? vp8Color;
     private readonly bool vp8;
     private nint decoder;
+    private SoftwareDecoderInput input;
+    private DecodedFrameDuration duration;
+    private bool useLegacyReader;
     public bool RtmpPlayback { get; set; }
 
     public VpxPlaybackDecoder(VideoDecoderOutput output, bool vp8)
     {
-        this.output = output;
+        sdr = new(output);
         this.vp8 = vp8;
+        useLegacyReader = vp8 && !OperatingSystem.IsMacOS();
         decoder = CreateDecoder();
+    }
+
+    public void BindRtmpOutput(DecodedMediaPlayback playback, (bool FullRange, bool Bt709)? vp8Color)
+    {
+        sdr = new(playback.QueueVideo);
+        this.vp8Color = vp8Color;
     }
 
     private nint CreateDecoder()
@@ -26,7 +37,7 @@ internal sealed unsafe class VpxPlaybackDecoder : IVideoDecoder, IRtmpPlaybackDe
 
     public void Push(ReadOnlySpan<byte> data, TimeSpan pts, TimeSpan? decodeTime = null)
     {
-        ObjectDisposedException.ThrowIf(decoder == 0, this);
+        input.EnsureActive(this);
         fixed (byte* packet = data)
         {
             int error = hkvpx_decoder_push(decoder, packet, (uint)data.Length);
@@ -41,33 +52,49 @@ internal sealed unsafe class VpxPlaybackDecoder : IVideoDecoder, IRtmpPlaybackDe
         var current = decoder;
         while (decoder == current)
         {
-            int fullRange = 0, bt709 = 0, width, height;
-            int result = OperatingSystem.IsMacOS() || (RtmpPlayback && !vp8)
-                ? hkvpx_decoder_next_frame(decoder, out width, out height, planes, strides, out fullRange, out bt709)
-                : hkvpx_decoder_next(decoder, out width, out height, planes, strides);
+            int result = NextFrame(planes, strides, out int width, out int height, out int fullRange, out int bt709);
             if (result == 0)
                 return;
             if (result < 0 || width < 1 || height < 1 || (!RtmpPlayback && ((width | height) & 1) != 0))
-                throw new NotSupportedException("VP8/VP9 playback requires 8-bit 4:2:0 frames within decoder limits.");
+                throw new NotSupportedException("VP8/VP9 playback requires 8-bit 4:2:0 frames within decoder limits and a BT.601, BT.709 or unspecified matrix.");
 
-            output(Mixer.Video.Nv12Color.Pack420(width, height, planes, strides, fullRange != 0, bt709 != 0),
-                pts, TimeSpan.FromTicks(333333));
+            // VP8 uses the sequence's vpcC. VP9 always uses the picture's own flags.
+            var (full, useBt709) = vp8Color ?? (fullRange != 0, bt709 != 0);
+            sdr.Deliver(sdr.Pack420(width, height, planes, strides, full, useBt709), pts, duration.Next(pts));
         }
+    }
+
+    private int NextFrame(byte** planes, int* strides, out int width, out int height, out int fullRange, out int bt709)
+    {
+        if (!useLegacyReader)
+        {
+            try { return hkvpx_decoder_next_frame(decoder, out width, out height, planes, strides, out fullRange, out bt709); }
+            catch (EntryPointNotFoundException) when (!RtmpPlayback && !OperatingSystem.IsMacOS())
+            {
+                // Older Windows/Linux bridges supported direct and WHEP playback without color metadata.
+                // Only a missing export is safe to retry. A native error already consumed the image.
+                useLegacyReader = true;
+            }
+        }
+        fullRange = bt709 = 0;
+        return hkvpx_decoder_next(decoder, out width, out height, planes, strides);
     }
 
     public void Reset()
     {
-        ObjectDisposedException.ThrowIf(decoder == 0, this);
+        input.EnsureOpen(this);
         nint replacement = CreateDecoder();
         hkvpx_decoder_destroy(decoder);
         decoder = replacement;
+        duration = default;
+        input = default;
     }
 
-    public void Drain() => ObjectDisposedException.ThrowIf(decoder == 0, this);
+    public void Drain() => input.BeginDrain(this); // Push consumed all displayable frames.
 
     public void Dispose()
     {
-        if (decoder == 0)
+        if (!input.TryDispose())
             return;
         hkvpx_decoder_destroy(decoder);
         decoder = 0;

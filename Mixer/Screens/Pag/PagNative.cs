@@ -33,7 +33,7 @@ internal sealed class PagNative
         var assembly = typeof(PagNative).Assembly;
         // Windows SDK distributions use libpag.dll, Studio ships pag.dll.
         if (!OperatingSystem.IsWindows() || !NativeLibrary.TryLoad("pag.dll", assembly, null, out library))
-            library = NativeLibrary.Load(NativeLibraryNames.Pag, assembly, null);
+            library = NativeLibrary.Load(OperatingSystem.IsWindows() ? "libpag.dll" : "pag", assembly, null);
         try
         {
             prefix = OperatingSystem.IsMacOS() && NativeLibrary.TryGetExport(library, "hks_pag_file_load", out _)

@@ -1,5 +1,11 @@
 using HaishinKit.Playback;
 
+if (args is ["--adts", var fixture])
+{
+    AdtsPlaybackChecks.Run(fixture);
+    return;
+}
+
 // A late video frame must not make a file's audio replay samples that the mixer
 // has already consumed. Use queued ramp PCM to make that error deterministic.
 var output=new FileMediaAudioBuffer(48000*2*8, monotonicAudio:true);
@@ -66,3 +72,4 @@ starved.AddAudio(TimeSpan.Zero, [30, -30]);
 starved.Mix(late, 100);
 if (!late.AsSpan().SequenceEqual(new short[] { 30, -30 })) throw new IOException("Lost first PCM after reset.");
 Console.WriteLine("PASS: file audio waits for the first decoded packet after reset");
+OpusPlaybackChecks.Run();

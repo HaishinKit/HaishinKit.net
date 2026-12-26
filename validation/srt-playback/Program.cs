@@ -5,8 +5,26 @@ using HaishinKit.Codecs;
 using HaishinKit.Streaming.Srt;
 using HaishinKit.Streaming;
 
+if (args is ["--opus"])
+{
+    await OpusPlaybackCheck.Run();
+    return;
+}
+
+if (args is ["--avc-recovery"])
+{
+    await AvcRecoveryCheck.Run();
+    return;
+}
+
+if (args is ["--hevc-drain"])
+{
+    await HevcDrainCheck.Run();
+    return;
+}
+
 if (args.Length is < 1 or > 2 || args.Length == 2 && args[1] is not ("--verify-reset" or "--session"))
-    throw new ArgumentException("Pass a single-program H.264/Opus MPEG-TS fixture and optionally --session or --verify-reset.");
+    throw new ArgumentException("Pass --opus, --avc-recovery, --hevc-drain or a single-program H.264/Opus MPEG-TS fixture and optionally --session or --verify-reset.");
 
 bool verifyReset = args.Contains("--verify-reset");
 bool viaSession = args.Contains("--session");
@@ -185,7 +203,11 @@ sealed class TrackingDecoderFactory(string identifier = "validation", bool avail
         if (identifier != "validation")
             throw new InvalidOperationException("The wrong registered decoder was selected.");
         Interlocked.Increment(ref created);
-        var decoder = new VideoCodecRegistry().CreateDecoder(codec, output, usePlatformDefault ? null : "openh264");
+        // Verify recovery without the automatic decoder's own SPS/PPS cache.
+        string? backend = usePlatformDefault ? null :
+            OperatingSystem.IsMacOS() ? "video-toolbox" :
+            OperatingSystem.IsWindows() ? "media-foundation" : "openh264";
+        var decoder = new VideoCodecRegistry().CreateDecoder(codec, output, backend);
         return new TrackedDecoder(decoder, () => Interlocked.Increment(ref resets),
             () => resetBeforeFirstPush = Resets > 0);
     }

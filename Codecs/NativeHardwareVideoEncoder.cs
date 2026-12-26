@@ -5,6 +5,13 @@ using Microsoft.Win32.SafeHandles;
 
 namespace HaishinKit.Codecs;
 
+// NVENC and VA-API own the input state, including failed flushes. Wrappers
+// must check it before opening a probe or reporting an incompatible image.
+internal interface INativeHardwareEncoder : IVideoEncoder
+{
+    void Check(bool allowDrained = false);
+}
+
 // Synchronous hkvideo_hw bridge for Linux VA-API and Windows/Linux NVENC.
 // The public factories restrict platform and codec selection before calling us.
 internal static class NativeHardwareVideoEncoder
@@ -26,7 +33,7 @@ internal static class NativeHardwareVideoEncoder
         return new Encoder(handle, settings.Width * settings.Height * 3 / 2, settings.MaxBFrames != 0);
     }
 
-    internal static IVideoEncoder CreateNvencHlg(VideoStreamCodec codec, VideoEncoderSettings s)
+    internal static INativeHardwareEncoder CreateNvencHlg(VideoStreamCodec codec, VideoEncoderSettings s)
     {
         if (codec is not (VideoStreamCodec.HevcAnnexB or VideoStreamCodec.Av1) ||
             s.Width is < 16 or > 8192 || s.Height is < 16 or > 8192 || ((s.Width | s.Height) & 1) != 0 ||
@@ -35,8 +42,8 @@ internal static class NativeHardwareVideoEncoder
             throw new NotSupportedException("Unsupported NVENC Main10 HLG codec or settings.");
         try
         {
-            if (!GpuVideoDevices.ConfigureCuda())
-                throw new NotSupportedException("NVENC could not bind the selected GPU through hkvideo_hw.");
+            if (GpuVideoDevices.CudaBindingError is { } error)
+                throw new NotSupportedException("NVENC could not bind the selected GPU through hkvideo_hw.", error);
             bool hevc = codec == VideoStreamCodec.HevcAnnexB;
             var settings = new Settings(hevc ? 1 : 2, s.Width, s.Height, s.FrameRate, s.Bitrate,
                 (int)(s.GopSize ?? (uint)(2 * s.FrameRate)));
@@ -74,7 +81,11 @@ internal static class NativeHardwareVideoEncoder
         };
         try
         {
-            if (backend == "nvenc" && !GpuVideoDevices.ConfigureCuda()) return null;
+            if (backend == "nvenc" && GpuVideoDevices.CudaBindingError is { } error)
+            {
+                libraryError = error;
+                return null;
+            }
             var settings = new Settings(format, s.Width, s.Height, s.FrameRate, s.Bitrate,
                 (int)(s.GopSize ?? (uint)(2 * s.FrameRate)));
             var handle = codec switch
@@ -103,7 +114,7 @@ internal static class NativeHardwareVideoEncoder
     private static extern unsafe int hk_nvenc_encode_dxgi(Handle encoder, nint texture, int force, long pts,
         out byte* output, out int key, out long outputPts);
 
-    internal static IVideoEncoder? TryCreateDxgi(DxgiVideoDevice device, VideoEncoderSettings s, VideoStreamCodec codec, bool hlg)
+    internal static INativeHardwareEncoder? TryCreateDxgi(DxgiVideoDevice device, VideoEncoderSettings s, VideoStreamCodec codec, bool hlg)
     {
         if (device.DevicePointer == 0 || s.GopSize is > int.MaxValue ||
             (hlg ? CodecCapabilities.GetHlgVideoEncoderOptions(codec, "nvenc") :
@@ -150,14 +161,18 @@ internal static class NativeHardwareVideoEncoder
 
         public unsafe void EncodeGpuInto(GpuVideoFrame frame, long time, long duration, ref EncodedPacketWriter writer)
         {
-            Check();
-            if (!CanEncode(frame)) throw new ArgumentException("Expected a matching DXGI texture.", nameof(frame));
+            if (!CanEncode(frame))
+            {
+                Check();
+                throw new ArgumentException("Expected a matching DXGI texture.", nameof(frame));
+            }
             Submit(null, time, ref writer, ((DxgiVideoFrame)frame).Pointer);
             GC.KeepAlive(frame);
         }
 
         public override void EncodeInto(ReadOnlySpan<byte> pixels, long time, long duration, ref EncodedPacketWriter writer)
         {
+            Check();
             using DxgiVideoFrame frame = main10 ? device.UploadP010(width, height, pixels) :
                 device.UploadNv12(width, height, pixels);
             EncodeGpuInto(frame, time, duration, ref writer);
@@ -235,7 +250,11 @@ internal static class NativeHardwareVideoEncoder
 
         public unsafe void EncodeGpuInto(GpuVideoFrame frame, long time, long duration, ref EncodedPacketWriter writer)
         {
-            if (!CanEncode(frame)) throw new NotSupportedException("NVENC could not import the DMA-BUF.");
+            if (!CanEncode(frame))
+            {
+                Check();
+                throw new NotSupportedException("NVENC could not import the DMA-BUF.");
+            }
             prepared = null;
             Submit(null, time, ref writer, 1);
         }
@@ -248,17 +267,17 @@ internal static class NativeHardwareVideoEncoder
     }
 #endif
 
-    private class Encoder(Handle handle, int frameBytes, bool reordered, VideoStreamCodec? hlg = null) : IVideoEncoder, IBufferedVideoEncoder
+    private class Encoder(Handle handle, int frameBytes, bool reordered, VideoStreamCodec? hlg = null) : INativeHardwareEncoder, IBufferedVideoEncoder
     {
         private bool drained, force;
         protected Handle NativeHandle => handle;
         protected bool IsHlg => hlg.HasValue;
         protected bool Active => !handle.IsClosed && !drained;
 
-        protected void Check()
+        public void Check(bool allowDrained = false)
         {
             ObjectDisposedException.ThrowIf(handle.IsClosed, this);
-            if (drained) throw new InvalidOperationException("The GPU encoder is drained.");
+            if (drained && !allowDrained) throw new InvalidOperationException("The GPU encoder is drained.");
         }
 
         public byte[]? ReadSequenceHeader()
@@ -337,7 +356,7 @@ internal static class NativeHardwareVideoEncoder
 
         public unsafe IReadOnlyList<EncodedSample> Drain()
         {
-            ObjectDisposedException.ThrowIf(handle.IsClosed, this);
+            Check(allowDrained: true);
             if (drained) return [];
             drained = true;
             if (!reordered) return [];

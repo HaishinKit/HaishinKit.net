@@ -329,6 +329,10 @@ struct Portal {
                 pw_stream_flags(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS), &format, 1) < 0)
                 return capture.fail("Cannot connect to the selected screen.");
         }
+        // Arm DesktopCapture's first-frame wait only after the picker and all
+        // stream connections. Older clients treat any null frame as a poll.
+        if (capture.stopped) return -1;
+        if (!capture.callback(nullptr, -1, 0, 0)) return 0;
         auto next = Clock::now();
         while (capture.running()) {
             while (g_main_context_iteration(context, false)) {}

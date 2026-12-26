@@ -11,14 +11,17 @@ public static class VaapiDevice
     const string Prefix = "/dev/dri/renderD";
     public const string DefaultRenderNode = Prefix + "128";
     // Listing devices must not commit the process to a particular render node.
-    static readonly Lazy<string> renderNode = new(() => GpuVideoDevices.Bind()?.RenderNode ??
-        (Environment.GetEnvironmentVariable("HAISHINKIT_VAAPI_DEVICE") is { Length: > 0 } value ? value : DefaultRenderNode));
+    static string ResolveNode(GpuDeviceBinding? preference) => preference?.RenderNode ??
+        (Environment.GetEnvironmentVariable("HAISHINKIT_VAAPI_DEVICE") is { Length: > 0 } value ? value : DefaultRenderNode);
+    static readonly Lazy<string> renderNode = new(() => ResolveNode(GpuVideoDevices.Bind()));
     public static string RenderNode => renderNode.Value;
+    internal static bool IsBound => renderNode.IsValueCreated;
+    internal static string PreferredNode => IsBound ? RenderNode : ResolveNode(GpuVideoDevices.Preference);
 
     internal static List<GpuDeviceBinding> EnumerateDevices()
     {
         List<GpuDeviceBinding> devices = [];
-        foreach (string path in EnumerateRenderNodes())
+        foreach (string path in ReadRenderNodes())
         {
             string node = Path.GetFileName(path);
             string hardware = "/sys/class/drm/" + node + "/device";
@@ -48,13 +51,19 @@ public static class VaapiDevice
     /// <summary>Returns device paths. Access rights and codec support still require a real probe.</summary>
     public static string[] EnumerateRenderNodes()
     {
+        try { return ReadRenderNodes(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return []; }
+    }
+
+    static string[] ReadRenderNodes()
+    {
         if (!OperatingSystem.IsLinux()) return [];
         try
         {
             return Directory.GetFiles("/dev/dri", "renderD*").Where(path => NodeNumber(path) >= 0)
                 .OrderBy(NodeNumber).ToArray();
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return []; }
+        catch (DirectoryNotFoundException) { return []; }
     }
 
     internal static int NodeNumber(string path) =>

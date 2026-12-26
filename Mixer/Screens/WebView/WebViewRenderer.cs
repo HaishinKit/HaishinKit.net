@@ -1,4 +1,5 @@
 #if WINDOWS
+using HaishinKit.Mixer.Screens.WebView;
 using HaishinKit.Mixer.Screens.WebView.Windows;
 #else
 using HaishinKit.Mixer.Screens.WebView.Linux;
@@ -7,7 +8,7 @@ using HaishinKit.Mixer.Screens.WebView.MacOS;
 
 namespace HaishinKit.Mixer.Screens;
 
-/// <summary>Opens the platform browser supplied by the optional VisualSources assembly.</summary>
+/// <summary>Opens the platform browser supplied by the optional HaishinKit.ScreenObjects.All assembly.</summary>
 public static class WebViewScreenObjectExtensions
 {
     extension(WebViewScreenObject)
@@ -29,9 +30,8 @@ public static class WebViewScreenObjectExtensions
     static WebViewScreenObject OpenCore(WebViewCaptureOptions options, string? url, string? css, int width, int height)
     {
 #if WINDOWS
-        var layer = new WebView2BrowserLayer(url?.Trim() ?? "", css ?? "",
-            Math.Clamp(width, 32, WebView2BrowserLayer.MaxWidth),
-            Math.Clamp(height > 0 ? height : 360, 32, WebView2BrowserLayer.MaxHeight));
+        var size = WebViewOpenSettings.Viewport(width, height);
+        var layer = new WebView2BrowserLayer(url?.Trim() ?? "", css ?? "", size.Width, size.Height);
         return new(WebView2BrowserSources.OpenConfigured(layer, options));
 #else
         if (OperatingSystem.IsMacOS()) return new(new WebKitBrowserSource(url, css, width, height, options));

@@ -11,12 +11,15 @@ ROOT = Path(__file__).resolve().parents[2]
 SDK = "HaishinKit"
 CODECS = {f"{SDK}.Codecs.{name}" for name in ("Aom", "FdkAac", "OpenH264", "Opus", "Vpx", "De265")}
 TRANSPORTS = {f"{SDK}.Streaming.{name}" for name in ("Rtmp", "Srt", "WebRtc")}
+PAG = f"{SDK}.ScreenObjects.Pag"
+LOTTIE = f"{SDK}.ScreenObjects.Lottie"
+SCREENS = f"{SDK}.ScreenObjects.All"
 EXPECTED = {
     SDK: set(),
     f"{SDK}.Streaming": {SDK} | TRANSPORTS,
     f"{SDK}.Codecs": CODECS,
-    f"{SDK}.VisualSources": {SDK},
-    **{package: {SDK} for package in CODECS | TRANSPORTS},
+    SCREENS: {SDK, PAG, LOTTIE},
+    **{package: {SDK} for package in CODECS | TRANSPORTS | {PAG, LOTTIE}},
 }
 TARGETS = {"net10.0", "net10.0-windows7.0"}
 
@@ -47,7 +50,7 @@ def check(package, version, archive, release=False):
     if package == SDK:
         shader_notice = ROOT / "Mixer/Graphics/Vulkan/Shaders/HaishinKit.kt.LICENSE"
         require(archive.read("licenses/HaishinKit.kt.LICENSE") == shader_notice.read_bytes(), "wrong Kotlin notice")
-    if package == "HaishinKit.VisualSources":
+    if package == SCREENS:
         notice = (ROOT / "Mixer/Screens/Lottie/Assets/lottie-web.LICENSE").read_bytes()
         for path in ("licenses/", "contentFiles/any/any/"):
             require(archive.read(path + "lottie-web.LICENSE") == notice, "wrong Lottie notice")
@@ -61,8 +64,8 @@ def check(package, version, archive, release=False):
         allowed.update(f"lib/{tfm}/{assembly}.{ext}" for tfm in TARGETS for ext in ("xml", "dll"))
         if package == SDK:
             allowed.add("licenses/HaishinKit.kt.LICENSE")
-        if package == "HaishinKit.VisualSources":
-            allowed.update({"buildTransitive/net10.0-windows7.0/HaishinKit.VisualSources.targets",
+        if package == SCREENS:
+            allowed.update({f"buildTransitive/net10.0-windows7.0/{SCREENS}.targets",
                             "contentFiles/any/any/lottie-web.LICENSE", "licenses/lottie-web.LICENSE"})
         names = archive.namelist()
         require(len(names) == len(allowed) and set(names) == allowed,
@@ -74,6 +77,14 @@ def check(package, version, archive, release=False):
         tfm = group.get("targetFramework")
         deps = {d.get("id"): d.get("version") for d in group if d.get("id").startswith(SDK)}
         require(deps == dict.fromkeys(EXPECTED[package], version), f"unexpected {tfm} dependencies {deps}")
+        if package in (PAG, LOTTIE):
+            external = {d.get("id") for d in group} - {SDK}
+            expected = set()
+            if package == LOTTIE:
+                expected.add("SkiaSharp.Skottie")
+                if tfm == "net10.0":
+                    expected.add("SkiaSharp.NativeAssets.Linux")
+            require(external == expected, f"unexpected {tfm} animation dependencies {external}")
         if release and package == SDK:
             require(any(d.get("id") == "Silk.NET.Vulkan" for d in group), f"missing Vulkan on {tfm}")
         path = f"lib/{tfm}/{assembly}"

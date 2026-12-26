@@ -1,14 +1,12 @@
 using System.IO;
+using System.Buffers;
 using System.Buffers.Binary;
 using HaishinKit.Playback;
-#if WINDOWS
-using HaishinKit.Codecs.MediaFoundation;
-#endif
 using HaishinKit.Codecs;
 
 namespace HaishinKit.Streaming.Rtmp;
 
-internal sealed class RtmpMediaDecoder(DecodedMediaPlayback playback, Action<byte, int>? countMedia = null,
+internal sealed partial class RtmpMediaDecoder(DecodedMediaPlayback playback, Action<byte, int>? countMedia = null,
     VideoCodecRegistry? videoCodecs = null, bool hlg = false, bool useVulkanAv1 = false) : IDisposable
 {
     /// <summary>Video track to decode. Zero selects the default, including untagged video.</summary>
@@ -17,407 +15,235 @@ internal sealed class RtmpMediaDecoder(DecodedMediaPlayback playback, Action<byt
     /// <summary>Audio track to decode. Zero selects the default, including untagged audio.</summary>
     public byte AudioTrackId { get; init; }
 
-#if WINDOWS
-    private readonly MediaFoundationAudioDecoder audioDecoder = new(playback);
-#else
-    private readonly AacPlayback audioDecoder = new(playback);
-#endif
-    private bool aacConfigured;
-    private IVideoDecoder? avc;
-    private IVideoDecoder? hevc;
-    private string? enhancedCodec;
-    private byte[] enhancedConfiguration = [];
-    private byte[] configuration = [];
-    private byte[] avcRecord = [];
+    private RtmpAudioPlayback audio = new(playback);
+    private IVideoDecoder? video;
+    private VideoStreamCodec videoCodec;
+    private byte[]? videoConfiguration;
+    private byte[] parameterSets = [];
+    private int completeHevcSetMask;
+    private byte[]?[]? earlyHevcSets;
+    private ArrayBufferWriter<byte>? earlyAv1Obus;
+    private MemoryStream? spareAnnexB;
+    private MediaStamp? lastPictureDts;
     private int lengthSize;
     private bool needsKeyframe = true;
     private uint? origin;
     private long sourceMilliseconds;
     private (bool FullRange, bool Bt709)? vp8Color;
-    private IVideoDecoder? enhancedVideo;
-    private AudioCodec? opus;
-    private byte[] opusConfiguration = [];
-    private int opusPreSkip;
-    private float opusGain;
-#if WINDOWS
-    private IVideoDecoder? hlgDecoder;
-    private byte[] hlgConfiguration = [];
-#endif
 
-    // SequenceEnd and new sequence headers may drain asynchronous GPU decoders.
+    // SequenceEnd and sequence changes may drain asynchronous GPU decoders.
     internal CancellationToken Cancellation { get; init; }
     internal Action<byte, uint, ReadOnlySpan<byte>>? AggregateData { get; init; }
     internal Action<bool, uint, int>? TimestampReceived { get; init; }
     internal Action<RtmpColorInfo?, uint, int>? ColorInfoChanged { get; init; }
     private readonly record struct MediaStamp(uint Milliseconds, int Nanoseconds);
 
-    public void Push(RtmpChunks.Message message)
-    {
-        // Aggregate messages carry FLV sub-tags with timestamps relative to the first tag.
-        if (message.Type == 22)
-        {
-            Span<byte> data = message.Payload;
-            uint? first = null;
-            while (!data.IsEmpty)
-            {
-                if (data.Length < 15)
-                    throw new InvalidDataException("Incomplete RTMP aggregate tag.");
-                int size = RtmpChunks.Read24(data[1..]);
-                if (size > data.Length - 15 || BinaryPrimitives.ReadUInt32BigEndian(data[(11 + size)..]) != 11 + size)
-                    throw new InvalidDataException("Invalid RTMP aggregate tag.");
-                uint stamp = (uint)RtmpChunks.Read24(data[4..]) | (uint)data[7] << 24;
-                first ??= stamp;
-                uint timestamp = unchecked(message.Timestamp + stamp - first.Value);
-                if (data[0] is 18 or 15)
-                    AggregateData?.Invoke(data[0], timestamp, data.Slice(11, size));
-                else
-                    Decode(data[0], timestamp, data.Slice(11, size));
-                data = data[(15 + size)..];
-            }
-        }
-        else
-            Decode(message.Type, message.Timestamp, message.Payload);
-    }
+    private RtmpMediaTagReader? tagReader;
+
+    public void Push(RtmpChunks.Message message) => Decode(message.Type, message.Timestamp, message.Payload);
+
+    internal void PushPlayback(RtmpChunks.PlaybackMessage message) => Decode(message.Type, message.Timestamp, message.Payload.Span);
 
     private void Decode(byte type, uint stamp, Span<byte> data)
     {
-        countMedia?.Invoke(type, data.Length);
-        byte selected = type == 9 ? VideoTrackId : AudioTrackId;
-        if (data.IsEmpty || !(type == 8 && data[0] >> 4 == 9 || type == 9 && (data[0] & 0x80) != 0))
+        tagReader ??= new RtmpMediaTagReader(DecodePayload, countMedia)
         {
-            if (selected == 0) DecodePayload(type, new(stamp, 0), data);
-            return;
-        }
-
-        int? nanos = null;
-        int cursor = (data[0] & 15) == 7 ? RtmpModEx.Read(data, out nanos) : 0;
-        int multitrack = type == 9 ? RtmpMultitrack.Video : RtmpMultitrack.Audio;
-        if ((data[cursor] & 15) == multitrack)
-        {
-            DecodeTracks(type, stamp, nanos, data[0], data[cursor..], selected, multitrack);
-            return;
-        }
-
-        if (selected != 0) return;
-        if (nanos.HasValue)
-            TimestampReceived?.Invoke(type == 9, stamp, nanos.Value);
-        // Remove the ModEx prefix for synchronous decoding, then restore the wire data.
-        byte control = data[cursor];
-        data[cursor] = (byte)((data[0] & 0xf0) | (control & 15));
-        try { DecodePayload(type, new(stamp, nanos ?? 0), data[cursor..]); }
-        finally { data[cursor] = control; }
+            VideoTrackId = VideoTrackId,
+            AudioTrackId = AudioTrackId,
+            AggregateData = AggregateData,
+            TimestampReceived = TimestampReceived
+        };
+        tagReader.Read(type, stamp, data);
     }
 
-    private void DecodeTracks(byte type, uint stamp, int? nanos, byte outer, Span<byte> data, byte selected, int multitrack)
+    private void DecodePayload(byte type, uint milliseconds, int nanoseconds, ReadOnlySpan<byte> data)
     {
-        if (data.Length < 7)
-            throw new InvalidDataException("Incomplete RTMP multitrack header.");
-        int mode = data[1] >> 4;
-        int packet = data[1] & 15;
-        if (mode > 2 || packet == multitrack || packet == 7)
-            throw new InvalidDataException("Invalid RTMP multitrack mode or nested packet type.");
-
-        // OneTrack and ManyTracks share one FourCC. ManyTracksManyCodecs repeats
-        // the FourCC before each track ID. Only OneTrack omits the 24-bit size.
-        uint codec = BinaryPrimitives.ReadUInt32BigEndian(data[2..]);
-        int cursor = mode == 2 ? 2 : 6;
-        Span<byte> original = stackalloc byte[5];
-        do
-        {
-            if (mode == 2)
-            {
-                if (data.Length - cursor < 4)
-                    throw new InvalidDataException("Incomplete RTMP track FourCC.");
-                codec = BinaryPrimitives.ReadUInt32BigEndian(data[cursor..]);
-                cursor += 4;
-            }
-            if (data.Length - cursor < (mode == 0 ? 1 : 4))
-                throw new InvalidDataException("Incomplete RTMP track header.");
-            byte id = data[cursor++];
-            int size = data.Length - cursor;
-            if (mode != 0)
-            {
-                size = RtmpChunks.Read24(data[cursor..]);
-                cursor += 3;
-                if (size > data.Length - cursor)
-                    throw new InvalidDataException("Incomplete RTMP track payload.");
-            }
-            if (id == selected)
-            {
-                if (nanos.HasValue) TimestampReceived?.Invoke(type == 9, stamp, nanos.Value);
-                // Reuse the five bytes immediately before the payload for the
-                // ordinary enhanced tag header. Never copy the compressed picture.
-                Span<byte> tag = data.Slice(cursor - 5, 5 + size);
-                tag[..5].CopyTo(original);
-                tag[0] = (byte)((outer & 0xf0) | packet);
-                BinaryPrimitives.WriteUInt32BigEndian(tag[1..], codec);
-                try { DecodePayload(type, new(stamp, nanos ?? 0), tag); }
-                finally { original.CopyTo(tag); }
-            }
-            cursor += size;
-        } while (cursor < data.Length);
-    }
-
-    private void DecodePayload(byte type, MediaStamp stamp, ReadOnlySpan<byte> data)
-    {
+        var stamp = new MediaStamp(milliseconds, nanoseconds);
         if (type == 8 && data.Length >= 2)
-        {
-            bool enhanced = data[0] >> 4 == 9;
-            if (enhanced && (data.Length < 5 || !data[1..5].SequenceEqual("mp4a"u8)))
-            {
-                DecodeOpus(data, stamp);
-                return;
-            }
-            if (opus is not null)
-                throw new NotSupportedException("RTMP audio codec changed during playback.");
-            if (!enhanced && data[0] >> 4 != 10)
-                throw new NotSupportedException("RTMP input requires AAC-LC.");
-            int packetType = enhanced ? data[0] & 15 : data[1];
-            data = data[(enhanced ? 5 : 2)..];
-            if (packetType == 0)
-            {
-                // Some remuxers emit a placeholder before the actual AudioSpecificConfig.
-                if (data.IsEmpty)
-                    return;
-                if (data.Length < 2 || data[0] >> 3 != 2 || (data[1] & 4) != 0)
-                    throw new NotSupportedException("RTMP input requires AAC-LC with 1024 samples per frame.");
-#if WINDOWS
-                int rate = MediaFoundationAudioDecoder.AacSampleRate((data[0] & 7) << 1 | data[1] >> 7);
-                audioDecoder.ConfigureAac(rate, data[1] >> 3 & 15);
-#else
-                audioDecoder.Configure(data);
-#endif
-                aacConfigured = true;
-            }
-            else if (packetType == 1 && aacConfigured && !data.IsEmpty)
-                audioDecoder.DecodeAac(data, Timestamp(stamp));
-            else if (enhanced && packetType == 2)
-                aacConfigured = false;
-        }
+            audio.Push(data, stamp, this);
         else if (type == 9 && data.Length >= 5)
         {
+            if (Cancellation.IsCancellationRequested)
+            {
+                playback.DiscardRetainedAudio();
+                Cancellation.ThrowIfCancellationRequested();
+            }
             if ((data[0] & 0x8f) == 0x84)
             {
                 if (RtmpVideoMetadata.TryDecode(data, out var info))
                     ColorInfoChanged?.Invoke(info, stamp.Milliseconds, stamp.Nanoseconds);
                 return;
             }
-            if (!hlg && (data[0] & 0x80) != 0 && data[1..5].SequenceEqual("avc1"u8))
-            {
-                if (enhancedCodec is not null)
-                    throw new NotSupportedException("RTMP video codec changed during playback.");
-                int packetType = data[0] & 15;
-                bool key = (data[0] & 0x70) == 0x10;
-                data = data[5..];
-                int offset = 0;
-                if (packetType == 1)
-                {
-                    if (data.Length < 3) throw new InvalidDataException("Incomplete AVC composition time.");
-                    offset = ReadCompositionOffset(data);
-                    data = data[3..];
-                }
-                DecodeAvc(packetType, key, offset, data, stamp);
-                return;
-            }
-#if WINDOWS
-            if (hlg)
-            {
-                if ((data[0] & 0x80) != 0 && (data[1..5].SequenceEqual("av01"u8) ||
-                    data[1..5].SequenceEqual("hvc1"u8) && PlaybackCodecs.HlgFactory(VideoStreamCodec.HevcAnnexB) != null))
-                {
-                    if (hlgConfiguration.Length != 0)
-                        throw new NotSupportedException("RTMP HLG video codec changed during playback.");
-                    DecodeEnhancedVideo(data, stamp);
-                }
-                else
-                {
-                    if (enhancedCodec is not null)
-                        throw new NotSupportedException("RTMP HLG video codec changed during playback.");
-                    DecodeHlgVideo(data, stamp);
-                }
-                return;
-            }
-            if ((data[0] & 0x80) != 0)
-            {
-                DecodeEnhancedVideo(data, stamp);
-                return;
-            }
-            if (enhancedCodec is not null)
-                throw new NotSupportedException("RTMP video codec changed during playback.");
-#else
-            if ((data[0] & 0x80) != 0)
-            {
-                bool vpx = !hlg && (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()) &&
-                    (data[1..5].SequenceEqual("vp08"u8) || data[1..5].SequenceEqual("vp09"u8));
-                if (!data[1..5].SequenceEqual("hvc1"u8) && !data[1..5].SequenceEqual("av01"u8) && !vpx)
-                    throw new NotSupportedException("This Enhanced RTMP video format is unavailable on the portable target.");
-                DecodeEnhancedVideo(data, stamp);
-                return;
-            }
-            if (hlg) throw new NotSupportedException("HLG playback requires Enhanced RTMP HEVC or AV1.");
-            if (enhancedCodec is not null)
-                throw new NotSupportedException("RTMP video codec changed during playback.");
+            DecodeVideo(data, stamp);
+        }
+    }
+
+    private VideoStreamCodec ReadEnhancedVideoCodec(ReadOnlySpan<byte> fourCc) => fourCc switch
+    {
+        var cc when cc.SequenceEqual("hvc1"u8) => VideoStreamCodec.HevcAnnexB,
+        var cc when cc.SequenceEqual("av01"u8) => VideoStreamCodec.Av1,
+        _ when hlg => throw new NotSupportedException("HLG playback requires Enhanced RTMP HEVC Main10 or AV1 Main10."),
+        var cc when cc.SequenceEqual("avc1"u8) => VideoStreamCodec.H264AnnexB,
+#if !WINDOWS
+        _ when !OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS() =>
+            throw new NotSupportedException("This Enhanced RTMP video format is unavailable on the portable target."),
 #endif
-            if ((data[0] & 15) != 7)
-                throw new NotSupportedException("RTMP input requires H.264.");
-            if (data[1] <= 2)
-                DecodeAvc(data[1], data[0] >> 4 == 1, ReadCompositionOffset(data[2..]), data[5..], stamp);
-        }
-    }
+        var cc when cc.SequenceEqual("vp08"u8) => VideoStreamCodec.Vp8,
+        var cc when cc.SequenceEqual("vp09"u8) => VideoStreamCodec.Vp9,
+        _ => throw new NotSupportedException("Unsupported Enhanced RTMP video FourCC.")
+    };
 
-    private void DecodeOpus(ReadOnlySpan<byte> data, MediaStamp stamp)
+    private void DecodeVideo(ReadOnlySpan<byte> data, MediaStamp stamp)
     {
-        if (data.Length < 5 || !data[1..5].SequenceEqual("Opus"u8))
-            throw new NotSupportedException("Unsupported Enhanced RTMP audio format.");
-        if (aacConfigured)
-            throw new NotSupportedException("RTMP audio codec changed during playback.");
-        int packetType = data[0] & 15;
-        data = data[5..];
-        if (packetType == 0)
+        bool keyframe = (data[0] & 0x70) == 0x10;
+        VideoStreamCodec codec;
+        int packetType;
+        if ((data[0] & 0x80) != 0)
         {
-            if (data.SequenceEqual(opusConfiguration) && opus is not null)
-                return;
-            if (data.Length < 19 || !data.StartsWith("OpusHead"u8) ||
-                data[8] is < 1 or > 15 || data[9] is not (1 or 2) || data[18] != 0)
-                throw new InvalidDataException("Expected a mono or stereo OpusHead with channel mapping family zero.");
-            opus?.Dispose();
-            opus = null;
-            opus = AudioCodec.CreateOpusPlaybackDecoder();
-            opusConfiguration = data.ToArray();
-            opusPreSkip = BinaryPrimitives.ReadUInt16LittleEndian(data[10..]);
-            opusGain = MathF.Pow(10, BinaryPrimitives.ReadInt16LittleEndian(data[16..]) / 5120f);
+            packetType = data[0] & 15;
+            if (packetType > 3) return;
+            codec = ReadEnhancedVideoCodec(data[1..5]);
+            data = data[5..];
         }
-        else if (packetType == 2)
+        else
         {
-            opus?.Dispose();
-            opus = null;
+            if (hlg) throw new NotSupportedException("HLG playback requires Enhanced RTMP HEVC or AV1.");
+            if ((data[0] & 15) != 7) throw new NotSupportedException("RTMP input requires H.264.");
+            codec = VideoStreamCodec.H264AnnexB;
+            packetType = data[1];
+            if (packetType > 2) return;
+            // Only coded frames use the signed composition offset in a classic AVC header.
+            data = packetType == 1 ? data[2..] : data[5..];
         }
-        else if (packetType == 1 && opus is not null &&
-            opus.Decode(data, out var observedPcm, out int observedChannels) is { } pcm)
+        if (videoConfiguration is not null && codec != videoCodec)
         {
-            TimeSpan pts = Timestamp(stamp);
-            playback.ObserveDecoderAudio(pts, observedPcm, 48000, observedChannels);
-            int skip = Math.Min(opusPreSkip, pcm.Length / 2);
-            opusPreSkip -= skip;
-            if (skip * 2 == pcm.Length)
-                return;
-            if (skip != 0)
-                pcm = pcm[(skip * 2)..];
-            if (opusGain != 1)
-                for (int i = 0; i < pcm.Length; i++)
-                    pcm[i] = (short)Math.Clamp(MathF.Round(pcm[i] * opusGain), short.MinValue, short.MaxValue);
-            playback.AddAudio(pts + TimeSpan.FromTicks(skip * TimeSpan.TicksPerSecond / 48000), pcm);
-        }
-    }
-
-    private void DecodeEnhancedVideo(ReadOnlySpan<byte> data, MediaStamp stamp)
-    {
-        int packetType = data[0] & 15;
-        if (packetType is not (0 or 1 or 2 or 3))
-            return;
-        bool keyframe = ((data[0] >> 4) & 7) == 1;
-        string codec = data[1..5] switch
-        {
-            var cc when cc.SequenceEqual("hvc1"u8) => "hvc1",
-            var cc when cc.SequenceEqual("vp08"u8) => "vp08",
-            var cc when cc.SequenceEqual("vp09"u8) => "vp09",
-            var cc when cc.SequenceEqual("av01"u8) => "av01",
-            _ => throw new NotSupportedException("Unsupported Enhanced RTMP video FourCC.")
-        };
-        data = data[5..];
-        if (packetType == 0)
-        {
-            // An encoder can emit an empty SequenceStart before it has codec extradata.
-            if (data.IsEmpty)
-                return;
-            if (avcRecord.Length != 0 || (enhancedCodec is not null && codec != enhancedCodec))
+            if (hlg || codec == VideoStreamCodec.H264AnnexB || (packetType == 0 && !data.IsEmpty))
                 throw new NotSupportedException("RTMP video codec changed during playback.");
-            if (enhancedCodec == codec && data.SequenceEqual(enhancedConfiguration))
-                return;
-            (bool FullRange, bool Bt709)? nextVp8Color = null;
-            if (codec == "hvc1")
-                ReadHevcConfiguration(data);
-            else if (codec == "av01")
-            {
-                if (data.Length < 4 || data[0] != 0x81)
-                    throw new InvalidDataException("Invalid AV1 decoder configuration.");
-                // In HLG mode, the native decoder validates the decoded bitstream rather than container hints.
-
-            }
-            else
-            {
-                ReadOnlySpan<byte> vpConfig = ReadVpConfiguration(data);
-                if (codec == "vp08")
-                {
-                    if (vpConfig[5] is not (1 or 2 or 5 or 6))
-                        throw new NotSupportedException("VP8 scene video requires a BT.601, BT.709, or unspecified color matrix.");
-                    nextVp8Color = ((vpConfig[2] & 1) != 0, vpConfig[5] == 1);
-                }
-            }
-            // A new sequence can replace HEVC parameters without a SequenceEnd.
-            hevc?.Drain(Cancellation);
-            enhancedVideo?.Drain(Cancellation);
-            ResetEnhancedVideo();
-            vp8Color = nextVp8Color;
-            enhancedConfiguration = data.ToArray();
-            enhancedCodec = codec;
             return;
         }
-        if (codec != enhancedCodec)
+        if (packetType == 0)
+        {
+            if (!data.IsEmpty && !data.SequenceEqual(videoConfiguration))
+                ConfigureVideo(codec, data);
+            return;
+        }
+        if (codec == VideoStreamCodec.H264AnnexB && packetType == 1 && data.Length < 3)
+            throw new InvalidDataException("Incomplete AVC composition time.");
+        if (videoConfiguration is null)
             return;
         if (packetType == 2)
         {
-            hevc?.Drain(Cancellation);
-            enhancedVideo?.Drain(Cancellation);
-            ResetEnhancedVideo();
-            enhancedCodec = null;
-            enhancedConfiguration = [];
+            EndSequence();
             return;
         }
         if (data.IsEmpty || (needsKeyframe && !keyframe))
             return;
-
-        TimeSpan dts = Timestamp(stamp);
-        if (codec == "hvc1")
+        if (codec is VideoStreamCodec.H264AnnexB or VideoStreamCodec.HevcAnnexB)
         {
             int offset = 0;
             if (packetType == 1)
             {
-                if (data.Length <= 3)
+                if (codec == VideoStreamCodec.HevcAnnexB && data.Length <= 3)
                     throw new InvalidDataException("Incomplete HEVC coded frame.");
                 offset = ReadCompositionOffset(data);
                 data = data[3..];
             }
-            using var annexB = ReadLengthPrefixedPicture(data, needsKeyframe ? configuration : []);
-            hevc ??= hlg ? PlaybackCodecs.CreateHlgDecoder(VideoStreamCodec.HevcAnnexB, QueueHlgVideo)
-                : PlaybackCodecs.CreateDecoder(VideoStreamCodec.HevcAnnexB, playback.QueueVideo);
-            hevc.Push(annexB.GetBuffer().AsSpan(0, (int)annexB.Length), dts + TimeSpan.FromMilliseconds(offset), dts);
+            if (!data.IsEmpty) DecodeAnnexB(data, stamp, offset);
+            return;
         }
-        else
+
+        bool hasPicture = codec != VideoStreamCodec.Av1 || !Av1Obu.IsAuxiliary(data);
+        if (needsKeyframe && !hasPicture)
         {
-            var format = codec switch { "vp08" => VideoStreamCodec.Vp8, "vp09" => VideoStreamCodec.Vp9, _ => VideoStreamCodec.Av1 };
-            if (hlg)
-                enhancedVideo ??= CreateHlgAv1();
-            else if (codec == "av01" && useVulkanAv1)
-                enhancedVideo ??= new Codecs.VulkanVideo.VulkanAv1DecoderFactory().Create(format, QueueEnhancedVideo);
-            if (enhancedVideo is null)
-            {
-                enhancedVideo = PlaybackCodecs.CreateDecoder(format, QueueEnhancedVideo);
-                // VP9 signals color in the bitstream. VP8 uses the container's vpcC.
-                if (enhancedVideo is IRtmpPlaybackDecoder vpx)
-                    vpx.RtmpPlayback = true;
-            }
-            // HLG format validation uses the decoded bitstream, including the in-band sequence header.
-            if (codec == "av01" && needsKeyframe && enhancedConfiguration.Length > 4)
-                data = (byte[])[.. enhancedConfiguration.AsSpan(4), .. data];
-            enhancedVideo.Push(data, dts);
+            // Some senders split the AV1 sequence header and metadata from the picture.
+            Av1Obu.Append(ref earlyAv1Obus, data);
+            return;
         }
+        TimeSpan dts = PictureDts(stamp, 0);
+        if (hlg)
+            video ??= CreateHlgDecoder(VideoStreamCodec.Av1);
+        else if (codec == VideoStreamCodec.Av1)
+            video ??= useVulkanAv1
+                ? new Codecs.VulkanVideo.VulkanAv1DecoderFactory().Create(codec, QueueEnhancedVideo)
+                : PlaybackCodecs.CreateDecoder(codec, playback.QueueVideo);
+        else if (video is null)
+        {
+            // Commit vpcC only after any delayed VP8 pictures used the old colors.
+            if (codec == VideoStreamCodec.Vp8)
+            {
+                var vpConfig = ReadVpConfiguration(videoConfiguration);
+                vp8Color = ((vpConfig[2] & 1) != 0, vpConfig[5] == 1);
+            }
+            else vp8Color = null;
+            video = PlaybackCodecs.CreateDecoder(codec, QueueEnhancedVideo, null, out var registration);
+            if (video is IRtmpPlaybackDecoder vpx)
+            {
+                vpx.RtmpPlayback = true;
+                // An application factory can return libvpx with a wrapped or multicast callback.
+                if (registration is null)
+                {
+                    try { BindVpxOutput(vpx); }
+                    catch (MissingMethodException) { } // Older base assemblies keep QueueEnhancedVideo.
+                }
+            }
+        }
+        // HLG format validation uses the decoded bitstream, including the in-band sequence header.
+        if (codec == VideoStreamCodec.Av1 && needsKeyframe && (videoConfiguration.Length > 4 || earlyAv1Obus != null))
+        {
+            var prefix = earlyAv1Obus is null ? default : earlyAv1Obus.WrittenSpan;
+            data = (byte[])[.. videoConfiguration.AsSpan(4), .. prefix, .. data];
+            earlyAv1Obus = null;
+        }
+        playback.PushVideo(video, data, dts, null, Cancellation);
+        if (hasPicture) lastPictureDts = stamp;
         needsKeyframe = false;
     }
 
-    private IVideoDecoder CreateHlgAv1() => useVulkanAv1
-        ? new Codecs.VulkanVideo.VulkanAv1DecoderFactory(hlg: true).Create(VideoStreamCodec.Av1, QueueHlgVideo)
-        : PlaybackCodecs.CreateHlgDecoder(VideoStreamCodec.Av1, QueueHlgVideo);
+    // Resolve the optional base method before any pictures can be delivered.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private void BindVpxOutput(IRtmpPlaybackDecoder decoder) => decoder.BindRtmpOutput(playback, vp8Color);
+
+    private IVideoDecoder CreateHlgDecoder(VideoStreamCodec codec)
+    {
+        VideoDecoderOutput output;
+        try { output = BindHlgOutput(); }
+        catch (MissingMethodException) { output = QueueHlgVideo; } // Older base SDK.
+        return useVulkanAv1 && codec == VideoStreamCodec.Av1
+            ? new Codecs.VulkanVideo.VulkanAv1DecoderFactory(hlg: true).Create(codec, output)
+            : PlaybackCodecs.CreateHlgDecoder(codec, output);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private VideoDecoderOutput BindHlgOutput() => playback.QueueHlgVideo;
+
+    private void ConfigureVideo(VideoStreamCodec codec, ReadOnlySpan<byte> data)
+    {
+        if (codec is VideoStreamCodec.H264AnnexB or VideoStreamCodec.HevcAnnexB)
+        {
+            // Validate the whole record before changing the active NAL framing.
+            if (codec == VideoStreamCodec.HevcAnnexB)
+                ReadHevcConfiguration(data);
+            else
+                (lengthSize, parameterSets) = LengthPrefixedNal.ReadAvcConfiguration(data, requireValidSets: true);
+        }
+        else if (codec == VideoStreamCodec.Av1)
+        {
+            if (data.Length < 4 || data[0] != 0x81)
+                throw new InvalidDataException("Invalid AV1 decoder configuration.");
+            earlyAv1Obus = null;
+        }
+        else
+        {
+            var vpConfig = ReadVpConfiguration(data);
+            if (codec == VideoStreamCodec.Vp8 && vpConfig[5] is not (1 or 2 or 5 or 6))
+                throw new NotSupportedException("VP8 scene video requires a BT.601, BT.709, or unspecified color matrix.");
+        }
+        if (videoCodec != codec) lastPictureDts = null;
+        if (lastPictureDts.HasValue) playback.BeginAudioRetention();
+        videoCodec = codec;
+        videoConfiguration = data.ToArray();
+        needsKeyframe = true;
+    }
 
     private static ReadOnlySpan<byte> ReadVpConfiguration(ReadOnlySpan<byte> data)
     {
@@ -429,57 +255,6 @@ internal sealed class RtmpMediaDecoder(DecodedMediaPlayback playback, Action<byt
             throw new InvalidDataException("Invalid VP decoder configuration.");
         return data;
     }
-
-#if WINDOWS
-    private void DecodeHlgVideo(ReadOnlySpan<byte> data, MediaStamp stamp)
-    {
-        if ((data[0] & 0x80) == 0 || !data[1..5].SequenceEqual("hvc1"u8))
-            throw new NotSupportedException("HLG playback requires Enhanced RTMP HEVC Main10 or AV1 Main10.");
-
-        int packetType = data[0] & 15;
-        bool keyframe = ((data[0] >> 4) & 7) == 1;
-        data = data[5..];
-        if (packetType == 0)
-        {
-            if (data.IsEmpty || data.SequenceEqual(hlgConfiguration))
-                return;
-            if (hlgConfiguration.Length != 0)
-                throw new NotSupportedException("HEVC configuration changed during HLG playback.");
-            ReadHevcConfiguration(data);
-            hlgConfiguration = data.ToArray();
-            return;
-        }
-
-        if (packetType == 2)
-        {
-            hlgDecoder?.Drain(Cancellation);
-            hlgDecoder?.Dispose();
-            hlgDecoder = null;
-            hlgConfiguration = [];
-            needsKeyframe = true;
-            return;
-        }
-
-        if (packetType is not (1 or 3) || hlgConfiguration.Length == 0 || (needsKeyframe && !keyframe))
-            return;
-        int offset = 0;
-        if (packetType == 1)
-        {
-            if (data.Length <= 3)
-                throw new InvalidDataException("Incomplete HEVC coded frame.");
-            offset = RtmpChunks.Read24(data) << 8 >> 8;
-            data = data[3..];
-        }
-        if (data.IsEmpty)
-            return;
-        using var annexB = ReadLengthPrefixedPicture(data, needsKeyframe ? configuration : []);
-        TimeSpan dts = Timestamp(stamp);
-        hlgDecoder ??= PlaybackCodecs.CreateHlgDecoder(VideoStreamCodec.HevcAnnexB, QueueHlgVideo);
-        hlgDecoder.Push(annexB.GetBuffer().AsSpan(0, (int)annexB.Length), dts + TimeSpan.FromMilliseconds(offset), dts);
-        needsKeyframe = false;
-    }
-
-#endif
 
     private void ReadHevcConfiguration(ReadOnlySpan<byte> data)
     {
@@ -495,123 +270,185 @@ internal sealed class RtmpMediaDecoder(DecodedMediaPlayback playback, Action<byt
             throw new InvalidDataException("Invalid HEVC decoder configuration.");
         int nalLengthSize = (data[21] & 3) + 1;
         int arrays = data[22];
+        int complete = 0;
         data = data[23..];
         using var annexB = new MemoryStream();
         for (int i = 0; i < arrays; i++)
         {
             if (data.Length < 3)
                 throw new InvalidDataException("Incomplete HEVC parameter array.");
+            int type = data[0] & 63;
             int count = BinaryPrimitives.ReadUInt16BigEndian(data[1..]);
+            // array_completeness is per NAL type. An incomplete array can be
+            // supplemented by additional sets of the same type before the IDR.
+            if (type is >= 32 and <= 34 && count != 0 && (data[0] & 0x80) != 0)
+                complete |= 1 << (type - 32);
             data = data[3..];
             for (int j = 0; j < count; j++)
             {
-                if (data.Length < 2)
-                    throw new InvalidDataException("Incomplete HEVC parameter set.");
-                int length = BinaryPrimitives.ReadUInt16BigEndian(data);
-                data = data[2..];
-                WriteNal(annexB, ref data, length);
+                var unit = LengthPrefixedNal.Append(annexB, ref data, 2);
+                if (type < 32 || ReadHevcNalType(unit) != type)
+                    throw new InvalidDataException("Invalid HEVC configuration NAL type.");
             }
         }
-        configuration = annexB.ToArray();
+        if (!data.IsEmpty)
+            throw new InvalidDataException("Unexpected data after HEVC parameter arrays.");
+        // Only a fully validated, changed configuration supersedes in-band sets.
+        completeHevcSetMask = complete;
+        earlyHevcSets = null;
+        parameterSets = annexB.ToArray();
         lengthSize = nalLengthSize;
     }
 
-    private void ResetEnhancedVideo()
+    private void ReleaseVideo(bool drain)
     {
-        hevc?.Dispose();
-        hevc = null;
-        enhancedVideo?.Dispose();
-        enhancedVideo = null;
+        using var decoder = video;
+        video = null;
+        if (drain) playback.DrainVideo(decoder, Cancellation);
+    }
+
+    private void EndSequence()
+    {
+        videoConfiguration = null;
+        parameterSets = [];
+        earlyHevcSets = null;
+        earlyAv1Obus = null;
         needsKeyframe = true;
+        playback.DiscardRetainedAudio();
+        ReleaseVideo(drain: true);
     }
 
     internal void Drain(CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        avc?.Drain(cancellationToken);
-        hevc?.Drain(cancellationToken);
-#if WINDOWS
-        // EOF and closeStream can arrive without a video SequenceEnd. An explicit
-        // SequenceEnd already drained and cleared the default Main10 decoder.
-        hlgDecoder?.Drain(cancellationToken);
-#endif
-        enhancedVideo?.Drain(cancellationToken);
+        playback.DiscardRetainedAudio();
+        playback.DrainVideo(video, cancellationToken);
     }
 
-    private void ReadConfiguration(ReadOnlySpan<byte> data)
+    private void DecodeAnnexB(ReadOnlySpan<byte> data, MediaStamp stamp, int offset)
     {
-        if (data.SequenceEqual(avcRecord))
-            return;
-        if (data.Length < 7 || data[0] != 1)
-            throw new InvalidDataException("Invalid AVC decoder configuration.");
-        if (!needsKeyframe)
+        // Push borrows the bytes synchronously. A reentrant decoder callback must
+        // never overwrite the access unit still being consumed.
+        var annexB = spareAnnexB ?? new MemoryStream();
+        spareAnnexB = null;
+        annexB.SetLength(0);
+        if (needsKeyframe) annexB.Write(parameterSets);
+        bool hasPicture = false;
+        while (!data.IsEmpty)
         {
-            avc?.Dispose();
-            avc = null;
-            playback.Clear();
+            var unit = LengthPrefixedNal.Append(annexB, ref data, lengthSize);
+            hasPicture |= videoCodec == VideoStreamCodec.HevcAnnexB
+                ? ReadHevcNalType(unit) <= 31
+                : (unit[0] & 0x9f) is >= 1 and <= 5 or 19 or 20 or 21;
         }
-        needsKeyframe = true;
-        avcRecord = data.ToArray();
-        lengthSize = (data[4] & 3) + 1;
-        int sps = data[5] & 31;
-        data = data[6..];
-        using var annexB = new MemoryStream();
-        for (int group = 0, count = sps; group < 2; group++)
-        {
-            for (int i = 0; i < count; i++)
-            {
-                if (data.Length < 2)
-                    throw new InvalidDataException("Incomplete AVC parameter set.");
-                int length = BinaryPrimitives.ReadUInt16BigEndian(data);
-                data = data[2..];
-                WriteNal(annexB, ref data, length);
-            }
-            if (group == 0)
-            {
-                if (data.IsEmpty)
-                    throw new InvalidDataException("Missing AVC picture parameter sets.");
-                count = data[0];
-                data = data[1..];
-            }
-        }
-        configuration = annexB.ToArray();
-    }
-
-    private void DecodeAvc(int packetType, bool keyframe, int offset, ReadOnlySpan<byte> data, MediaStamp stamp)
-    {
-        if (packetType == 0)
-        {
-            ReadConfiguration(data);
-            return;
-        }
-        if (lengthSize == 0) return;
-        if (packetType == 2)
-        {
-            avc?.Drain(Cancellation);
-            avc?.Reset();
-            avcRecord = [];
-            lengthSize = 0;
-            needsKeyframe = true;
-            return;
-        }
-        if (packetType is not (1 or 3) || needsKeyframe && !keyframe)
-            return;
-
-        using var annexB = ReadLengthPrefixedPicture(data, needsKeyframe ? configuration : []);
-        if (annexB.Length == 0)
-            return;
-        TimeSpan dts = Timestamp(stamp);
+        ReadOnlyMemory<byte> accessUnit = annexB.GetBuffer().AsMemory(0, (int)annexB.Length);
+        if (needsKeyframe && videoCodec == VideoStreamCodec.HevcAnnexB)
+            accessUnit = SupplyHevcSets(accessUnit, hasPicture);
+        if (needsKeyframe && !hasPicture) return;
+        TimeSpan dts = PictureDts(stamp, offset);
         TimeSpan pts = dts + TimeSpan.FromMilliseconds(offset);
-        var accessUnit = annexB.GetBuffer().AsSpan(0, (int)annexB.Length);
-        avc ??= PlaybackCodecs.CreateDecoder(VideoStreamCodec.H264AnnexB, playback.QueueVideo);
-        avc.Push(accessUnit, pts, dts);
+        video ??= hlg ? CreateHlgDecoder(videoCodec)
+            : PlaybackCodecs.CreateDecoder(videoCodec, playback.QueueVideo);
+        playback.PushVideo(video, accessUnit.Span, pts, dts, Cancellation);
+        if (annexB.Capacity <= 256 * 1024) spareAnnexB = annexB;
+        // Keep forwarding standalone SEI and parameter sets without advancing picture time.
+        if (hasPicture) lastPictureDts = stamp;
         needsKeyframe = false;
+    }
+
+    private TimeSpan PictureDts(MediaStamp stamp, int offset)
+    {
+        if (needsKeyframe && lastPictureDts is { } previous)
+        {
+            // A header can carry a placeholder timestamp. Compare only picture
+            // DTS on this track, allowing the 32-bit millisecond clock to wrap.
+            int delta = unchecked((int)(stamp.Milliseconds - previous.Milliseconds));
+            bool reset = delta < 0 || (delta == 0 && stamp.Nanoseconds < previous.Nanoseconds);
+            try
+            {
+                ReleaseVideo(drain: !reset);
+                Cancellation.ThrowIfCancellationRequested();
+                if (reset)
+                {
+                    // Timestamp anchors to whole milliseconds, leaving ModEx fractions in each PTS.
+                    int shift = unchecked((int)(stamp.Milliseconds - origin.GetValueOrDefault()));
+                    var firstPts = TimeSpan.FromMilliseconds(offset) + TimeSpan.FromTicks(stamp.Nanoseconds / 100);
+                    ResetPlayback(TimeSpan.FromMilliseconds(shift), firstPts);
+                    origin = null;
+                }
+            }
+            finally
+            {
+                playback.DiscardRetainedAudio();
+            }
+        }
+        return Timestamp(stamp);
+    }
+
+    private void ResetPlayback(TimeSpan shift, TimeSpan firstPts)
+    {
+        if (firstPts > TimeSpan.Zero)
+        {
+            try
+            {
+                ResetWithPresentationTime(shift, firstPts);
+                return;
+            }
+            catch (MissingMethodException)
+            {
+                // A host loading a previous base assembly only supports DTS-based resets.
+            }
+        }
+        playback.ResetTimeline(shift);
+    }
+
+    // Resolve the new overload only inside the guarded call, never when JIT-compiling PictureDts.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private void ResetWithPresentationTime(TimeSpan shift, TimeSpan firstPts) =>
+        playback.ResetTimeline(shift, firstPts);
+
+    // Some senders split in-band VPS/SPS/PPS across tags before the first picture.
+    // Keep at most one of each, bounded by the 16-bit hvcC parameter length.
+    private ReadOnlyMemory<byte> SupplyHevcSets(ReadOnlyMemory<byte> accessUnit, bool hasPicture)
+    {
+        var payload = accessUnit[parameterSets.Length..];
+        if (!hasPicture)
+        {
+            foreach (var unit in AnnexB.Enumerate(payload))
+            {
+                int type = unit.Span[0] >> 1;
+                if (type is >= 32 and <= 34 && (completeHevcSetMask & (1 << (type - 32))) == 0 &&
+                    unit.Length <= ushort.MaxValue)
+                    (earlyHevcSets ??= new byte[3][])[type - 32] = unit.ToArray();
+            }
+            return accessUnit;
+        }
+
+        // Prefer the actual keyframe over earlier tags.
+        if (earlyHevcSets is not { } sets) return accessUnit;
+        earlyHevcSets = null;
+        foreach (var unit in AnnexB.Enumerate(payload))
+        {
+            int type = unit.Span[0] >> 1;
+            if (type is >= 32 and <= 34) sets[type - 32] = null;
+        }
+        if (sets is [null, null, null]) return accessUnit;
+        using var combined = new MemoryStream();
+        combined.Write(parameterSets);
+        foreach (var set in sets)
+        {
+            if (set == null) continue;
+            combined.Write([0, 0, 0, 1]);
+            combined.Write(set);
+        }
+        combined.Write(payload.Span);
+        return combined.GetBuffer().AsMemory(0, (int)combined.Length);
     }
 
     private VideoCodecRegistry PlaybackCodecs => videoCodecs ?? VideoCodecRegistry.Shared;
 
     private void QueueHlgVideo(HaishinKit.Mixer.Screens.ScreenFrame frame, TimeSpan position, TimeSpan duration)
     {
+        if (playback.VideoCancellation.IsCancellationRequested) return;
         long pixels = (long)frame.Width * frame.Height;
         if (frame.Format != HaishinKit.Mixer.Video.VideoLayerFormat.P010HlgBt2020 ||
             frame.Width <= 0 || frame.Height <= 0 || ((frame.Width | frame.Height) & 1) != 0 ||
@@ -622,8 +459,9 @@ internal sealed class RtmpMediaDecoder(DecodedMediaPlayback playback, Action<byt
 
     private void QueueEnhancedVideo(HaishinKit.Mixer.Screens.ScreenFrame frame, TimeSpan position, TimeSpan duration)
     {
+        if (playback.VideoCancellation.IsCancellationRequested) return;
         // VP8 color metadata lives in vpcC, rather than the compressed picture.
-        if (enhancedCodec == "vp08" && vp8Color is { } color && (color.FullRange || color.Bt709))
+        if (videoCodec == VideoStreamCodec.Vp8 && vp8Color is { } color && (color.FullRange || color.Bt709))
         {
             byte[] pixels = frame.Pixels.ToArray();
             HaishinKit.Mixer.Video.Nv12Color.ToLimitedBt601(pixels, frame.Width,
@@ -636,32 +474,14 @@ internal sealed class RtmpMediaDecoder(DecodedMediaPlayback playback, Action<byt
     private void QueueVideo(HaishinKit.Mixer.Screens.ScreenFrame frame, TimeSpan position, TimeSpan duration) =>
         playback.AddVideo(position, duration, frame);
 
-    private MemoryStream ReadLengthPrefixedPicture(ReadOnlySpan<byte> data, ReadOnlySpan<byte> prefix)
+    private static int ReadHevcNalType(ReadOnlySpan<byte> unit)
     {
-        var annexB = new MemoryStream();
-        annexB.Write(prefix);
-        while (!data.IsEmpty)
-        {
-            if (data.Length < lengthSize)
-                throw new InvalidDataException("Incomplete video NAL length.");
-            uint length = 0;
-            for (int i = 0; i < lengthSize; i++)
-                length = (length << 8) | data[i];
-            data = data[lengthSize..];
-            if (length > int.MaxValue)
-                throw new InvalidDataException("Invalid video NAL length.");
-            WriteNal(annexB, ref data, (int)length);
-        }
-        return annexB;
-    }
-
-    private static void WriteNal(Stream output, ref ReadOnlySpan<byte> data, int length)
-    {
-        if (length <= 0 || length > data.Length)
-            throw new InvalidDataException("Invalid video NAL length.");
-        output.Write([0, 0, 0, 1]);
-        output.Write(data[..length]);
-        data = data[length..];
+        if (unit.Length < 2 || (unit[0] & 0x80) != 0 || (unit[1] & 7) == 0)
+            throw new InvalidDataException("Invalid HEVC NAL header.");
+        int type = unit[0] >> 1;
+        if (type <= 34 && unit.Length == 2)
+            throw new InvalidDataException("Empty HEVC picture or parameter set.");
+        return type;
     }
 
     private TimeSpan Timestamp(MediaStamp time)
@@ -702,15 +522,14 @@ internal sealed class RtmpMediaDecoder(DecodedMediaPlayback playback, Action<byt
 
     public void Dispose()
     {
+        spareAnnexB = null;
+        earlyHevcSets = null;
+        earlyAv1Obus = null;
+        playback.DiscardRetainedAudio();
         playback.MapObserverTimestamp = null;
-        using (avc)
-        using (opus)
-        using (audioDecoder)
-#if WINDOWS
-        using (hlgDecoder)
-#endif
+        using (audio)
         {
-            ResetEnhancedVideo();
+            ReleaseVideo(drain: false);
         }
     }
 }

@@ -35,9 +35,9 @@ public sealed unsafe class DmaBufUploader : IDisposable
         fixed (byte* input = pixels)
         {
             var image = hk_va_surface_upload(pool, input, byteCount, out var layout);
-            if (DmaBufFrame.Validate(image, layout, out var uvObject)) return new DmaBufFrame(image, layout, uvObject);
-            image.Dispose();
-            throw VaapiDevice.Unavailable("The VA-API driver could not export a supported DRM PRIME layout.");
+            var frame = DmaBufFrame.TryAdopt(image, layout) ??
+                throw VaapiDevice.Unavailable("The VA-API driver could not export a supported DRM PRIME layout.");
+            return GpuVideoCounters.Uploaded(frame);
         }
     }
 

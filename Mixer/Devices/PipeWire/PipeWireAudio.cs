@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using HaishinKit.Mixer.Audio;
 
 namespace HaishinKit.Mixer.Devices;
 
@@ -17,6 +18,7 @@ public static class PipeWireAudio
     [DllImport("hkaudio")] private static extern void hk_audio_stop(nint stream);
     [DllImport("hkaudio")] private static extern void hk_audio_close(nint stream);
     [DllImport("hkaudio")] private static extern int hk_audio_transfer(nint stream, [In, Out] short[] pcm, int frames);
+    [DllImport("hkaudio")] private static extern int hk_audio_write(nint stream, [In] short[] pcm, int frames, int timeoutMs);
 
     private static bool Missing(Exception e) =>
         e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException;
@@ -25,36 +27,42 @@ public static class PipeWireAudio
     public static IReadOnlyList<MediaDevice> ListDevices()
     {
         if (!OperatingSystem.IsLinux()) return [];
+        try { return EnumerateDevices(); }
+        catch (Exception e) when (Missing(e) || e is IOException) { return []; }
+    }
+
+    internal static IReadOnlyList<MediaDevice> EnumerateDevices()
+    {
         var result = new List<MediaDevice>();
-        try
+        int ok = hk_audio_list((id, label, playback) =>
         {
-            int ok = hk_audio_list((id, label, playback) =>
-            {
-                if (!string.IsNullOrWhiteSpace(id))
-                    result.Add(new(id, label, playback != 0 ? MediaDeviceKind.Speaker : MediaDeviceKind.Microphone));
-            });
-            return ok != 0 ? result : [];
-        }
-        catch (Exception e) when (Missing(e)) { return []; }
+            if (!string.IsNullOrWhiteSpace(id))
+                result.Add(new(id, label, playback != 0 ? MediaDeviceKind.Speaker : MediaDeviceKind.Microphone));
+        });
+        return ok != 0 ? result : throw new IOException("PipeWire device discovery failed.");
     }
 
     /// <summary>Delivers a new array of 960 stereo frames (20 ms) per callback until cancellation.</summary>
-    public static void Read(string id, Action<short[]> receive, CancellationToken cancellation)
+    /// <remarks>If <paramref name="receive"/> throws an <see cref="IOException"/> during a requested
+    /// stop, the original exception reaches the caller.</remarks>
+    public static void Read(string id, Action<short[]> receive, CancellationToken cancellation) =>
+        Read(id, receive, cancellation, null, reuseBuffer: false);
+
+    internal static void Read(string id, Action<short[]> receive, CancellationToken cancellation, TimeProvider? clock,
+        bool reuseBuffer)
     {
         ArgumentNullException.ThrowIfNull(receive);
-        StreamAudio(id, false, cancellation, (stream, token) =>
+        StreamAudio(id, false, cancellation, (stream, notification) =>
         {
-            while (!token.IsCancellationRequested)
-            {
-                var pcm = new short[960 * 2];
-                if (hk_audio_transfer(stream, pcm, 960) == 0) return;
-                if (!token.IsCancellationRequested) receive(pcm);
-            }
+            MicrophoneTimeout.ReadBlocks(receive, cancellation, pcm => hk_audio_transfer(stream, pcm, pcm.Length / 2) != 0,
+                () => hk_audio_stop(stream), clock, notification.Token, reuseBuffer);
         });
     }
 
     /// <summary>Plays interleaved stereo blocks until cancellation. The provider must honor its token
     /// so cancellation or a device disconnect can interrupt a pending request.</summary>
+    /// <exception cref="IOException">The device disconnected or a timed write stalled for three
+    /// seconds. Older native bridges without hk_audio_write only support untimed transfers.</exception>
     public static void Play(string id, Func<CancellationToken, short[]> next, CancellationToken cancellation)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
@@ -67,29 +75,24 @@ public static class PipeWireAudio
     private static void PlayCore(string? id, Func<CancellationToken, short[]> next, CancellationToken cancellation)
     {
         ArgumentNullException.ThrowIfNull(next);
-        StreamAudio(id, true, cancellation, (stream, token) =>
+        StreamAudio(id, true, cancellation, (stream, notification) =>
         {
-            while (!token.IsCancellationRequested)
-            {
-                var pcm = next(token);
-                if (token.IsCancellationRequested) return;
-                if (pcm.Length == 0 || (pcm.Length & 1) != 0)
-                    throw new ArgumentException("Expected a non-empty block of stereo PCM16.", nameof(next));
-                if (hk_audio_transfer(stream, pcm, pcm.Length / 2) == 0) return;
-            }
+            // PipeWire splits the complete block inside the bridge.
+            int Write(short[] pcm, int _, int frames, int timeoutMs) =>
+                timeoutMs == 0 ? hk_audio_transfer(stream, pcm, frames) : hk_audio_write(stream, pcm, frames, timeoutMs);
+            notification.RunBlocking(next, "PipeWire", Write);
         });
     }
 
     private static void StreamAudio(string? id, bool playback, CancellationToken cancellation,
-        Action<nint, CancellationToken> transfer)
+        Action<nint, SpeakerSource.DeviceDisconnect> transfer)
     {
         cancellation.ThrowIfCancellationRequested();
         if (!playback || id != null) ArgumentException.ThrowIfNullOrWhiteSpace(id);
         if (id != null && id.Contains('\0')) throw new ArgumentException("Invalid node name.", nameof(id));
-        using var stopped = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        // Never run provider callbacks inline under PipeWire's thread-loop lock.
-        Task notification = Task.CompletedTask;
-        Disconnect disconnect = () => notification = stopped.CancelAsync();
+        using var link = SpeakerSource.LinkDevice(cancellation, playback, out var stopped);
+        var notification = new SpeakerSource.DeviceDisconnect(cancellation, playback, stopped);
+        Disconnect disconnect = notification.Notify;
         nint stream;
         try { stream = OperatingSystem.IsLinux() ? hk_audio_open_cancellable(id, playback ? 1 : 0, disconnect,
             () => cancellation.IsCancellationRequested ? 1 : 0) : 0; }
@@ -102,17 +105,17 @@ public static class PipeWireAudio
         try
         {
             using var registration = cancellation.Register(() => hk_audio_stop(stream));
-            transfer(stream, stopped.Token);
+            transfer(stream, notification);
         }
-        catch (Exception e) when ((e is OperationCanceledException or IOException) &&
-                                  (cancellation.IsCancellationRequested || stopped.IsCancellationRequested)) { }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested || stopped.IsCancellationRequested) { }
+        // Preserve receiver failures on an explicit stop.
+        catch (IOException) when (!playback && stopped.IsCancellationRequested && !cancellation.IsCancellationRequested) { }
         finally
         {
             hk_audio_close(stream);
             GC.KeepAlive(disconnect);
-            notification.GetAwaiter().GetResult();
+            notification.WaitAfterClose();
         }
-        cancellation.ThrowIfCancellationRequested();
-        throw new IOException($"PipeWire node '{id}' disconnected.");
+        notification.ThrowDisconnected($"PipeWire node '{id}' disconnected.");
     }
 }

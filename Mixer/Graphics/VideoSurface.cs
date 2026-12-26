@@ -25,7 +25,12 @@ public readonly ref struct VideoSurface
         throw new InvalidOperationException("The surface has no host mapping.");
 
     /// <summary>Copies one packed frame to caller-owned memory, including a mapped shared-memory slot.</summary>
-    public bool TryCopyTo(Span<byte> destination) => IsHostReadable && pixels.TryCopyTo(destination);
+    public bool TryCopyTo(Span<byte> destination)
+    {
+        if (!IsHostReadable || !pixels.TryCopyTo(destination)) return false;
+        if (Storage == VideoSurfaceStorage.VulkanMapped) Interlocked.Increment(ref GpuVideoCounters.FrameReadbacks);
+        return true;
+    }
 
     internal VideoSurface(int width, int height, bool hlg, ReadOnlySpan<byte> data, VideoSurfaceStorage storage)
     {

@@ -15,7 +15,7 @@ internal sealed class MediaFoundationVideoEncoderFactory : IVideoEncoderFactory
     public IVideoEncoder Create(VideoStreamCodec codec, VideoEncoderSettings settings) =>
         new Encoder(codec == VideoStreamCodec.HevcAnnexB, settings);
 
-    internal sealed class Encoder : IVideoEncoder, IBufferedVideoEncoder, IGpuVideoEncoder, IBufferedGpuVideoEncoder
+    internal sealed class Encoder : IVideoEncoder, IBufferedVideoEncoder, IGpuVideoEncoder, IBufferedGpuVideoEncoder, IVideoEncoderWrapper
     {
         private readonly MediaFoundationRuntime runtime;
         private readonly DxgiVideoDevice? ownedDevice;
@@ -78,6 +78,7 @@ internal sealed class MediaFoundationVideoEncoderFactory : IVideoEncoderFactory
         }
 
         private IVideoEncoder Active => inner ?? throw new ObjectDisposedException(nameof(Encoder));
+        IVideoEncoder IVideoEncoderWrapper.InnerEncoder => Active;
 
         public bool CanEncode(GpuVideoFrame frame) => inner is IGpuVideoEncoder gpu && gpu.CanEncode(frame);
         public IReadOnlyList<EncodedSample> EncodeGpu(GpuVideoFrame frame, long time, long duration) =>

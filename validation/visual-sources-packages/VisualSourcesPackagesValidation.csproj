@@ -4,10 +4,21 @@
     <TargetFrameworks>net10.0;net10.0-windows</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <VisualSourcesVersion Condition="'$(VisualSourcesVersion)' == ''">$(HaishinKitPackageVersion)</VisualSourcesVersion>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <Selection Condition="'$(Selection)' == ''">All</Selection>
+    <DefineConstants>$(DefineConstants);TEST_$(Selection)</DefineConstants>
+    <ScreenObjectsVersion Condition="'$(ScreenObjectsVersion)' == ''">$(HaishinKitPackageVersion)</ScreenObjectsVersion>
   </PropertyGroup>
-  <ItemGroup>
-    <PackageReference Include="HaishinKit.VisualSources" Version="[$(VisualSourcesVersion)]" />
+  <ItemGroup Condition="'$(Selection)' == 'All'">
+    <PackageReference Include="HaishinKit.ScreenObjects.All" Version="[$(ScreenObjectsVersion)]" />
     <Compile Include="../visual-sources/Program.cs" Link="Program.cs" />
+    <Compile Include="../visual-sources/WebViewNavigationCheck.cs" Link="WebViewNavigationCheck.cs" />
+    <Compile Include="../visual-sources/WebViewOpenCheck.cs" Link="WebViewOpenCheck.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(Selection)' != 'All'">
+    <PackageReference Include="HaishinKit" Version="[$(ScreenObjectsVersion)]" Condition="'$(Selection)' == 'Core'" />
+    <PackageReference Include="HaishinKit.ScreenObjects.Pag" Version="[$(ScreenObjectsVersion)]" Condition="'$(Selection)' == 'Pag' or '$(Selection)' == 'Both'" />
+    <PackageReference Include="HaishinKit.ScreenObjects.Lottie" Version="[$(ScreenObjectsVersion)]" Condition="'$(Selection)' == 'Lottie' or '$(Selection)' == 'Both'" />
+    <Compile Include="Selection.cs" />
   </ItemGroup>
 </Project>

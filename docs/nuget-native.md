@@ -1,10 +1,10 @@
 # Native dependencies for the modular NuGet packages
 
-The first preview ships 13 packages. The HaishinKit archives contain managed
+The [local modular feed](nuget-packages.md) builds 15 packages. The HaishinKit archives contain managed
 assemblies, resources, documentation and build metadata. They do not contain
 SDK native bridges, transport DLLs, codec binaries or GPU drivers. Applications
 supply the native components required by the selected features. NuGet dependencies
-can still add native assets to the application, especially for VisualSources.
+can still add native assets to the application, especially for Skottie and browser capture.
 
 Use `net10.0-windows` for Windows, `net10.0` for Linux and macOS, and publish
 for the application's runtime identifier (RID). Match the **process**
@@ -46,6 +46,7 @@ such as `libopus.so.0` may also need its distribution's unversioned loader link.
   creating sessions and include a video backend for the negotiated format.
 - Linux loads the AV1 and HEVC bridges independently. macOS also accepts
   `libhkvideo.dylib` for AV1 SDR. Check for libaom when linking dynamically.
+  See [native bridge probes](native-bridges.md) for library priority and application resolvers.
 
 ## Base SDK and visual layers
 
@@ -58,8 +59,10 @@ the [desktop support matrix](desktop-platform-support.md) for route selection.
 | [Linux devices](linux-media.md) | `libhkv4l2.so` for V4L2, `libhkaudio.so` for PipeWire, `libpulse.so.0` for PulseAudio, `libhkscreen.so` for desktop capture and `libhkx11.so` for X11 window capture. Check device permissions and the active desktop session. |
 | [macOS media](macos-platform.md) | `libhkvt.dylib` for VideoToolbox, `libhkvtfile.dylib` for the file decoder, `libhkaac.dylib` for AudioConverter and `libhkmp4.dylib` for recording. Capture uses `libhkmaccapture.dylib`, `libhkmacaudio.dylib` or `libhkscreenmac.dylib` depending on the input. |
 | GPU acceleration | Vulkan composition requires a compatible loader and driver. The Silk.NET.Vulkan binding does not install either. Windows and Linux Vulkan Video use separate `hkvulkanvideo` and `hkvulkanav1` bridges. Other optional paths include `hkvideo_hw` and Linux `hkvaapi`. Check the hardware and driver on the actual host. |
-| PAG and noise suppression | Supply `libpag.dll` (also accepts `pag.dll`), `libpag.so` or `libpag.dylib` for PAG. Build [hkrnnoise](../Mixer/Audio/Rnnoise/native/CMakeLists.txt) with the matching RNNoise source and model for noise suppression. |
-| [VisualSources](../Mixer/Screens/VisualSources/PACKAGE.md) | Preserve SkiaSharp native assets and platform-specific files from publish. Browser layers need WebView2 Runtime on Windows, Playwright driver files and sandbox-capable Chromium on Linux, or `libhkwebkit.dylib` and an AppKit loop on macOS. |
+| Noise suppression | Build [hkrnnoise](../Mixer/Audio/Rnnoise/native/CMakeLists.txt) with the matching RNNoise source and model. |
+| [ScreenObjects.Pag](packages/HaishinKit.ScreenObjects.Pag.md) | Supply libpag with its C API enabled. Windows checks `pag.dll` first, then `libpag.dll`. Linux uses `libpag.so`. macOS accepts `libpag.dylib` with the original C symbols or Studio's `hks_pag_*` aliases. |
+| [ScreenObjects.Lottie](packages/HaishinKit.ScreenObjects.Lottie.md) | Keep the SkiaSharp native assets from publish. Skottie runs without a browser. |
+| [ScreenObjects.All](../Mixer/Screens/All/PACKAGE.md) | Includes both animation packages. Supply libpag only for PAG. Browser layers need WebView2 Runtime on Windows, Playwright driver files and sandbox-capable Chromium on Linux, or `libhkwebkit.dylib` and an AppKit loop on macOS. |
 
 ## Build selected bridges
 

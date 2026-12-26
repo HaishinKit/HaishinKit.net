@@ -2,7 +2,7 @@ using SkiaSharp;
 
 namespace HaishinKit.Mixer.Screens;
 
-/// <summary>Bounded image decoding supplied by the optional VisualSources assembly.</summary>
+/// <summary>Bounded image decoding supplied by the optional HaishinKit.ScreenObjects.All assembly.</summary>
 public static class ImageScreenObjectExtensions
 {
     const int MaximumBytes = 32 * 1024 * 1024;

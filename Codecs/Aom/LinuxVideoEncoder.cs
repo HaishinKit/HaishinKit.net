@@ -12,7 +12,7 @@ internal sealed unsafe partial class LinuxVideo : IVideoEncoderFactory
         Supports(codec) && HasExport(nameof(hk_video_encoder));
     public IVideoEncoder Create(VideoStreamCodec codec, VideoEncoderSettings settings) => new Encoder(codec, settings);
 
-    internal sealed class Encoder : IVideoEncoder, IBufferedVideoEncoder
+    internal sealed class Encoder : IVideoEncoder, IBufferedVideoEncoder, IEncoderTargetBitrate
     {
         private readonly EncoderHandle handle;
         private readonly int bytes;
@@ -28,8 +28,10 @@ internal sealed unsafe partial class LinuxVideo : IVideoEncoderFactory
                 throw new NotSupportedException("Expected 64–4096 even dimensions, 1–240 fps and at least 1 kbps.");
             bytes = Nv12Size.ByteCount(settings.Width, settings.Height);
             int gop = (int)(settings.GopSize ?? (uint)(settings.FrameRate * 2));
-            handle = hk_video_encoder(1, settings.Width, settings.Height, settings.FrameRate, settings.Bitrate / 1000, gop);
+            int kilobits = settings.Bitrate / 1000;
+            handle = hk_video_encoder(1, settings.Width, settings.Height, settings.FrameRate, kilobits, gop);
             if (handle.IsInvalid) throw new InvalidOperationException("Unable to start the AV1 encoder.");
+            TargetBitrate = kilobits * 1000;
         }
 
         private void EnsureActive()
@@ -40,12 +42,15 @@ internal sealed unsafe partial class LinuxVideo : IVideoEncoderFactory
 
         public byte[]? ReadSequenceHeader() { EnsureActive(); return null; } // In-band headers.
         public void RequestKeyFrame() { EnsureActive(); key = true; }
+        public int TargetBitrate { get; private set; }
+
         public int SetTargetBitrate(int bitrate)
         {
             EnsureActive();
             ArgumentOutOfRangeException.ThrowIfLessThan(bitrate, 1000);
-            if (hk_video_bitrate(handle, bitrate / 1000) != 0) throw new InvalidOperationException("Bitrate change failed.");
-            return bitrate / 1000 * 1000;
+            int kilobits = bitrate / 1000;
+            if (hk_video_bitrate(handle, kilobits) != 0) throw new InvalidOperationException("Bitrate change failed.");
+            return TargetBitrate = kilobits * 1000;
         }
 
         public IReadOnlyList<EncodedSample> Encode(ReadOnlySpan<byte> nv12, long time, long duration)
@@ -72,7 +77,7 @@ internal sealed unsafe partial class LinuxVideo : IVideoEncoderFactory
 
         public IReadOnlyList<EncodedSample> Drain()
         {
-            EnsureActive();
+            ObjectDisposedException.ThrowIf(handle.IsClosed, this);
             drained = true;
             return [];
         }

@@ -30,6 +30,24 @@ public sealed unsafe class VaapiVideoDecoderFactory(bool hlg) : IVideoDecoderFac
         catch (NotSupportedException) { return false; }
     }
 
+    // Open configures the process-wide render node. Until it is bound, check the
+    // preferred node and the readback ABI shared by both legacy and DMA-BUF playback.
+    internal static bool IsPlaybackAvailable(VideoStreamCodec codec) =>
+        CanOpenPlayback() && (!VaapiDevice.IsBound || new VaapiVideoDecoderFactory().IsAvailable(codec));
+
+    internal static bool CanOpenPlayback()
+    {
+        string path = VaapiDevice.PreferredNode;
+        int number = VaapiDevice.NodeNumber(path);
+        return number >= 0 && File.Exists(path) && HasPlaybackBridge(number);
+    }
+
+    internal static bool HasPlaybackBridge(int number) =>
+        NativeBridgeProbe.Inspect(Library, typeof(VaapiVideoDecoderFactory).Assembly, bridge =>
+            bridge.HasExports(nameof(hk_va_decoder_create), nameof(hk_va_decoder_destroy),
+                nameof(hk_va_decoder_push), nameof(hk_va_decoder_next)) &&
+            (number == 128 || bridge.HasExports("hk_va_select_render_node")));
+
     public IVideoDecoder Create(VideoStreamCodec codec, VideoDecoderOutput output)
     {
         ArgumentNullException.ThrowIfNull(output);
@@ -97,7 +115,8 @@ public sealed unsafe class VaapiVideoDecoderFactory(bool hlg) : IVideoDecoderFac
         bool playbackPool = false) : IVideoDecoder
     {
         Handle handle = Open(codec, hlg, gpu != null, playbackPool);
-        TimeSpan? previous;
+        readonly AutomaticVideoDecoder.HostOutput host = new(output);
+        DecodedFrameDuration duration;
         bool drained;
 
         public void Reset()
@@ -107,7 +126,7 @@ public sealed unsafe class VaapiVideoDecoderFactory(bool hlg) : IVideoDecoderFac
             handle.Dispose();
             handle = replacement;
             drained = false;
-            previous = null;
+            duration = default;
         }
 
         public void Push(ReadOnlySpan<byte> data, TimeSpan presentationTime, TimeSpan? decodeTime = null)
@@ -140,15 +159,18 @@ public sealed unsafe class VaapiVideoDecoderFactory(bool hlg) : IVideoDecoderFac
                 {
                     status = hk_va_decoder_next_surface(current, out var image, out var layout,
                         out long timestamp, output == null ? null : &f);
-                    if (status == 1 && DmaBufFrame.Validate(image, layout, out var uvObject) &&
-                        layout.Format == (hlg ? VideoLayerFormat.P010HlgBt2020 : VideoLayerFormat.Nv12Bt601))
+                    if (status == 1)
                     {
-                        using var frame = new DmaBufFrame(image, layout, uvObject);
-                        var time = TimeSpan.FromTicks(timestamp);
-                        gpu(frame, time, Duration(time));
-                        continue;
+                        using var frame = DmaBufFrame.TryAdopt(image, layout,
+                            hlg ? VideoLayerFormat.P010HlgBt2020 : VideoLayerFormat.Nv12Bt601);
+                        if (frame != null)
+                        {
+                            var time = TimeSpan.FromTicks(timestamp);
+                            gpu(frame, time, duration.Next(time));
+                            continue;
+                        }
                     }
-                    image.Dispose();
+                    else image.Dispose();
                     if (status == 0) return;
                     if (output == null)
                         throw VaapiDevice.Unavailable("VA-API could not deliver the requested DMA-BUF format.");
@@ -169,7 +191,7 @@ public sealed unsafe class VaapiVideoDecoderFactory(bool hlg) : IVideoDecoderFac
                 int rowBytes = hlg ? 2 * w : w;
                 if (f.YStride < rowBytes || f.UVStride < rowBytes)
                     throw new InvalidDataException("Unexpected VA-API frame stride.");
-                var pixels = new byte[rowBytes * h * 3 / 2];
+                var pixels = host.Rent(rowBytes * h * 3 / 2);
                 for (int row = 0; row < h; row++)
                     new ReadOnlySpan<byte>(f.Y + (long)row * f.YStride, rowBytes).CopyTo(pixels.AsSpan(row * rowBytes));
                 for (int row = 0; row < h / 2; row++)
@@ -178,15 +200,8 @@ public sealed unsafe class VaapiVideoDecoderFactory(bool hlg) : IVideoDecoderFac
                 if (!hlg) Nv12Color.ToLimitedBt601(pixels, w, w * h, f.Full != 0, f.Matrix == 1);
                 var pts = TimeSpan.FromTicks(f.Pts);
                 var format = hlg ? VideoLayerFormat.P010HlgBt2020 : VideoLayerFormat.Nv12Bt601;
-                output!(new ScreenFrame(pixels, w, h) { Format = format }, pts, Duration(pts));
+                host.Deliver(new ScreenFrame(pixels, w, h) { Format = format }, pts, duration.Next(pts));
             }
-        }
-
-        TimeSpan Duration(TimeSpan pts)
-        {
-            var duration = pts - previous.GetValueOrDefault(pts);
-            previous = pts;
-            return duration.Ticks is > 0 and <= 2500000 ? duration : TimeSpan.FromSeconds(1d / 30);
         }
 
         public void Dispose() => handle.Dispose();

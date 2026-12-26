@@ -26,6 +26,10 @@ public sealed class Av1HlgVideoEncoder : IDisposable
     internal void EncodeInto(ReadOnlySpan<byte> p010, long timestamp, long duration, ref EncodedPacketWriter writer) =>
         encoder.EncodeInto(p010, timestamp, duration, ref writer);
 
+    internal IReadOnlyList<EncodedSample> Drain() => encoder.Drain();
+
+    internal int TargetBitrate => encoder.TargetBitrate;
+
     /// <summary>Requests a keyframe for the next P010 input. Requires an updated hkaom bridge.</summary>
     public void RequestKeyFrame() => encoder.RequestKeyFrame();
 

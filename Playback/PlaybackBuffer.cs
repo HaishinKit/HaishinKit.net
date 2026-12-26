@@ -7,21 +7,23 @@ internal sealed class PlaybackBuffer<T>(int capacity)
     internal readonly record struct Entry(TimeSpan Start, TimeSpan End, T Value);
 
     private readonly Queue<Entry> entries = new();
-    private TimeSpan? lastStart;
+    public TimeSpan? LastStart { get; private set; }
     public Entry? First => entries.TryPeek(out Entry item) ? item : null;
     public TimeSpan End { get; private set; }
     public TimeSpan Duration { get; private set; }
     public int Count => entries.Count;
     public bool IsFull => entries.Count == capacity;
 
+    public Queue<Entry>.Enumerator GetEnumerator() => entries.GetEnumerator();
+
     public bool Enqueue(TimeSpan start, TimeSpan duration, T value)
     {
-        if (duration <= TimeSpan.Zero || (lastStart is { } last && start <= last))
+        if (duration <= TimeSpan.Zero || (LastStart is { } last && start <= last))
             return false;
         if (entries.Count == capacity)
             RemoveFirst();
         End = start + duration;
-        lastStart = start;
+        LastStart = start;
         entries.Enqueue(new(start, End, value));
         Duration += duration;
         return true;
@@ -36,7 +38,7 @@ internal sealed class PlaybackBuffer<T>(int capacity)
     public void Clear()
     {
         entries.Clear();
-        lastStart = null;
+        LastStart = null;
         End = TimeSpan.Zero;
         Duration = TimeSpan.Zero;
     }

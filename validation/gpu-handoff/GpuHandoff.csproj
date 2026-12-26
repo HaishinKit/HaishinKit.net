@@ -8,6 +8,8 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../PlaybackPictureReuseCheck.cs" />
+    <Compile Include="../../Mixer/Graphics/NativeCompositionLayers.cs" Link="NativeCompositionLayers.cs" />
     <ProjectReference Include="../../HaishinKit.csharp.csproj" />
   </ItemGroup>
 </Project>

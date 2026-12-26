@@ -30,6 +30,8 @@ public sealed class MediaDeviceSession : IAsyncDisposable
     public Task Completion => completion;
 
     /// <summary>Produces independently owned NV12 frames. The selected mode can differ from the requested mode.</summary>
+    /// <remarks>After setup, a ten-second wait for the first frame or a five-second wait after
+    /// a callback returns faults <see cref="Completion"/> with a <see cref="TimeoutException"/>.</remarks>
     public static MediaDeviceSession Camera(Action<ScreenFrame> receive, int width = 640, int height = 360, int frameRate = 30)
     {
         ArgumentNullException.ThrowIfNull(receive);
@@ -103,8 +105,8 @@ public sealed class MediaDeviceSession : IAsyncDisposable
 #else
             if (OperatingSystem.IsMacOS() && device.Id.StartsWith("mac-screen:", StringComparison.Ordinal))
             {
-                if (target is { } size) MacCapture.ReadScreen(device.Id, size.Width, size.Height, frameRate, receive, token);
-                else MacCapture.ReadScreen(device.Id, frameRate, receive, token);
+                if (target is { } size) MacCapture.ReadScreen(device, size.Width, size.Height, frameRate, receive, token);
+                else MacCapture.ReadScreen(device, frameRate, receive, token);
             }
             else if (OperatingSystem.IsMacOS()) DesktopCapture.ReadMac(device.Id, target, frameRate, receive, token);
             else if (X11WindowCapture.IsWindow(device)) X11WindowCapture.Read(device, target, frameRate, receive, token);
@@ -114,17 +116,31 @@ public sealed class MediaDeviceSession : IAsyncDisposable
     }
 
     /// <summary>Produces owned interleaved 48 kHz stereo PCM16 blocks.</summary>
+    /// <remarks>After setup, a ten-second wait for the first PCM block or a five-second wait
+    /// after a callback returns faults <see cref="Completion"/> with a <see cref="TimeoutException"/>.
+    /// Silent blocks count as audio. Permission prompts and callback time are excluded.</remarks>
     public static MediaDeviceSession Microphone(Action<short[]> receive)
     {
         ArgumentNullException.ThrowIfNull(receive);
+        return CreateMicrophone(receive, copy: null);
+    }
+
+    // The built-in mixer copies each block before the callback returns.
+    internal static MediaDeviceSession MixerMicrophone(Action<ReadOnlySpan<short>> copy) =>
+        CreateMicrophone(pcm => copy(pcm), copy);
+
+    private static MediaDeviceSession CreateMicrophone(Action<short[]> receive,
+        Action<ReadOnlySpan<short>>? copy)
+    {
         return new(MediaDeviceKind.Microphone, (device, token) =>
         {
 #if WINDOWS
-            MediaFoundationCapture.ReadMicrophone(device, receive, token);
+            MediaFoundationCapture.ReadMicrophone(device, copy ?? (pcm => receive(pcm.ToArray())), token);
 #else
-            if (OperatingSystem.IsMacOS()) MacAudio.Read(device.Id, receive, token);
+            if (OperatingSystem.IsMacOS()) MacAudio.ReadSession(device.Id, receive, token, reuseBuffer: copy != null);
             else if (device.Id.StartsWith("pw:", StringComparison.Ordinal))
-                PipeWireAudio.Read(Id(device, "pw:"), receive, token);
+                PipeWireAudio.Read(Id(device, "pw:"), receive, token, TimeProvider.System, reuseBuffer: copy != null);
+            else if (copy != null) PulseAudio.ReadSession(Id(device, "pulse:"), copy, token);
             else PulseAudio.Read(Id(device, "pulse:"), receive, token);
 #endif
         });
@@ -140,13 +156,22 @@ public sealed class MediaDeviceSession : IAsyncDisposable
         return new(MediaDeviceKind.Microphone, (device, token) => renderer(device, receive, token));
     }
 
-    /// <summary>Consumes interleaved 48 kHz stereo PCM16 on a selected speaker or the default output. A blocking source must honor the supplied token.</summary>
+    /// <summary>Consumes interleaved 48 kHz stereo PCM16 on a selected speaker or the default output.</summary>
+    /// <param name="next">Return a nonempty array of left/right sample pairs. A blocking source must
+    /// honor the supplied token. The array may be reused on the next call.</param>
+    /// <remarks>The device writes each block in order, splitting it as needed, before requesting
+    /// another block. A stop can discard the unwritten remainder. A null, empty or odd-length block
+    /// faults <see cref="Completion"/> with an <see cref="ArgumentException"/>.
+    /// If a pending write makes no progress for three seconds, the worker reports an
+    /// <see cref="IOException"/> with an inner <see cref="TimeoutException"/>. This excludes
+    /// time spent waiting for <paramref name="next"/> and requires an updated native bridge
+    /// on PipeWire and CoreAudio.</remarks>
     public static MediaDeviceSession Speaker(Func<CancellationToken, short[]> next)
     {
         ArgumentNullException.ThrowIfNull(next);
 #if WINDOWS
         return new(MediaDeviceKind.Speaker, (device, token) =>
-            WasapiAudioOutput.Play(device.Id == "default" ? null : Id(device, WasapiAudioOutput.Prefix), next, token));
+            WasapiAudioOutput.Play(device.Id == MediaDevices.DefaultWasapi ? null : Id(device, WasapiAudioOutput.Prefix), next, token));
 #else
         return new(MediaDeviceKind.Speaker, (device, token) =>
         {
@@ -181,7 +206,14 @@ public sealed class MediaDeviceSession : IAsyncDisposable
         device.Id.StartsWith(prefix, StringComparison.Ordinal) && device.Id.Length > prefix.Length
             ? device.Id[prefix.Length..] : throw new ArgumentException("Choose a device from MediaDevices.ListDevices().");
 
+    /// <summary>Stops the previous worker before starting the selected device. Pass null to stop.</summary>
+    /// <exception cref="AggregateException">A session cancellation callback failed. The worker has
+    /// exited and no replacement was started. You can retry the switch.</exception>
     public Task SwitchAsync(MediaDevice? device) => ChangeAsync(device, false);
+
+    /// <summary>Stops the worker and releases the session. Repeated calls are safe.</summary>
+    /// <exception cref="AggregateException">A session cancellation callback failed during shutdown.
+    /// The session is still disposed.</exception>
     public ValueTask DisposeAsync() => new(ChangeAsync(null, true));
 
     private async Task ChangeAsync(MediaDevice? device, bool dispose)
@@ -196,13 +228,17 @@ public sealed class MediaDeviceSession : IAsyncDisposable
             disposed = dispose;
             if (stop != null)
             {
-                await stop.CancelAsync().ConfigureAwait(false);
-                // The caller can observe a previous device failure via the captured Completion task.
-                await completion.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                stop.Dispose();
-                stop = null;
+                try { await stop.CancelAsync().ConfigureAwait(false); }
+                finally
+                {
+                    // Even a failed cancellation callback must leave the worker time to release
+                    // its device. Keep worker failures on the caller's saved Completion task.
+                    await completion.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    stop.Dispose();
+                    stop = null;
+                    completion = Task.CompletedTask;
+                }
             }
-            completion = Task.CompletedTask;
             if (device == null) return;
             stop = new();
             var token = stop.Token;

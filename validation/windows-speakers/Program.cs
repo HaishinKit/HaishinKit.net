@@ -1,8 +1,9 @@
 using HaishinKit.Mixer.Devices;
 
+WasapiRuntimeChecks.Run();
 var timeout = TimeSpan.FromSeconds(5);
 int blocks = 0;
-var silence = new short[2048];
+var silence = new short[1920 * 2]; // A 40 ms stereo block exceeds the direct monitor's limit.
 await using var output = MediaDeviceSession.Speaker(token =>
 {
     Interlocked.Increment(ref blocks);

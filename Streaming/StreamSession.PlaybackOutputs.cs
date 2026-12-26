@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using HaishinKit.Mixer;
 using HaishinKit.Mixer.Screens;
+using HaishinKit.Playback;
 
 namespace HaishinKit.Streaming;
 
@@ -50,12 +51,20 @@ public sealed partial class StreamSession
     public bool DeliverPlayback(long firstSample, int samplesPerChannel) =>
         DeliverPlayback(firstSample, samplesPerChannel, GetActivePlayback());
 
-    private bool DeliverPlayback(long firstSample, int samplesPerChannel, Attempt? attempt, bool managedClock = false)
+    private bool DeliverPlayback(long firstSample, int samplesPerChannel, Attempt? attempt,
+        PlaybackVideoReader? reader = null, PlaybackAudioReader? audioReader = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(firstSample);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(samplesPerChannel);
         var outputs = playbackOutputs.Snapshot;
-        if (outputs.Length == 0 || attempt is null || !attempt.MediaAccess.Wait(0))
+        if (outputs.Length == 0)
+        {
+            // An idle loop skips reads, so it will not see a publisher disconnect.
+            reader?.Clear();
+            audioReader?.Clear();
+            return false;
+        }
+        if (attempt is null || !attempt.MediaAccess.Wait(0))
             return false;
 
         ScreenFrame? video;
@@ -64,20 +73,25 @@ public sealed partial class StreamSession
         {
             if (!ReferenceEquals(attempt, GetActivePlayback()) || attempt.Playback is not { } playback)
                 return false;
-            if (managedClock && playback is IManagedPlaybackClock managed)
+            if (reader != null && audioReader != null)
             {
-                audio = managed.GetManagedAudio(firstSample, samplesPerChannel);
-                video = playback.GetVideo();
+                audio = audioReader.Read(firstSample, samplesPerChannel);
+                video = reader.Read(playback);
             }
             else
             {
-                video = playback.GetVideo();
+                video = reader == null ? playback.GetVideo() : reader.Read(playback);
                 audio = playback.GetAudio(firstSample, samplesPerChannel);
             }
         }
         finally { attempt.MediaAccess.Release(); }
 
-        if ((video is null && audio is null) || !ReferenceEquals(attempt, GetActivePlayback()))
+        if (video is null && audio is null)
+        {
+            audioReader?.Clear();
+            return false;
+        }
+        if (!ReferenceEquals(attempt, GetActivePlayback()))
             return false;
 
         foreach (var output in outputs)
@@ -86,7 +100,13 @@ public sealed partial class StreamSession
             {
                 if (!ReferenceEquals(attempt, GetActivePlayback()))
                     break;
-                try { output.OnVideo(video); }
+                try
+                {
+                    if (output is IBufferedVideoOutput buffered && reader?.HasStableIdentity(video) == true)
+                        buffered.OnBufferedVideo(video);
+                    else
+                        output.OnVideo(video);
+                }
                 catch (Exception error) { Trace.TraceWarning("Playback video output failed ({0}).", error.GetType().Name); }
             }
             if (audio is { } frame)
@@ -128,6 +148,9 @@ public sealed partial class StreamSession
         try
         {
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            // Only this loop advances the reader and rewrites PCM, after all callbacks return.
+            var reader = new PlaybackVideoReader();
+            var audioReader = attempt.Playback is IManagedPlaybackClock managed ? new PlaybackAudioReader(managed) : null;
             var clock = Stopwatch.StartNew();
             long nextSample = 0;
             while (ReferenceEquals(attempt, GetActivePlayback()))
@@ -146,7 +169,7 @@ public sealed partial class StreamSession
 
                 long currentBlock = (long)(elapsedSeconds * sampleRate / samplesPerChannel);
                 long firstSample = Math.Max(nextSample, currentBlock * samplesPerChannel);
-                DeliverPlayback(firstSample, samplesPerChannel, attempt, managedClock: true);
+                DeliverPlayback(firstSample, samplesPerChannel, attempt, reader, audioReader);
                 nextSample = firstSample + samplesPerChannel;
             }
         }

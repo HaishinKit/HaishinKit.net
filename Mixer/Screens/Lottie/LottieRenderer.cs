@@ -2,7 +2,7 @@ using HaishinKit.Mixer.Screens.Lottie;
 
 namespace HaishinKit.Mixer.Screens;
 
-/// <summary>Supplies Skottie playback from the optional VisualSources assembly.</summary>
+/// <summary>Supplies Skottie playback from the optional HaishinKit.ScreenObjects.Lottie assembly.</summary>
 public static class LottieScreenObjectExtensions
 {
     extension(LottieScreenObject)

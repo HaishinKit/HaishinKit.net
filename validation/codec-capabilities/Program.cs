@@ -204,54 +204,39 @@ if (args is ["--unavailable"])
 }
 if (args.Length != 0) throw new ArgumentException("Expected --native, --providers, --unavailable, --vt-provider-failure, --vt-roundtrip or --gpu/--gpu-decode <backend> <VideoStreamCodec>.");
 
-var expected = new HashSet<(string, VideoStreamCodec)>();
-if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
-{
-    foreach (string name in new[] { "nvenc", "vulkan" })
-        expected.UnionWith([(name, H264AnnexB), (name, HevcAnnexB)]);
-    expected.Add(("nvenc", Av1));
-    if (OperatingSystem.IsWindows()) expected.UnionWith([("media-foundation", H264AnnexB), ("media-foundation", HevcAnnexB)]);
-    if (OperatingSystem.IsLinux()) expected.UnionWith([("vaapi", H264AnnexB), ("vaapi", HevcAnnexB), ("vaapi", Av1)]);
-}
-if (OperatingSystem.IsMacOS()) expected.UnionWith([("video-toolbox", H264AnnexB), ("video-toolbox", HevcAnnexB)]);
-var decode = new HashSet<(string, VideoStreamCodec)>();
-if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) decode.Add(("vulkan", Av1));
-if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
-    foreach (var codec in new[] { H264AnnexB, HevcAnnexB, Av1 })
-        decode.Add((OperatingSystem.IsMacOS() ? "video-toolbox" : "nvdec", codec));
-if (OperatingSystem.IsWindows()) decode.UnionWith([("media-foundation", H264AnnexB), ("media-foundation", HevcAnnexB), ("media-foundation", Av1)]);
-if (OperatingSystem.IsLinux()) decode.UnionWith([("vaapi", H264AnnexB), ("vaapi", HevcAnnexB), ("vaapi", Av1)]);
-if (!decode.SetEquals(HardwareDecoders) || HardwareDecoders.Count != decode.Count ||
-    ProbeDecoder(H264AnnexB, "vulkan").Status != CodecProbeStatus.Unsupported ||
-    ProbeDecoder(Av1, "unknown").Status != CodecProbeStatus.Unsupported)
+CheckRouteOrder(settings);
+FirstPictureCheck.Run();
+if (ProbeDecoder(H264AnnexB, "vulkan").Status != CodecProbeStatus.Unsupported ||
+    ProbeDecoder(Av1, "unknown") is not { Status: CodecProbeStatus.Unsupported, Error: PlatformNotSupportedException })
     throw new InvalidDataException("Unexpected GPU decoder choices.");
+foreach (var backend in HardwareDecoders.Select(route => route.Backend).Distinct())
+    if (ProbeDecoder(Vp9, backend).Error?.GetType() != typeof(NotSupportedException))
+        throw new IOException($"Expected an unsupported codec on the defined {backend} backend.");
 foreach (var (backend, codec) in HardwareDecoders)
 {
-    var registry = CreateHardwareDecoderRegistry(backend, codec);
-    if (registry.Factories.Count != 1 || !registry.Factories[0].Codecs.SetEquals([codec]))
-        throw new IOException("Decoder selection leaked into other codecs.");
-    var playback = CreateHardwareDecoderRegistry(backend, codec, 1);
-    var selected = playback.Factories.Single();
-    if (!selected.Codecs.SetEquals([codec]) || backend is "vaapi" or "media-foundation" && selected.Identifier != "gpu-playback" ||
-        backend is "nvdec" or "vulkan" && selected.Identifier != registry.Factories.Single().Identifier)
-        throw new IOException("GPU frame preference changed decoder selection.");
+    string expected = backend switch
+    {
+        "media-foundation" => "gpu-playback",
+        "vulkan" => "vulkan-av1",
+        "video-toolbox" => "video-toolbox-hardware",
+        _ => backend
+    };
+    var selected = CreateHardwareDecoderRegistry(backend, codec).Factories.Single();
+    if (selected.Identifier != expected || !selected.Codecs.SetEquals([codec]))
+        throw new IOException($"Incorrect default SDR decoder for {backend}/{codec}.");
+    var playback = CreateHardwareDecoderRegistry(backend, codec, 1).Factories.Single();
+#if !WINDOWS
+    if (backend == "vaapi" || backend == "video-toolbox" && AppleVideoFrame.IsSupported) expected = "gpu-playback";
+#endif
+    if (playback.Identifier != expected || !playback.Codecs.SetEquals([codec]))
+        throw new IOException($"Incorrect retained SDR decoder for {backend}/{codec}.");
 }
-var hlgDecoders = new HashSet<(string Backend, VideoStreamCodec Codec)>();
-if (OperatingSystem.IsLinux() || OperatingSystem.IsWindows())
-    hlgDecoders.UnionWith([("nvdec", Av1), ("nvdec", HevcAnnexB), ("vulkan", Av1)]);
-if (OperatingSystem.IsWindows()) hlgDecoders.UnionWith([("media-foundation", Av1), ("media-foundation", HevcAnnexB)]);
-if (OperatingSystem.IsLinux()) hlgDecoders.UnionWith([("vaapi", Av1), ("vaapi", HevcAnnexB)]);
-if (OperatingSystem.IsMacOS()) hlgDecoders.UnionWith([("video-toolbox", Av1), ("video-toolbox", HevcAnnexB)]);
-if (!hlgDecoders.SetEquals(HlgHardwareDecoders) || HlgHardwareDecoders.Count != hlgDecoders.Count ||
-    ProbeHlgDecoder(H264AnnexB, "nvdec").Status != CodecProbeStatus.Unsupported ||
+if (ProbeHlgDecoder(H264AnnexB, "nvdec").Status != CodecProbeStatus.Unsupported ||
     ProbeHlgDecoder(HevcAnnexB, "vulkan").Status != CodecProbeStatus.Unsupported)
     throw new InvalidDataException("Unexpected HLG hardware decoder choices.");
 foreach (var (backend, codec) in HlgHardwareDecoders)
     if (CreateHlgDecoderRegistry(backend, codec).Factories.Count != 0)
         throw new IOException("An HLG decoder must not participate in SDR selection.");
-
-if (!expected.SetEquals(HardwareEncoders) || HardwareEncoders.Count != expected.Count)
-    throw new InvalidDataException("Unexpected hardware choices.");
 
 // A GPU may emit the SPS and PPS separately and buffer the first IDR until drain.
 {
@@ -307,7 +292,7 @@ if (avc is not { SupportsH264Profile: true, SupportsH264Level: true, FixedGopSec
     !hevc.SupportsOverrides(settings with { MaxBFrames = 16 }) ||
     hevc.SupportsOverrides(settings with { MaxBFrames = 17 }) ||
     hevc.SupportsOverrides(settings with { H264Level = 32 })) ||
-    GetVideoEncoderOptions((VideoStreamCodec)999) != null || GetVideoEncoderOptions(Av1, "vulkan") != null ||
+    GetVideoEncoderOptions((VideoStreamCodec)999) != null ||
     ProbeEncoder(Vp9, settings with { H264Level = 32 }).Status != CodecProbeStatus.Unsupported)
     throw new InvalidDataException("Incorrect standard encoder controls.");
 foreach (var codec in new[] { Vp8, Vp9 })
@@ -321,18 +306,20 @@ foreach (var (backend, codec) in HardwareEncoders)
 {
     var options = GetVideoEncoderOptions(codec, backend);
     bool profiles = backend is "video-toolbox" or "nvenc" or "vaapi" or "media-foundation" && codec == H264AnnexB;
-    int maxB = codec is H264AnnexB or HevcAnnexB ? backend switch
+    (string FactoryIdentifier, int MaxBFrames)? reorder = codec is H264AnnexB or HevcAnnexB ? backend switch
     {
-        "video-toolbox" or "vaapi" or "media-foundation" => 16,
-        "nvenc" => 4,
-        _ => 0
-    } : 0;
-    if (options is not { FixedGopSeconds: null, SupportsLiveBitrate: true } ||
+        "video-toolbox" or "media-foundation" => (backend + "-hardware", 16),
+        "vaapi" => ("vaapi", 16),
+        "nvenc" => (OperatingSystem.IsWindows() ? "media-foundation-nvenc" : "nvenc", 4),
+        _ => null
+    } : null;
+    int maxB = reorder?.MaxBFrames ?? 0;
+    if (GetBFrameEncoder(codec, backend) != reorder ||
+        options is not { FixedGopSeconds: null, SupportsLiveBitrate: true, SupportsKeyFrameRequest: true } ||
         options.SupportsH264Profile != profiles || options.SupportsH264Level != profiles ||
         options.SupportsOverrides(settings with { H264Profile = 77, H264Level = 32 }) != profiles ||
         options.MaxBFrames != maxB ||
-        (maxB > 0 && (GetBFrameEncoder(codec, backend)?.MaxBFrames != maxB ||
-            !options.SupportsOverrides(settings with { MaxBFrames = maxB }) ||
+        (maxB > 0 && (!options.SupportsOverrides(settings with { MaxBFrames = maxB }) ||
             options.SupportsOverrides(settings with { MaxBFrames = maxB + 1 }) ||
             backend is "nvenc" or "vaapi" && options.SupportsOverrides(settings with { MaxBFrames = 1, GopSize = 2 }))) ||
         (backend == "vulkan" && codec == H264AnnexB && (options.FixedH264Profile != 100 ||
@@ -383,27 +370,20 @@ foreach (var (failure, status) in new (Exception, CodecProbeStatus)[]
 }
 
 fake.Failure = null;
-if (ProbeEncoder(H264AnnexB, settings, "unknown").Status != CodecProbeStatus.Unsupported ||
+if (ProbeEncoder(H264AnnexB, settings, "unknown") is not
+        { Status: CodecProbeStatus.Unsupported, Error: PlatformNotSupportedException } ||
     ProbeEncoder(Av1, settings with { MaxBFrames = 1 }, "vaapi").Status != CodecProbeStatus.Unsupported ||
     ProbeEncoder(AudioStreamCodec.Opus, new AudioEncoderSettings(SampleRate: 0)).Available ||
     ProbeDecoder((AudioStreamCodec)99).Available)
     throw new InvalidDataException("An unsupported choice was accepted.");
+foreach (var backend in HardwareEncoders.Select(route => route.Backend).Distinct())
+    if (ProbeEncoder(Vp9, settings, backend).Error?.GetType() != typeof(NotSupportedException))
+        throw new IOException($"Expected an unsupported encoder codec on the defined {backend} backend.");
 
-if (GetVideoEncoderOptions(Av1, "media-foundation") != null ||
-    ProbeEncoder(Av1, settings, "media-foundation").Status != CodecProbeStatus.Unsupported ||
-    OperatingSystem.IsWindows() && new[] { H264AnnexB, HevcAnnexB }.Any(codec =>
-        GetBFrameEncoder(codec, "media-foundation")?.FactoryIdentifier != "media-foundation-hardware" ||
-        GetBFrameEncoder(codec)?.FactoryIdentifier != "media-foundation"))
+if (ProbeEncoder(Av1, settings, "media-foundation").Status != CodecProbeStatus.Unsupported)
     throw new InvalidDataException("Incorrect Media Foundation hardware selection.");
-if (GetBFrameEncoder(Vp8) != null || (GetBFrameEncoder(H264AnnexB, "nvenc") != null) != (OperatingSystem.IsLinux() || OperatingSystem.IsWindows()) ||
-    GetBFrameEncoder(HevcAnnexB, "vulkan") != null ||
-    ProbeEncoder(H264AnnexB, settings with { H264Profile = 66, MaxBFrames = 1 }).Status != CodecProbeStatus.Unsupported)
+if (ProbeEncoder(H264AnnexB, settings with { H264Profile = 66, MaxBFrames = 1 }).Status != CodecProbeStatus.Unsupported)
     throw new InvalidDataException("Unexpected B-frame support.");
-if (OperatingSystem.IsLinux() && (GetBFrameEncoder(H264AnnexB) != null ||
-        GetBFrameEncoder(HevcAnnexB) != null) ||
-    OperatingSystem.IsMacOS() && (GetBFrameEncoder(H264AnnexB)?.FactoryIdentifier != "video-toolbox" ||
-        GetBFrameEncoder(HevcAnnexB, "video-toolbox")?.FactoryIdentifier != "video-toolbox-hardware"))
-    throw new InvalidDataException("Wrong platform B-frame encoder.");
 
 // Explicit factories reject invalid AVC overrides. Media Foundation forwards levels
 // to the driver, so use an invalid profile there to avoid depending on hardware.
@@ -420,6 +400,78 @@ foreach (var (backend, codec) in HardwareEncoders)
     catch (NotSupportedException) { }
 }
 Console.WriteLine("PASS: probe lifetime, independent directions, error classification, hardware choices and strict selection.");
+
+static void CheckRouteOrder(VideoEncoderSettings settings)
+{
+    // Public declaration order and automatic publishing preference are independent.
+    static void Check(string name, IReadOnlyList<(string, VideoStreamCodec)> actual,
+        params (string, VideoStreamCodec)[] expected)
+    {
+        if (!actual.SequenceEqual(expected))
+            throw new InvalidDataException($"Unexpected {name} order: {string.Join(", ", actual)}");
+    }
+
+    const string mf = "media-foundation", vt = "video-toolbox", va = "vaapi";
+    const string enc = "nvenc", dec = "nvdec", vk = "vulkan";
+    if (OperatingSystem.IsWindows())
+    {
+        Check(nameof(HardwareEncoders), HardwareEncoders, (enc, H264AnnexB), (enc, HevcAnnexB), (enc, Av1),
+            (mf, H264AnnexB), (mf, HevcAnnexB), (vk, H264AnnexB), (vk, HevcAnnexB));
+        Check(nameof(HardwareDecoders), HardwareDecoders, (vk, Av1), (dec, H264AnnexB), (dec, HevcAnnexB), (dec, Av1),
+            (mf, Av1), (mf, H264AnnexB), (mf, HevcAnnexB));
+        Check(nameof(HlgEncoders), HlgEncoders, (enc, HevcAnnexB), (enc, Av1), (mf, HevcAnnexB), (vk, HevcAnnexB));
+        Check(nameof(HlgHardwareDecoders), HlgHardwareDecoders, (mf, Av1), (mf, HevcAnnexB),
+            (dec, HevcAnnexB), (dec, Av1), (vk, Av1));
+    }
+    else if (OperatingSystem.IsLinux())
+    {
+        Check(nameof(HardwareEncoders), HardwareEncoders, (enc, H264AnnexB), (enc, HevcAnnexB), (enc, Av1),
+            (vk, H264AnnexB), (vk, HevcAnnexB), (va, H264AnnexB), (va, HevcAnnexB), (va, Av1));
+        Check(nameof(HardwareDecoders), HardwareDecoders, (vk, Av1), (dec, H264AnnexB), (dec, HevcAnnexB), (dec, Av1),
+            (va, H264AnnexB), (va, HevcAnnexB), (va, Av1));
+        Check(nameof(HlgEncoders), HlgEncoders, (enc, HevcAnnexB), (enc, Av1), (va, HevcAnnexB), (va, Av1), (vk, HevcAnnexB));
+        Check(nameof(HlgHardwareDecoders), HlgHardwareDecoders, (va, HevcAnnexB), (va, Av1),
+            (dec, HevcAnnexB), (dec, Av1), (vk, Av1));
+    }
+    else if (OperatingSystem.IsMacOS())
+    {
+        Check(nameof(HardwareEncoders), HardwareEncoders, (vt, H264AnnexB), (vt, HevcAnnexB));
+        Check(nameof(HardwareDecoders), HardwareDecoders, (vt, H264AnnexB), (vt, HevcAnnexB), (vt, Av1));
+        Check(nameof(HlgEncoders), HlgEncoders, (vt, HevcAnnexB));
+        Check(nameof(HlgHardwareDecoders), HlgHardwareDecoders, (vt, Av1), (vt, HevcAnnexB));
+    }
+
+    string[] hevc = OperatingSystem.IsWindows() ? [mf, enc, vk] : OperatingSystem.IsLinux() ? [va, enc, vk] : [vt];
+    string[] av1 = OperatingSystem.IsWindows() ? [enc] : OperatingSystem.IsLinux() ? [va, enc] : [];
+    foreach (bool hlg in new[] { false, true })
+        if (!GetPublishingHardware(HevcAnnexB, settings, hlg).SequenceEqual(hevc) ||
+            !GetPublishingHardware(Av1, settings, hlg).SequenceEqual(av1))
+            throw new InvalidDataException($"Wrong publishing preference for HLG={hlg}.");
+
+    string[] primary = OperatingSystem.IsWindows() ? [mf, dec] : OperatingSystem.IsLinux() ? [va, dec] : [vt];
+    string[] playbackAv1 = OperatingSystem.IsMacOS() ? [vt] : [.. primary, vk];
+    foreach (bool hlg in new[] { false, true })
+        if (!GetPlaybackHardware(HevcAnnexB, hlg).SequenceEqual(primary) ||
+            !GetPlaybackHardware(Av1, hlg).SequenceEqual(playbackAv1) ||
+            !GetPlaybackHardware(H264AnnexB, hlg).SequenceEqual(hlg ? [] : primary) ||
+            GetPlaybackHardware(Vp9, hlg).Any() || GetPlaybackHardware((VideoStreamCodec)99, hlg).Any())
+            throw new InvalidDataException($"Wrong playback preference for HLG={hlg}.");
+
+    var hlgRoutes = HlgEncoders;
+    foreach (var codec in new[] { H264AnnexB, HevcAnnexB, Av1, Vp8, Vp9 })
+    {
+        (string, int)? standard = codec is H264AnnexB or HevcAnnexB && !OperatingSystem.IsLinux()
+            ? (OperatingSystem.IsWindows() ? mf : vt, 16) : null;
+        if (GetBFrameEncoder(codec) != standard)
+            throw new InvalidDataException($"Unexpected default reorder route for {codec}.");
+        foreach (var backend in new[] { mf, vt, va, enc, dec, vk, "unknown" })
+            if ((!HardwareEncoders.Contains((backend, codec)) &&
+                 (GetVideoEncoderOptions(codec, backend) != null || GetBFrameEncoder(codec, backend) != null)) ||
+                hlgRoutes.Contains((backend, codec)) != (GetHlgVideoEncoderOptions(codec, backend) != null))
+                throw new InvalidDataException($"Encoder controls disagree with declared routes for {backend}/{codec}.");
+    }
+    Console.WriteLine("PASS: ordered SDR and HLG hardware routes and publishing preference.");
+}
 
 static void CheckProviders(VideoEncoderSettings settings)
 {

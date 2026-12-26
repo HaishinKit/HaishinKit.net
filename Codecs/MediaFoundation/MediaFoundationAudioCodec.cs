@@ -13,6 +13,9 @@ internal sealed class MediaFoundationAudioCodec : MfCodec
     public MediaFoundationAudioCodec(int bitrate, int sampleRate, int channels) : base(Mf.AudioEncoder,
         transform => Configure(transform, bitrate, sampleRate, channels)) { }
 
+    internal void EncodeInto(ReadOnlySpan<byte> data, long time, long duration, ref EncodedPacketWriter writer) =>
+        Push(data, time, duration, ref writer);
+
     public byte[] ReadAudioSpecificConfig()
     {
         using ComObject type = Mf.GetOutputType(Transform);

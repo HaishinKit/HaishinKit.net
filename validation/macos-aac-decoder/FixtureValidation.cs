@@ -23,6 +23,14 @@ internal static class FixtureValidation
             int header = (stream[offset + 1] & 1) != 0 ? 7 : 9;
             if (length <= header || offset + length > stream.Length) throw new InvalidDataException("Truncated fixture.");
             var playback = decoder.Decode(stream.AsSpan(offset + header, length - header), out var pcm, out int codedChannels);
+            // Media Foundation may buffer the first access unit. Advance the input
+            // without replaying it and count only complete decoded blocks below.
+            if (offset == 0 && OperatingSystem.IsWindows() && rates[index] <= 48000 &&
+                playback == null && pcm.IsEmpty)
+            {
+                offset += length;
+                continue;
+            }
             if (playback?.Length != 2048 || codedChannels != channels || pcm.Length != 1024 * channels)
                 throw new InvalidDataException("Fixture decode returned incorrect PCM.");
             // Ignore encoder priming at the head, preserving continuous sample indices afterwards.
@@ -49,6 +57,6 @@ internal static class FixtureValidation
             if (rms < 500 || real * real + imaginary * imaginary <= 4 * (otherReal * otherReal + otherImaginary * otherImaginary))
                 throw new InvalidDataException($"Fixture channel {c} was silent or had the wrong tone.");
         }
-        Console.WriteLine($"PASS FFmpeg AAC-LC fixture {rates[index]} Hz / {channels} channels; {packets} packets, RMS and 440/880 Hz channel identity");
+        Console.WriteLine($"PASS FFmpeg AAC-LC fixture {rates[index]} Hz / {channels} channels; {packets} decoded blocks, RMS and 440/880 Hz channel identity");
     }
 }

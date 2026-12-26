@@ -98,5 +98,3 @@ checks are development evidence, not a minor-release interoperability certificat
 
 Intel Macs, denied-permission interactions, hot-unplug behavior, physical speaker audibility,
 end-to-end latency, A/V synchronization and external/cloud endpoints have not been verified here.
-The existing HEVC RTMP SequenceStart replacement can discard delayed frames; this separate
-receiver limitation remains documented in the VideoToolbox guide.

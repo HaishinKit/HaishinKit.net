@@ -3,6 +3,8 @@ using System.Diagnostics;
 
 namespace HaishinKit.Streaming.Rtmp;
 
+internal enum RtmpStreamAction { None, Start, Fail, Stop }
+
 /// <summary>Describes a local or server-reported RTMP connection or stream status.</summary>
 public sealed class RtmpStatusEventArgs : EventArgs
 {
@@ -46,6 +48,31 @@ public sealed class RtmpStatusEventArgs : EventArgs
         {
             Info = info?.AsReadOnly() ?? ReadOnlyDictionary<string, object?>.Empty
         };
+    }
+
+    internal static RtmpStreamAction ClassifyStreamCommand(List<object?> command, bool playing,
+        out RtmpStatusEventArgs? status)
+    {
+        string? method = command.FirstOrDefault() as string;
+        status = method is "onStatus" or "_error"
+            ? FromCommand(command, method == "_error" || RtmpPublisher.StatusField(command, "level") == "error"
+                ? "NetStream.Failed" : null)
+            : null;
+        string? code = status?.Code;
+
+        // Preserve publish acknowledgement precedence. An explicit playback error
+        // must never signal readiness or drain the decoder as a normal stop.
+        if (!playing && code == "NetStream.Publish.Start")
+            return RtmpStreamAction.Start;
+        if (method == "_error" || status?.Level == "error" ||
+            code is "NetStream.Play.StreamNotFound" or "NetStream.Play.Failed" or "NetStream.Publish.BadName")
+            return RtmpStreamAction.Fail;
+        if (playing && code == "NetStream.Play.Start")
+            return RtmpStreamAction.Start;
+        if (method is "close" or "closeStream" or "deleteStream" ||
+            code is "NetStream.Play.Stop" or "NetStream.Play.Complete" or "NetStream.Unpublish.Success")
+            return RtmpStreamAction.Stop;
+        return RtmpStreamAction.None;
     }
 
     internal static void Raise(object sender, EventHandler<RtmpStatusEventArgs>? handlers, RtmpStatusEventArgs status)

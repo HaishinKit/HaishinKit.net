@@ -7,6 +7,7 @@ internal sealed class VpxMixerVideoEncoder : IVideoEncoder, IBufferedVideoEncode
     private readonly Vp9Encoder encoder;
     private readonly int maxKilobits;
     private readonly bool vp9;
+    private bool drained;
 
     public VpxMixerVideoEncoder(VideoStreamCodec codec, int width, int height, int frameRate, int bitrate)
     {
@@ -22,23 +23,42 @@ internal sealed class VpxMixerVideoEncoder : IVideoEncoder, IBufferedVideoEncode
         encoder = new(width, height, frameRate, Kilobits(bitrate), vp8);
     }
 
+    private Vp9Encoder Active
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(encoder.IsDisposed, this);
+            if (drained) throw new InvalidOperationException("The libvpx encoder has been drained.");
+            return encoder;
+        }
+    }
+
     // Profile 0, unspecified level, 8-bit 4:2:0 limited range, BT.601 matrix.
-    public byte[]? ReadSequenceHeader() => vp9 ? [0, 0, 0x82, 2, 2, 6, 0, 0] : null;
+    public byte[]? ReadSequenceHeader()
+    {
+        ObjectDisposedException.ThrowIf(encoder.IsDisposed, this);
+        return vp9 ? [0, 0, 0x82, 2, 2, 6, 0, 0] : null;
+    }
 
     public IReadOnlyList<EncodedSample> Encode(ReadOnlySpan<byte> nv12, long time, long duration) =>
-        encoder.Encode(nv12, time, duration);
+        Active.Encode(nv12, time, duration);
 
     public void EncodeInto(ReadOnlySpan<byte> nv12, long time, long duration, ref EncodedPacketWriter writer) =>
-        encoder.EncodeInto(nv12, time, duration, ref writer);
+        Active.EncodeInto(nv12, time, duration, ref writer);
 
     // The realtime libvpx configuration emits without lookahead.
-    public IReadOnlyList<EncodedSample> Drain() => [];
+    public IReadOnlyList<EncodedSample> Drain()
+    {
+        ObjectDisposedException.ThrowIf(encoder.IsDisposed, this);
+        drained = true;
+        return [];
+    }
 
-    public int SetTargetBitrate(int bitrate) => encoder.SetTargetBitrate(Kilobits(bitrate));
+    public int SetTargetBitrate(int bitrate) => Active.SetTargetBitrate(Kilobits(bitrate));
 
     public int TargetBitrate => encoder.GetTargetBitrate();
 
-    public void RequestKeyFrame() => encoder.RequestKeyFrame();
+    public void RequestKeyFrame() => Active.RequestKeyFrame();
 
     public void Dispose() => encoder.Dispose();
 
